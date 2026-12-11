@@ -3562,6 +3562,7 @@ dependencies = [
  "opencode-ui",
  "rune",
  "rune-kit-core",
+ "rune-theme-opencode",
  "serde_json",
 ]
 
