@@ -395,7 +395,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         s.kernel.slots.get(&crate::panels::SIDE).laid_w.set(measured_w);
     }
     let win_w = if s.side_mounted() { measured_w } else { 0.0 };
-    let need_panel_sz = (!s.settings_open() && matches!(*s.route, Route::Draft(_) | Route::Home | Route::Automations)) || s.composer_ext.attach.drop.present();
+    let need_panel_sz = (!s.settings_open() && matches!(*s.route, Route::Draft(_) | Route::Home | Route::Automations | Route::ImageGen)) || s.composer_ext.attach.drop.present();
     let panel_sz = if need_panel_sz {
         cx.layout_size("panel").map_or((0.0, 0.0), |[w, h]| (w, h))
     } else {
@@ -496,6 +496,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 cx.layout_size("window-main").or_else(|| cx.layout_size("zoom")).unwrap_or([0.0, 0.0]),
             ),
             Route::Automations => automations_region(s, p, [panel_sz.0, panel_sz.1]),
+            Route::ImageGen => image_gen_region(s, p, [panel_sz.0, panel_sz.1]),
             Route::Session { id, .. } => session_page(s, p, id),
             Route::Draft(_) => draft_region(s, p, panel_sz.0),
         } })
@@ -741,13 +742,16 @@ fn draft_region(s: &App, p: &Pal, panel_w: f32) -> El {
 
 /// Top-level `Route::Automations` cached region.
 fn automations_region(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
-    let inputs = (
-        shell_region_stamp(p),
-        [panel_sz[0].to_bits(), panel_sz[1].to_bits()],
-        ["automations-list-scroll", "automations-detail-scroll", "auto-failure-output"]
-            .map(|k| session_view::scroller::gutter(k) > 0.0),
-    );
+    let inputs = (shell_region_stamp(p), [panel_sz[0].to_bits(), panel_sz[1].to_bits()],
+        ["automations-list-scroll", "automations-detail-scroll", "auto-failure-output"].map(|k| session_view::scroller::gutter(k) > 0.0));
     rune::region_with("automations-panel", inputs, || crate::automations::view::page(s, p, panel_sz))
+}
+
+/// Top-level `Route::ImageGen` cached region.
+fn image_gen_region(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
+    let inputs = (shell_region_stamp(p), [panel_sz[0].to_bits(), panel_sz[1].to_bits()], crate::image_gen::slot_version(s),
+        ["image-gen-controls-scroll", "image-gen-stage-scroll", "image-gen-models-scroll"].map(|k| session_view::scroller::gutter(k) > 0.0));
+    rune::region_with("image-gen-panel", inputs, || crate::image_gen::view::page(s, p, panel_sz))
 }
 
 /// Inline `Route::Settings` and popped-out Settings window cached region.

@@ -197,7 +197,7 @@ impl App {
         match &*self.route {
             Route::Draft(_) => true,
             Route::Session { id, .. } => self.session(id).is_none_or(|i| i.parent.is_none()),
-            Route::Home | Route::Automations => false,
+            Route::Home | Route::Automations | Route::ImageGen => false,
         }
     }
 

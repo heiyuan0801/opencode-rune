@@ -260,6 +260,7 @@ mod tab_profile;
 pub use shell::nav::route::Route;
 pub use shell::panels;
 pub use surfaces::automations;
+pub use surfaces::image_gen;
 pub use surfaces::code_view;
 pub(crate) use stories::scenes::open_scene;
 pub(crate) use tick::{poll, setup, visibility};
