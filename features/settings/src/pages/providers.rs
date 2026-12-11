@@ -97,6 +97,7 @@ impl Accounts {
 
 fn note(id: &str) -> Option<&'static str> {
     Some(match id {
+        "custom-openai" => "自定义 OpenAI 兼容接口地址、API Key 与模型",
         "opencode-go" => t!("dialog.provider.opencodeGo.tagline"),
         "anthropic" => t!("dialog.provider.anthropic.note"),
         "claude-agent" => t!("dialog.provider.claudeAgent.note"),
@@ -259,7 +260,9 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         // key (`providers.tsx` `popular`, opencode#65740).
         .filter(|i| i.id != "opencode-go" || i.connections.iter().any(|c| c.credential))
         .filter(|i| {
-            if i.id == "opencode" {
+            if i.id == "custom-openai" {
+                true
+            } else if i.id == "opencode" {
                 i.connections.iter().find(|c| c.credential).is_none_or(|c| c.method != "oauth")
             } else {
                 !ids.contains(&i.id.as_str())
@@ -268,6 +271,9 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .enumerate()
         .map(|(seq, i)| (seq, i.id.clone(), i.name.clone()))
         .collect();
+    if !popular.iter().any(|(_, id, _)| id == "custom-openai") {
+        popular.push((usize::MAX, "custom-openai".to_owned(), "自定义 OpenAI 兼容".to_owned()));
+    }
     popular.sort_unstable_by_key(|(seq, id, _)| (POPULAR.iter().position(|p| p == id), *seq));
     let more_words = t!("dialog.provider.viewAll");
     let more = text(more_words)
@@ -466,6 +472,11 @@ fn connected_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, pi: &Pro
             e = e.child(btn);
         }
         e.child(account_menu(s, p, &pi.id, &id, &pi.name, integration))
+    } else if pi.id.starts_with("custom-openai-") {
+        button("管理", ButtonVariant::Neutral)
+            .on_press(|s: &mut H, tx: &mut Tx| open_connect_from_settings(s, Some("custom-openai"), tx))
+            .build(&kit(p))
+            .key(format!("settings-custom-provider-manage-{}", pi.id))
     } else if can_disconnect {
         let (id, name) = (id.clone(), pi.name.clone());
         button(t!("common.disconnect"), ButtonVariant::GhostMuted)

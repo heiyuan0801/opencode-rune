@@ -179,7 +179,7 @@ fn server(s: &dyn SettingsHost) -> Option<String> {
 }
 
 // `packages/app/src/providers/catalog/order.ts` (`opencode#66736`), with WeiLai.Chat pinned first.
-pub(super) const POPULAR: [&str; 11] = ["weilai-chat", "opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
+pub(super) const POPULAR: [&str; 12] = ["weilai-chat", "custom-openai", "opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
 
 /// Groups non-speed models by provider in Desktop's order (popular providers first, then by
 /// provider display name, then by model name), optionally filtered by `query`.
@@ -187,6 +187,9 @@ pub(super) fn group_models<'a>(models: &'a [Model], query: &str) -> Vec<(String,
     let rank = |m: &Model| {
         if m.provider() == "weilai-chat" || m.provider().starts_with("weilai-chat-group-") {
             return (0, m.group.to_lowercase());
+        }
+        if m.provider() == "custom-openai" || m.provider().starts_with("custom-openai-") {
+            return (1, m.group.to_lowercase());
         }
         match POPULAR.iter().position(|p| *p == m.provider()) {
             Some(at) => (at, String::new()),
