@@ -26,11 +26,13 @@ fn pending_requests_stamp(s: &App) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
     crate::session_cost::sessions_lineage_version(s).hash(&mut h);
+    s.auto_accepting().hash(&mut h);
     for p in pending {
         let sid = p.session();
         let info = s.session_untracked(sid);
         (
             sid,
+            s.auto_accepts(sid),
             info.and_then(|i| i.parent.as_deref()),
             info.map(|i| &*i.title),
             info.map(|i| i.agent.as_str()),
@@ -240,10 +242,11 @@ impl session_view::dock::DockHost for App {
     fn dock_pending(&self, id: &str) -> Vec<opencode_kit::model::Pending> {
         self.pending_for(id).into_iter().cloned().collect()
     }
-    fn dock_pending_stamp(&self, _id: &str) -> Option<u64> {
+    fn dock_pending_stamp(&self, id: &str) -> Option<u64> {
         let pending = rune::Tracked::untracked(&self.pending);
+        let auto_accept = self.auto_accepts(id);
         if pending.is_empty() {
-            return Some(0);
+            return Some(u64::from(auto_accept));
         }
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
@@ -251,9 +254,15 @@ impl session_view::dock::DockHost for App {
             rune::Tracked::id(&self.pending),
             rune::Tracked::version(&self.pending),
             crate::session_cost::sessions_lineage_version(self),
+            auto_accept,
         )
             .hash(&mut h);
-        Some(h.finish() | 1)
+        for p in pending {
+            if let opencode_kit::model::Pending::Permission { session, .. } = p {
+                (session.as_str(), self.auto_accepts(session)).hash(&mut h);
+            }
+        }
+        Some(h.finish() | 2)
     }
     fn dock_parent(&self, id: &str) -> Option<String> {
         self.session_untracked(id).and_then(|i| i.parent.as_deref().map(str::to_owned))
@@ -267,8 +276,8 @@ impl session_view::dock::DockHost for App {
         let agent = info.agent.trim();
         (!agent.is_empty()).then(|| opencode_kit::model::capitalize(agent))
     }
-    fn dock_auto_accept(&self) -> bool {
-        self.settings.auto_accept
+    fn dock_auto_accept(&self, session: &str) -> bool {
+        self.auto_accepts(session)
     }
     fn dock_question_composer(&self) -> bool {
         // On by default in every build (`settings/model.tsx`, `opencode#68047`).
@@ -399,7 +408,16 @@ impl ComposerHost for App {
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
         self.suggest_edited();
     }
+    fn composer_accepts_images(&self) -> bool {
+        !self.composer_ext.pickers.models_loaded() || self.attachment_input().image
+    }
+    fn composer_paste_rejected(&mut self, title: &str, description: &str) {
+        crate::status_toast::fail(self, title, description);
+    }
     fn composer_paste_attachment(&mut self, a: Attachment) -> bool {
+        if !crate::dropzone::accepts_attachments(self) {
+            return false;
+        }
         let is_image = a.mime.starts_with("image/");
         let should_mention = is_image && !self.composer_shell_mode();
         let existing_key = self
@@ -433,6 +451,9 @@ impl ComposerHost for App {
         true
     }
     fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
+        if !crate::dropzone::accepts_attachments(self) {
+            return false;
+        }
         let normal = !self.composer_shell_mode();
         for path in files {
             let before_inline = self.composer_ext.attach.files.len();
