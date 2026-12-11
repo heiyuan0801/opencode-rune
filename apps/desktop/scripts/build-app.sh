@@ -52,13 +52,13 @@ OUT=${1:?usage: build-app.sh OUT}
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 # The stable channel uses the production OpenCode identity and icons.
 if [ "$OPENCODE_RUNE_BUILD_CHANNEL" = stable ]; then
-  PRODUCT_NAME=OpenCode
+  PRODUCT_NAME=WeiLai
   DEFAULT_BUNDLE_ID=ai.opencode.desktop
   DEFAULT_URL_SCHEME=opencode
   ICON_DIR=$ROOT/apps/desktop/assets/icon-prod
   DEFAULT_ICON=$ICON_DIR/icon.icns
 else
-  PRODUCT_NAME="OpenCode (Rune)"
+  PRODUCT_NAME=WeiLai
   DEFAULT_BUNDLE_ID=anomaly.opencode-rune
   DEFAULT_URL_SCHEME=opencode-rune
   ICON_DIR=

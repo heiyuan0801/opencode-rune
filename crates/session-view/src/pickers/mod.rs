@@ -164,6 +164,15 @@ pub struct PickerCatalog {
     pub(crate) cache: cache::ParsedCache,
 }
 
+/// Active provider/group tab in the model picker's left rail and group bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ModelVendorFilter {
+    #[default]
+    All,
+    WeiLai { group: Option<String> },
+    Provider(String),
+}
+
 /// Window-scoped composer picker UI state (open overlay, search, highlight, picks, hover, prefs).
 #[derive(Default)]
 pub struct PickersState {
@@ -172,6 +181,7 @@ pub struct PickersState {
     /// Explicit state machine for the open overlay (`Closed | Model | Menu`).
     pub menu: menu::State,
     pub search: TextEdit,
+    pub vendor_filter: ModelVendorFilter,
     pub(crate) active: Highlight,
     /// Picks by session id ("draft" for a new session), until the server runs with them.
     pub selections: Selections,
@@ -234,6 +244,15 @@ fn wall_ms() -> i64 {
 }
 
 impl Pickers {
+    /// Effective context window in tokens for `key` (`provider:id`): user override first,
+    /// falling back to the server catalog's reported context limit.
+    pub fn effective_limit(&self, key: &str) -> Option<u64> {
+        self.prefs
+            .context_limit(key)
+            .or_else(|| self.catalog_untracked().limits.get(key).copied())
+            .filter(|&lim| lim > 0)
+    }
+
     /// Reads the server-scoped catalog without subscribing the enclosing `rune::region`.
     #[inline]
     pub fn catalog_untracked(&self) -> &PickerCatalog {
@@ -282,6 +301,14 @@ impl Pickers {
     pub(crate) fn manage_search_mut(&mut self) -> Option<&mut TextEdit> {
         Tracked::untracked(&self.state).manage.as_ref()?;
         self.state.manage.as_mut().map(|m| &mut m.search)
+    }
+
+    pub fn set_vendor_filter(&mut self, filter: ModelVendorFilter) {
+        if self.vendor_filter != filter {
+            self.vendor_filter = filter;
+            self.active.clear();
+            self.hover = hover::Hover::fresh();
+        }
     }
 
     pub(crate) fn toggle_favorite_key(&mut self, key: &str) {

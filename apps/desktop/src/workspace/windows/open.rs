@@ -190,6 +190,28 @@ pub fn new_window(s: &App) -> Option<WindowHandle> {
     open(s, Window::new(store::new_id(), false), None, false)
 }
 
+/// Opens a specific session `(server, id)` in a new standalone desktop window.
+pub fn open_session_window(s: &App, server: &opencode_kit::servers::ServerKey, id: &str) -> Option<WindowHandle> {
+    let tab = s
+        .tabs
+        .iter()
+        .find(|t| !t.is_draft() && t.server == *server && t.id == id)
+        .cloned()
+        .unwrap_or_else(|| {
+            let info = (*server == *crate::servers::runtime::active(s)).then(|| s.session(id)).flatten();
+            let title = info.map(|i| i.title.to_string()).unwrap_or_default();
+            let dir = info.map(|i| i.directory.to_string()).unwrap_or_else(|| s.default_dir.to_string());
+            let mut t = Tab::session(id, title, dir);
+            t.server = server.clone();
+            t
+        });
+    let route = tab.route();
+    let seed = Seed::from(s, vec![tab], route);
+    let mut w = Window::new(store::new_id(), false);
+    w.seed = Some(seed);
+    open(s, w, None, false)
+}
+
 /// Opens (or focuses and navigates) the singleton popped-out Settings window
 /// (`packages/desktop/src/main/windows/index.ts` `openSettings`, `opencode#67759`).
 #[cfg(target_arch = "wasm32")]

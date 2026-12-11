@@ -271,6 +271,14 @@ fn open<S: PickerHost>(s: &mut S, kind: Kind, tx: &mut Tx) {
     }
 }
 
+/// Friendly display name for primary agents in the composer switcher.
+pub fn agent_display_label(agent: &str) -> String {
+    match agent {
+        "orchestrate" => "多模型协同".to_owned(),
+        _ => capitalize(agent),
+    }
+}
+
 /// The agent, model and effort triggers for a toolbar with room for all of them: the
 /// agent's only when the host shows it, the effort's only for a model that has efforts.
 pub fn triggers<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
@@ -278,7 +286,7 @@ pub fn triggers<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
     let model = selected.model;
     let mut out = Vec::new();
     if s.picker_show_agent() {
-        out.push(trigger(s, p, Kind::Agent, &capitalize(&selected.agent), p.muted, true));
+        out.push(trigger(s, p, Kind::Agent, &agent_display_label(&selected.agent), p.muted, true));
     }
     if s.picker_model_presets() {
         out.push(super::presets::view::trigger(s, p, true).shrink().min_w(0.0));
@@ -307,17 +315,39 @@ pub fn speed_trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> Option<El>
     Some(trigger(s, p, Kind::Speed, &speed, p.muted, chevron))
 }
 
-/// The effort's button. "Default", the absence of a choice, shows only while the pointer is
-/// over the composer, keyboard focus is on the effort button itself, or its list is open
-/// (`editor.css:87`); it keeps its room meanwhile without leaking on prompt keyboard focus.
+/// Localized display label for a thinking/reasoning effort variant.
+pub fn effort_display_label(variant: &str) -> String {
+    let zh = opencode_i18n::locale().tag().starts_with("zh");
+    if !zh {
+        return effort_label(variant);
+    }
+    match variant.to_ascii_lowercase().as_str() {
+        "none" | "off" => "关闭思考".to_owned(),
+        "minimal" => "极低".to_owned(),
+        "low" => "低".to_owned(),
+        "medium" => "中".to_owned(),
+        "high" => "高".to_owned(),
+        "xhigh" => "超高".to_owned(),
+        "max" => "最大".to_owned(),
+        _ => effort_label(variant),
+    }
+}
+
+/// The effort's button: always visible whenever the selected model exposes thinking/reasoning
+/// effort variants so users can see and adjust reasoning depth directly from the composer.
 pub fn effort_trigger<S: PickerHost>(s: &S, p: &Pal, variant: &str, chevron: bool) -> El {
     let default = is_default_effort(variant);
-    let label = if default { opencode_i18n::t!("common.default").to_owned() } else { effort_label(variant) };
-    let button = trigger(s, p, Kind::Effort, &label, p.muted, chevron);
-    let shown = crate::style::hover_none() || !default || s.pickers().open() == Some(Kind::Effort) || s.pickers().composer_hovered;
-    let button = button.opacity_motion(rune::Anim::INSTANT);
-    let button = if shown { button } else { button.group_opacity(0.0, 1.0) };
-    el().key("effort-slot").hover_group_focus().hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT).child(button)
+    let zh = opencode_i18n::locale().tag().starts_with("zh");
+    let label = if default {
+        if zh { "思考 · 默认".to_owned() } else { opencode_i18n::t!("common.default").to_owned() }
+    } else if zh {
+        format!("思考 · {}", effort_display_label(variant))
+    } else {
+        effort_label(variant)
+    };
+    let ink = if default { p.muted } else { p.text };
+    let button = trigger(s, p, Kind::Effort, &label, ink, chevron);
+    el().key("effort-slot").child(button)
 }
 
 /// The open menu (agent, effort or project), above its trigger.

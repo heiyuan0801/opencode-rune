@@ -65,11 +65,21 @@ pub(crate) fn draft_page(s: &App, p: &Pal, width: f32) -> El {
     let tray = crate::egg::view::composer_part(s, super::draft_location::location(s, p, width));
     let wrap = col().key("draft-composer").w_full().mt(32.0).gap(4.0).child(composer).child(tray).children(crate::egg::view::front(s));
     let after = crate::plugin_host::draft_composer_after_slots(s, p);
+    let wordmark = row()
+        .key("wordmark-row")
+        .w_full()
+        .justify_center()
+        .child(
+            text("WeiLai")
+                .key("wordmark")
+                .font(TextStyle::new(44.0, 650.0).lh(52.0).tracking(-1.2))
+                .color(p.text.alpha(p.text.a * 0.18)),
+        );
     let content = col()
         .key("draft-content")
         .w_full()
         .max_w(880.0)
-        .child(crate::egg::view::wordmark(s, p, width, above_h.map(|a| 48.0 + a), p.dark))
+        .child(wordmark)
         .child(crate::egg::view::composer_wrap(s, wrap))
         .children((!after.is_empty()).then(|| col().key("plugin-draft-composer-after").w_full().mt(12.0).gap(8.0).children(after)));
     let above = match above_h {

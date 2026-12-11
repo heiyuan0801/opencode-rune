@@ -29,7 +29,7 @@ pub mod taskbar;
 pub mod tear;
 pub(crate) mod tear_stories;
 
-pub use open::{new_window, open_settings_window};
+pub use open::{new_window, open_session_window, open_settings_window};
 pub use persistence::quit_saved;
 pub use settings_sync::{sync_color_scheme, sync_keep_service_running, sync_settings, sync_zoom};
 

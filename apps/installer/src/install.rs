@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write as _;
-use std::os::windows::process::CommandExt;
+use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -69,7 +69,7 @@ impl Args {
 pub fn run() -> i32 {
     let args = Args::parse();
     let p = product();
-    let Some(root) = args.dir.clone().or_else(|| win_install::default_root(&p)) else {
+    let Some(root) = args.dir.clone().or_else(|| win_install::installed_root(&p)).or_else(|| win_install::default_root(&p)) else {
         args.log("no folder to install in");
         return 1;
     };
@@ -95,11 +95,38 @@ pub fn running(root: &Path) -> bool {
     !win_install::running_under(root).is_empty()
 }
 
+/// A directory swap may only replace an empty folder or this product's previous installation.
+pub fn validate_root(p: &Product, root: &Path) -> Result<(), String> {
+    if !root.is_absolute() || root.file_name().is_none() || root.components().any(|part| part == std::path::Component::ParentDir) {
+        return Err("Choose a full path to an installation folder.".into());
+    }
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(path_error(root, &e)),
+    };
+    const REPARSE_POINT: u32 = 0x400;
+    if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 {
+        return Err("Choose a regular folder for the installation.".into());
+    }
+    let canonical = root.canonicalize().map_err(|e| path_error(root, &e))?;
+    if win_install::protected_folders().into_iter().any(|dir| dir.canonicalize().is_ok_and(|dir| dir == canonical)) {
+        return Err("Choose a separate folder for WeiLai inside this location.".into());
+    }
+    let mut items = std::fs::read_dir(root).map_err(|e| path_error(root, &e))?;
+    let registered = win_install::installed_root(p).and_then(|dir| dir.canonicalize().ok()).is_some_and(|dir| dir == canonical);
+    if items.next().is_none() || (registered && root.join(EXE).is_file()) {
+        return Ok(());
+    }
+    Err("This folder already contains files. Choose an empty folder, or the current installation folder.".into())
+}
+
 /// Installs the payload at `root` and registers it.
 pub fn install(p: &Product, root: &Path, desktop_shortcut: bool, log: &dyn Fn(&str)) -> Result<(), String> {
     if PAYLOAD.is_empty() {
         return Err("This setup was built without the app, so there's nothing to install.".into());
     }
+    validate_root(p, root)?;
     let started = std::time::Instant::now();
     log(&format!("installing {} {} into {}", p.name(), p.version(), root.display()));
     if !win_install::close_running(root, CLOSE_GRACE) {
@@ -108,7 +135,10 @@ pub fn install(p: &Product, root: &Path, desktop_shortcut: bool, log: &dyn Fn(&s
     let parent = root.parent().ok_or("The install folder has no parent folder.")?;
     std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?;
     let staging = beside(root, &format!("setup-{}", std::process::id()));
-    let result = unpack(&staging).and_then(|app| swap(root, &app, log));
+    let result = unpack(&staging).and_then(|app| {
+        validate_root(p, root)?;
+        swap(root, &app, log)
+    });
     win_install::remove_dir(&staging);
     result?;
     // A version the updater staged for the install it replaced would go back in on the next restart.

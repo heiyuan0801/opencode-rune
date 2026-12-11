@@ -2,10 +2,8 @@
 
 /// The app's executable in the install root.
 pub const EXE: &str = "opencode-desktop.exe";
-/// Who Apps & features and the exe's version resource (CompanyName) say made the app: `OpenCode`,
-/// as OpenCode Desktop shows in both. A display name only; the signature the updater trusts is
-/// the certificate's (`updater::windows::EXPECTED_PUBLISHER` in the app).
-pub const PUBLISHER: &str = "OpenCode";
+/// The publisher name shown in Apps & features and the Windows file properties.
+pub const PUBLISHER: &str = "WeiLai";
 pub const HOMEPAGE: &str = "https://opencode.ai";
 /// The production scheme and app ID from `packages/desktop/electron-builder.config.ts`.
 pub const OPENCODE_SCHEME: &str = "opencode";
@@ -26,15 +24,9 @@ pub fn side_by_side(channel: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// The name a build of `channel` shows when its title isn't set: `OpenCode (Rune)` for dev and
-/// local builds, `OpenCode` for stable (the production app), and the channel after the dev name
-/// for beta, so their Start menu entries and Apps & features entries differ from dev's.
+/// The display name for this build channel. Beta has its own Start menu entry.
 pub fn default_name(channel: Option<&str>) -> &'static str {
-    match side_by_side(channel) {
-        Some("stable") => "OpenCode",
-        Some(_) => "OpenCode (Rune) Beta",
-        None => "OpenCode (Rune)",
-    }
+    if side_by_side(channel) == Some("beta") { "WeiLai Beta" } else { "WeiLai" }
 }
 
 fn default_id(channel: Option<&str>) -> &'static str {
@@ -77,9 +69,7 @@ impl Product {
             v.filter(|v| !v.is_empty())
         }
         let name = set(title).unwrap_or_else(|| default_name(channel));
-        // Stable's name is the plain `OpenCode`, which is also the folder OpenCode Desktop installs
-        // under, so its install folder keeps the name it had until its location is decided on its own.
-        let folder_name = if set(title).is_none() && side_by_side(channel) == Some("stable") { STABLE_FOLDER_NAME } else { name };
+        let folder_name = if set(title).is_none() && side_by_side(channel) == Some("stable") { "WeiLai Stable" } else { name };
         Product {
             name: name.to_owned(),
             folder: folder_of(folder_name),
@@ -134,9 +124,6 @@ impl Product {
         self.folder.clone()
     }
 }
-
-/// What stable's install folder is made from, as its name was before it became `OpenCode`.
-const STABLE_FOLDER_NAME: &str = "OpenCode (Rune) Stable";
 
 fn folder_of(name: &str) -> String {
     let mut out = String::with_capacity(name.len());

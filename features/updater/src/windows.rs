@@ -532,7 +532,7 @@ pub fn beside(root: &Path, what: &str) -> PathBuf {
 fn check_replaceable(root: &Path) -> Result<(), String> {
     let parent = root.parent().ok_or_else(|| "The install folder has no parent folder.".to_owned())?;
     engine::probe_writable_dir(parent)
-        .map_err(|_| format!("{} is not writable, so OpenCode can't update itself there.", parent.display()))
+        .map_err(|_| format!("{} is not writable, so WeiLai can't update itself there.", parent.display()))
 }
 
 /// Windows' own bsdtar reads zip archives (a GNU tar earlier on PATH doesn't). It reads its

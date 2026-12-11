@@ -74,38 +74,113 @@ pub(crate) fn settings_surfaces_version(app: &App) -> u64 {
 
 /// Settings › Plugins. Nothing when no plugin is installed.
 pub fn settings_section(s: &App, p: &Pal) -> Option<El> {
-    let plugins = &s.plugins.list;
+    let plugins: Vec<(usize, &Plugin)> = s
+        .plugins
+        .list
+        .iter()
+        .enumerate()
+        .filter(|(_, lp)| !matches!(lp.life, Life::Refused(_)))
+        .collect();
     if plugins.is_empty() {
         return None;
     }
-    let titles: Vec<String> = plugins.iter().map(|lp| format!("{} {}", lp.manifest.name, lp.manifest.version)).collect();
-    let rows = plugins.iter().zip(&titles).map(|(lp, title)| (format!("plugin-{}", lp.manifest.id), title.as_str(), status(lp), controls(p, lp)));
+    let titles: Vec<String> = plugins.iter().map(|(_, lp)| plugin_title(lp)).collect();
+    let rows = plugins
+        .iter()
+        .zip(&titles)
+        .map(|((_, lp), title)| (format!("plugin-{}", lp.manifest.id), title.as_str(), status(lp), controls(p, lp)));
     let list = crate::settings::settings_card(p, "plugins-list", rows);
-    let own = (0..plugins.len()).filter_map(|i| plugin_rows(s, p, i));
-    Some(col().key("plugins-settings").w_full().gap(32.0).child(crate::settings::section(p, "Plugins", list)).children(own))
+    let own = plugins.iter().filter_map(|(i, _)| plugin_rows(s, p, *i));
+    Some(col().key("plugins-settings").w_full().gap(32.0).child(crate::settings::section(p, "桌面扩展插件", list)).children(own))
+}
+
+fn plugin_title(lp: &Plugin) -> String {
+    let base = match lp.manifest.id.as_str() {
+        "browser" => "内置浏览器",
+        "btw" => "侧边问答 (BTW)",
+        "context" => "上下文分析",
+        "debug" => "调试栏",
+        "details" => "会话详情",
+        "file" => "工作区文件",
+        "goal" => "目标跟踪",
+        "microsoft-office" => "Office 预览",
+        "pairing" => "设备配对",
+        "review" => "变更审查",
+        "rune-ui" => "原生界面卡片",
+        "sources" => "联网来源",
+        "ssh" => "SSH 远程服务",
+        "terminal" => "内置终端",
+        "updater" => "自动更新",
+        "usage" => "用量与额度",
+        "wsl" => "WSL 服务",
+        _ => lp.manifest.name.as_str(),
+    };
+    format!("{base} {}", lp.manifest.version)
+}
+
+fn short_description(lp: &Plugin) -> Option<String> {
+    let builtin = match lp.manifest.id.as_str() {
+        "browser" => Some("侧栏浏览器与网页工具"),
+        "btw" => Some("/btw 临时问答，不写入主对话"),
+        "context" => Some("上下文窗口占比与来源分布"),
+        "debug" => Some("耗时、吞吐与插件调试栏"),
+        "details" => Some("会话顶部 MCP 与扩展详情"),
+        "file" => Some("文件树与代码只读预览"),
+        "goal" => Some("/goal 长任务目标状态跟踪"),
+        "microsoft-office" => Some("Word / Excel / PPT 只读预览"),
+        "pairing" => Some("扫码配对与远程访问"),
+        "review" => Some("代码变更列表与 Diff 审查"),
+        "rune-ui" => Some("生成式原生界面卡片渲染"),
+        "sources" => Some("联网搜索来源与网页记录"),
+        "ssh" => Some("连接 SSH 远程 WeiLai 服务"),
+        "terminal" => Some("内置多标签终端面板"),
+        "updater" => Some("WeiLai 版本检查与更新"),
+        "usage" => Some("模型用量与额度查看"),
+        "wsl" => Some("连接 WSL 中的 WeiLai 服务"),
+        _ => None,
+    };
+    if let Some(desc) = builtin {
+        return Some(desc.to_owned());
+    }
+    lp.manifest.description.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(|d| {
+        let first = d.lines().next().unwrap_or(d).trim();
+        let cleaned = first.replace("OpenCode", "WeiLai");
+        if cleaned.chars().count() > 60 {
+            let s: String = cleaned.chars().take(60).collect();
+            format!("{s}…")
+        } else {
+            cleaned
+        }
+    })
+}
+
+fn life_label(life: &Life) -> &'static str {
+    match life {
+        Life::Running(_) => "已启用",
+        Life::Reloading(_) => "重载中",
+        Life::Dormant => "待唤醒",
+        Life::Loading | Life::Discovered => "加载中",
+        Life::Disabled => "已停用",
+        Life::AwaitingTrust => "等待授权",
+        Life::Errored { .. } => "加载异常",
+        Life::Refused(_) => "未加载",
+    }
 }
 
 fn status(lp: &Plugin) -> String {
-    let mut meta = format!("{} · JS {} · {}", lp.tier.label(), lp.manifest.contract, lp.life.label());
-    let mem = lp.memory_bytes();
-    if mem > 0 {
-        meta.push_str(" · ");
-        meta.push_str(&format_memory(mem));
+    let tier = if lp.tier.label().eq_ignore_ascii_case("built-in") { "内置" } else { lp.tier.label() };
+    let mut head = format!("{tier} · {}", life_label(&lp.life));
+    if let Some(desc) = short_description(lp) {
+        head.push_str(" · ");
+        head.push_str(&desc);
     }
-    let mut parts = vec![meta];
-    parts.extend(lp.manifest.description.clone().filter(|d| !d.is_empty()));
-    parts.extend(lp.life.why().map(str::to_owned));
-    parts.push(lp.origin.describe());
-    parts.join("\n")
-}
-
-fn format_memory(bytes: usize) -> String {
-    let kb = (bytes as f64 / 1024.0).round() as u64;
-    if kb >= 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{} KB", kb.max(1))
+    if let Some(why) = lp.life.why() {
+        let line = why.lines().next().unwrap_or(why).trim();
+        if !line.is_empty() {
+            return format!("{head}\n{line}");
+        }
     }
+    head
 }
 
 fn controls(p: &Pal, lp: &Plugin) -> El {

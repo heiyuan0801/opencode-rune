@@ -74,9 +74,11 @@ pub fn downstream_maker(model_id: &str) -> Option<&'static str> {
 
 fn is_gateway(id: &str) -> bool {
     id.starts_with("console-")
+        || id.starts_with("weilai-chat-group-")
         || matches!(
             id,
-            "opencode"
+            "weilai-chat"
+                | "opencode"
                 | "opencode-go"
                 | "openrouter"
                 | "vercel"

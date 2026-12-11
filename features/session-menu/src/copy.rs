@@ -43,9 +43,8 @@ pub fn is_fallback_title(title: &str) -> bool {
         && b[23] == b'Z'
 }
 
-/// Builds the `Copy >` submenu for `(server, id)` when the session is known
-/// (`packages/app/src/session/session-copy-menu.tsx:40-87`).
-pub fn submenu(host: &dyn SessionMenuHost, server: &ServerKey, id: &str) -> Option<Line> {
+/// Builds the inner `Copy >` [`Menu`] for `(server, id)` when the session is known.
+pub fn menu(host: &dyn SessionMenuHost, server: &ServerKey, id: &str, include_export: bool) -> Option<Menu> {
     let (title, project_id) = host.session_copy_info(server, id)?;
     let mut sub = Menu::new(opencode_i18n::t!("session.copy"))
         .min_width(164.0)
@@ -56,6 +55,18 @@ pub fn submenu(host: &dyn SessionMenuHost, server: &ServerKey, id: &str) -> Opti
     if !project_id.is_empty() {
         sub = sub.item(popup::Item::new(COPY_PROJECT_ID, opencode_i18n::t!("session.copy.projectID")));
     }
+    if include_export {
+        sub = sub
+            .separator()
+            .item(popup::Item::new("export", format!("{}\u{2026}", opencode_i18n::t!("common.export"))));
+    }
+    Some(sub)
+}
+
+/// Builds the `Copy >` submenu for `(server, id)` when the session is known
+/// (`packages/app/src/session/session-copy-menu.tsx:40-87`).
+pub fn submenu(host: &dyn SessionMenuHost, server: &ServerKey, id: &str) -> Option<Line> {
+    let sub = menu(host, server, id, false)?;
     Some(Line::Sub {
         id: "copy-menu".into(),
         title: opencode_i18n::t!("session.copy").into(),

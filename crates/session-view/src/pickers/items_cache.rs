@@ -125,6 +125,7 @@ struct ModelItemsStamp {
     providers_ptr: usize,
     prefs_hash: u64,
     prefs_lens: (usize, usize, usize),
+    vendor_hash: u64,
     locale_id: &'static str,
 }
 
@@ -135,6 +136,8 @@ impl ModelItemsStamp {
         prefs.favorites.hash(&mut h);
         prefs.recent.hash(&mut h);
         prefs.user.hash(&mut h);
+        let mut vh = FxHasher::default();
+        state.vendor_filter.hash(&mut vh);
         Self {
             catalog_id: Tracked::id(&pk.catalog),
             catalog_ver: Tracked::version(&pk.catalog),
@@ -142,6 +145,7 @@ impl ModelItemsStamp {
             providers_ptr: Arc::as_ptr(&cat.providers.0).addr(),
             prefs_hash: h.finish(),
             prefs_lens: (prefs.favorites.len(), prefs.recent.len(), prefs.user.len()),
+            vendor_hash: vh.finish(),
             locale_id: opencode_i18n::locale().id(),
         }
     }

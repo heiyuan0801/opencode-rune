@@ -5,14 +5,14 @@
 // Task dialogs are Win32; each block says what it relies on.
 #![allow(unsafe_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, S_FALSE, S_OK, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER,
-    TDF_SHOW_MARQUEE_PROGRESS_BAR, TDF_VERIFICATION_FLAG_CHECKED, TDM_ENABLE_BUTTON, TDM_NAVIGATE_PAGE, TDM_SET_PROGRESS_BAR_MARQUEE,
+    TDF_SHOW_MARQUEE_PROGRESS_BAR, TDF_VERIFICATION_FLAG_CHECKED, TDE_FOOTER, TDM_ENABLE_BUTTON, TDM_NAVIGATE_PAGE, TDM_SET_ELEMENT_TEXT, TDM_SET_PROGRESS_BAR_MARQUEE,
     TDN_BUTTON_CLICKED, TDN_CREATED, TDN_NAVIGATED, TDN_TIMER, TDN_VERIFICATION_CLICKED, TD_ERROR_ICON, TaskDialogIndirect,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, SendMessageW};
@@ -25,6 +25,7 @@ use crate::install::{self, Args};
 const INSTALL: i32 = 100;
 const CLOSE_AND_INSTALL: i32 = 101;
 const FINISH: i32 = 102;
+const CHOOSE_FOLDER: i32 = 103;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -90,7 +91,7 @@ fn page(p: &Product, text: Text, buttons: &[(i32, &str)], common: i32, flags: i3
 
 struct Wizard<'a> {
     p: &'a Product,
-    root: &'a Path,
+    root: PathBuf,
     args: &'a Args,
     stage: Stage,
     desktop: bool,
@@ -108,6 +109,17 @@ impl Wizard<'_> {
         // SAFETY: the page's config, and everything it points at, lives in `self.pages` for the
         // rest of the dialog.
         unsafe { SendMessageW(hwnd, TDM_NAVIGATE_PAGE as u32, 0, &page.config as *const TASKDIALOGCONFIG as LPARAM) };
+    }
+
+    fn update_location(&self, hwnd: HWND, error: Option<&str>) {
+        let mut text = format!("Installs in {}", self.root.display());
+        if let Some(error) = error {
+            text.push_str("\n");
+            text.push_str(error);
+        }
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: the task dialog copies this text during the synchronous message.
+        unsafe { SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT as u32, TDE_FOOTER as WPARAM, wide.as_ptr() as LPARAM) };
     }
 
     /// Installs on a thread of its own; the page's timer picks up the result.
@@ -146,8 +158,26 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wparam: WPARAM, _: LPAR
             _ => {}
         },
         TDN_BUTTON_CLICKED => match (w.stage, wparam as i32) {
+            (Stage::Welcome, CHOOSE_FOLDER) => {
+                match win_install::choose_install_folder(hwnd, &w.root) {
+                    Ok(Some(root)) => match install::validate_root(w.p, &root) {
+                        Ok(()) => {
+                            w.root = root;
+                            w.update_location(hwnd, None);
+                        }
+                        Err(error) => w.update_location(hwnd, Some(&error)),
+                    },
+                    Ok(None) => {}
+                    Err(error) => w.update_location(hwnd, Some(&error)),
+                }
+                return S_FALSE;
+            }
             (Stage::Welcome, INSTALL) => {
-                let next = if install::running(w.root) { Stage::Running } else { Stage::Installing };
+                if let Err(error) = install::validate_root(w.p, &w.root) {
+                    w.update_location(hwnd, Some(&error));
+                    return S_FALSE;
+                }
+                let next = if install::running(&w.root) { Stage::Running } else { Stage::Installing };
                 w.go(hwnd, next);
                 return S_FALSE;
             }
@@ -173,7 +203,7 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wparam: WPARAM, _: LPAR
                 Some(Ok(())) => {
                     w.launch = true;
                     // Windows' check of the new exe, while the person reads the last page.
-                    install::first_start(w.root, &w.args.log);
+                    install::first_start(&w.root, &w.args.log);
                     w.go(hwnd, Stage::Done);
                 }
                 Some(Err(e)) => {
@@ -200,7 +230,7 @@ pub fn run(p: &Product, root: &Path, args: &Args) -> i32 {
             footer: &footer,
             verification: "Create a desktop shortcut",
         },
-        &[(INSTALL, "Install")],
+        &[(INSTALL, "Install"), (CHOOSE_FOLDER, "Change folder…")],
         TDCBF_CANCEL_BUTTON,
         TDF_ALLOW_DIALOG_CANCELLATION | TDF_VERIFICATION_FLAG_CHECKED,
         false,
@@ -241,7 +271,7 @@ pub fn run(p: &Product, root: &Path, args: &Args) -> i32 {
     );
     let mut wizard = Wizard {
         p,
-        root,
+        root: root.to_path_buf(),
         args,
         stage: Stage::Welcome,
         desktop: true,
@@ -256,7 +286,7 @@ pub fn run(p: &Product, root: &Path, args: &Args) -> i32 {
     // SAFETY: the config and the wizard it hands the callback outlive the modal call.
     unsafe { TaskDialogIndirect(&first, std::ptr::null_mut(), std::ptr::null_mut(), &mut verified) };
     match wizard.stage {
-        Stage::Done if wizard.launch => install::launch(root, args),
+        Stage::Done if wizard.launch => install::launch(&wizard.root, args),
         Stage::Done => 0,
         Stage::Failed => 1,
         _ => 2,

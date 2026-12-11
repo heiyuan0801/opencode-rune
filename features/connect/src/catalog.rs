@@ -358,6 +358,11 @@ pub struct CatalogRead {
 #[derive(Clone, Debug)]
 pub enum SyncAfter {
     None,
+    GatewayModels {
+        session: u32,
+        attempt: u32,
+        result: crate::dialog::ModelFetchResult,
+    },
     AccountSettled {
         session: u32,
         attempt: u32,

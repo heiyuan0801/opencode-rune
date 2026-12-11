@@ -231,6 +231,10 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     if let Some(pos) = connected.iter().position(|pi| pi.id == "opencode-go") {
         connected[..=pos].rotate_right(1);
     }
+    let weilai_count = connected.iter().filter(|pi| pi.id == "weilai-chat" || pi.id.starts_with("weilai-chat-group-")).count();
+    if weilai_count > 0 {
+        connected.sort_by_key(|pi| !(pi.id == "weilai-chat" || pi.id.starts_with("weilai-chat-group-")));
+    }
     let displayed: Vec<&ProviderRow> = match &managed {
         Some(cg) => connected.iter().copied().filter(|pi| pi.id == cg.root_id || !cg.ids.contains(&pi.id)).collect(),
         None => connected.clone(),

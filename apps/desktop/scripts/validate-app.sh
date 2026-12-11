@@ -9,10 +9,10 @@ bundle=$1
 version=$2
 channel=$3
 if [ "$channel" = stable ]; then
-  default_name=OpenCode
+  default_name=WeiLai
   default_id=ai.opencode.desktop
 else
-  default_name="OpenCode (Rune)"
+  default_name=WeiLai
   default_id=anomaly.opencode-rune
 fi
 expected_name=${OPENCODE_RUNE_APP_NAME:-$default_name}

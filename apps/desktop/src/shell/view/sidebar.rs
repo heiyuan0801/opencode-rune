@@ -309,6 +309,10 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
             crate::plugin_host::server_sources::version(),
             crate::projects::home::store_version(),
             opencode_kit::model::project_sandboxes_version(),
+            s.catalogs_stamp(),
+            s.settings_open(),
+            crate::team::slot_version(s),
+            s.active_session_id().map(str::to_owned),
         ),
         // Native gutters are measured after layout, outside Tracked state. A list must
         // rebuild once when its scrollbar appears/disappears, even if its rows are unchanged.
@@ -405,6 +409,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
                 .children(header_slots_iter.take().unwrap_or_default())
         }))
         .children(actions_el)
+        .children(crate::team::sidebar::view(s, p))
         .children({
             let sections = crate::plugin_host::sidebar_section_slots(s, p);
             (!sections.is_empty()).then(|| col().key("plugin-sidebar-sections").w_full().mt(10.0).gap(8.0).children(sections))
@@ -421,6 +426,26 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         }))
         .children(selection::bar(s, p))
         .children(crate::plugin_host::sidebar_items(s, p))
+        .child(
+            col()
+                .key("sidebar-bottom-footer")
+                .w_full()
+                .mt(8.0)
+                .gap(6.0)
+                .child(rune::rule(1.0, p.border_muted))
+                .child(
+                    action_row(
+                        p,
+                        "sidebar-footer-settings",
+                        &ic::SETTINGS_GEAR,
+                        t!("sidebar.settings"),
+                        crate::keymap::Bind::Settings.keycaps(),
+                        s.settings_open(),
+                    )
+                    .on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx)),
+                )
+                .child(crate::weilai_auth::sidebar_button(s, p)),
+        )
 }
 
 /// Home, Search sessions and New session; Customize trades Home for Settings at the end;

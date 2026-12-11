@@ -5,7 +5,7 @@ mod keys;
 mod models;
 mod selection;
 
-use opencode_kit::model::{ModelRef, capitalize, effort_label};
+use opencode_kit::model::ModelRef;
 use rune::{El, KeyEvent, TextEdit, Tx};
 
 use super::hover::ModelHover;
@@ -14,7 +14,7 @@ use crate::composer::ComposerHost;
 use crate::palette::Pal;
 use crate::popover::{self as pop, cycle};
 
-pub(super) use models::{cmp_provider_rank, provider_rank};
+pub(super) use models::{VendorEntry, cmp_provider_rank, is_weilai, provider_rank, vendor_entries, weilai_groups};
 
 /// Host hooks for the agent, model and effort pickers. The provided methods are the pickers'
 /// behaviour; a host overrides only the hooks above them.
@@ -172,13 +172,13 @@ pub trait PickerHost: ComposerHost {
                 || models::model_items(pk, &selection.model.key()),
             ),
             Kind::Agent => PickerItems::from_vec(
-                pk.catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect(),
+                pk.catalog.agents.iter().map(|a| Item::new(a.clone(), super::view::agent_display_label(a))).collect(),
             ),
             Kind::Effort => {
                 let variants = pk.catalog.models.iter().find(|m| m.id() == selection.model.id && m.provider() == selection.model.provider);
                 PickerItems::from_vec(
                     std::iter::once(Item::new("default", opencode_i18n::t!("common.default")))
-                        .chain(variants.into_iter().flat_map(|m| &m.variants).map(|v| Item::new(v.clone(), effort_label(v))))
+                        .chain(variants.into_iter().flat_map(|m| &m.variants).map(|v| Item::new(v.clone(), super::view::effort_display_label(v))))
                         .collect(),
                 )
             }
@@ -304,12 +304,28 @@ pub trait PickerHost: ComposerHost {
     fn open_picker_with(&mut self, kind: Kind, gesture: menu::Gesture, tx: &mut Tx) {
         let opening_model = kind == Kind::Model && self.pickers().open() != Some(Kind::Model);
         let opening_agent = kind == Kind::Agent && self.pickers().open() != Some(Kind::Agent);
+        let has_weilai = opening_model
+            && self
+                .pickers()
+                .catalog
+                .models
+                .iter()
+                .any(|m| !m.is_speed() && self.pickers().visible(m) && is_weilai(m.provider()));
         if opening_model
+            && !has_weilai
             && !self.pickers().has_paid_provider()
             && self.pickers().catalog.models.iter().any(|m| m.free())
             && self.picker_open_unpaid(tx)
         {
             return;
+        }
+        if opening_model {
+            let default_filter = if has_weilai {
+                super::ModelVendorFilter::WeiLai { group: None }
+            } else {
+                super::ModelVendorFilter::All
+            };
+            self.pickers_mut().set_vendor_filter(default_filter);
         }
         if opening_agent {
             self.picker_agent_opening(tx);

@@ -178,15 +178,20 @@ fn server(s: &dyn SettingsHost) -> Option<String> {
     s.persists().then(|| s.live_server_base()).flatten()
 }
 
-// `packages/app/src/providers/catalog/order.ts` (`opencode#66736`).
-pub(super) const POPULAR: [&str; 10] = ["opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
+// `packages/app/src/providers/catalog/order.ts` (`opencode#66736`), with WeiLai.Chat pinned first.
+pub(super) const POPULAR: [&str; 11] = ["weilai-chat", "opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
 
 /// Groups non-speed models by provider in Desktop's order (popular providers first, then by
 /// provider display name, then by model name), optionally filtered by `query`.
 pub(super) fn group_models<'a>(models: &'a [Model], query: &str) -> Vec<(String, Vec<&'a Model>)> {
-    let rank = |m: &Model| match POPULAR.iter().position(|p| *p == m.provider()) {
-        Some(at) => (at, String::new()),
-        None => (POPULAR.len(), m.group.to_lowercase()),
+    let rank = |m: &Model| {
+        if m.provider() == "weilai-chat" || m.provider().starts_with("weilai-chat-group-") {
+            return (0, m.group.to_lowercase());
+        }
+        match POPULAR.iter().position(|p| *p == m.provider()) {
+            Some(at) => (at, String::new()),
+            None => (POPULAR.len(), m.group.to_lowercase()),
+        }
     };
     // Rank each model once while filtering (one lowercase group per model, not two per
     // comparison), then sort stably exactly as before.
@@ -298,6 +303,9 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     if !s.settings().model_roles() {
         body = body.child(super::roles::title_model_section(s, p));
     }
+    if let Some(orch) = super::models_orchestrate::section(s, p) {
+        body = body.child(orch);
+    }
     if split.groups.is_empty() && split.free.is_none() {
         let status = if searching {
             tab_no_results(p, "settings-models-empty", &s.settings_pages().search.text)
@@ -388,7 +396,9 @@ fn models_digest(s: &dyn SettingsHost, models: &[&Model]) -> u64 {
     let mut h = DefaultHasher::new();
     models.len().hash(&mut h);
     for m in models {
-        (&*m.key, &*m.name, s.model_visible(m)).hash(&mut h);
+        let (lim, custom) = s.model_context_limit(&m.key);
+        let editing = super::models_context::is_editing(s, &m.key);
+        (&*m.key, &*m.name, s.model_visible(m), lim, custom, editing).hash(&mut h);
     }
     h.finish()
 }
@@ -651,28 +661,38 @@ fn build_group<H: SettingsHost + PopupHost + 'static>(
     section
 }
 
-fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
+fn model_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
     let shown = s.model_visible(m);
+    let (limit, custom) = s.model_context_limit(&m.key);
+    let editing = super::models_context::is_editing(s, &m.key);
     let row_key = format!("settings-model-{}", m.key);
+    if editing {
+        return build_model_row::<H>(s, p, m, shown);
+    }
+    let menu_open = s.popup().open_at(&format!("settings-model-ctx-{}", m.key));
     let version = (
         &*m.key,
         &*m.name,
         shown,
+        limit,
+        custom,
+        menu_open,
         super::pal_key(p),
         opencode_i18n::locale().id(),
     );
-    rune::memo(row_key, version, || build_model_row::<H>(p, m, shown))
+    rune::memo(row_key, version, || build_model_row::<H>(s, p, m, shown))
 }
 
-fn build_model_row<H: SettingsHost + 'static>(p: &Pal, m: &Model, shown: bool) -> El {
+fn build_model_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, m: &Model, shown: bool) -> El {
     let key = m.key.to_string();
     let press_key = key.clone();
     let layout_key = key.clone();
     let drag_key = key.clone();
+    let ctx_control = super::models_context::control(s, p, m);
     row()
         .w_full()
         .py(16.0)
-        .gap(16.0)
+        .gap(12.0)
         .center_y()
         .cursor(Cursor::Pointer)
         .on_layout_tx(move |s: &mut H, rect, tx: &mut Tx| {
@@ -682,6 +702,7 @@ fn build_model_row<H: SettingsHost + 'static>(p: &Pal, m: &Model, shown: bool) -
         .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| paint_model_drag(s, &drag_key, shown, d, tx))
         .on_press(move |s: &mut H, tx: &mut Tx| toggle_model_visibility(s, &press_key, !shown, tx))
         .child(text(m.name.to_string()).font(NAME_REGULAR).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().help_when_truncated(m.name.to_string()).help_above())
+        .child(ctx_control)
         .child(
             Switch::new(shown)
                 .web()

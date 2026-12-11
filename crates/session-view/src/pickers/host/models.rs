@@ -1,7 +1,112 @@
-//! Model picker sections and provider ordering.
+//! Model picker sections, supplier rail entries, WeiLai group summaries, and provider ordering.
 
-use crate::pickers::order::{collapse_aliases, dedup_aliases, newest_first, same_name};
-use crate::pickers::{FAVORITES, FREE, Item, Model, Pickers, RECENT, search, workspace};
+use crate::pickers::order::{collapse_aliases, dedup_aliases, newest_first};
+use crate::pickers::{Item, Model, ModelVendorFilter, Pickers, search};
+
+/// Whether `provider` belongs to WeiLai.Chat (either its direct API key provider or a group).
+pub(crate) fn is_weilai(provider: &str) -> bool {
+    provider == "weilai-chat" || provider.starts_with("weilai-chat-group-")
+}
+
+/// Top-level supplier bucket shown on the model picker's left rail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VendorEntry {
+    pub id: String,
+    pub name: String,
+    pub filter: ModelVendorFilter,
+    pub count: usize,
+}
+
+fn vendor_key(provider: &str) -> String {
+    if is_weilai(provider) {
+        "weilai-chat".to_owned()
+    } else if provider == "opencode-go" {
+        "opencode".to_owned()
+    } else {
+        provider.to_owned()
+    }
+}
+
+fn matches_vendor(provider: &str, filter: &ModelVendorFilter, searching: bool) -> bool {
+    match filter {
+        ModelVendorFilter::All => true,
+        ModelVendorFilter::WeiLai { group } => {
+            if !is_weilai(provider) {
+                return false;
+            }
+            if searching {
+                true
+            } else {
+                group.as_deref().is_none_or(|g| g == provider)
+            }
+        }
+        ModelVendorFilter::Provider(target) => vendor_key(provider) == *target,
+    }
+}
+
+/// Suppliers with at least one visible model, for the left vertical rail: `All`, then `WeiLai`
+/// first, then remaining suppliers in popular / alphabetical order.
+pub(crate) fn vendor_entries(pk: &Pickers) -> Vec<VendorEntry> {
+    let mut total = 0usize;
+    let mut buckets: Vec<(String, String, usize)> = Vec::new();
+    for m in pk.catalog.models.iter().filter(|m| !m.is_speed() && pk.visible(m)) {
+        total += 1;
+        let vk = vendor_key(m.provider());
+        if let Some(entry) = buckets.iter_mut().find(|(id, _, _)| *id == vk) {
+            entry.2 += 1;
+        } else {
+            let name = if vk == "weilai-chat" {
+                "WeiLai".to_owned()
+            } else if vk == "opencode" {
+                "WeiLai 内置".to_owned()
+            } else {
+                pk.catalog.providers.get(&vk).cloned().unwrap_or_else(|| m.group.to_string())
+            };
+            buckets.push((vk, name, 1));
+        }
+    }
+    buckets.sort_by(|a, b| {
+        popular_index(&a.0)
+            .cmp(&popular_index(&b.0))
+            .then_with(|| cmp_fold(&a.1, &b.1))
+    });
+    let mut out = Vec::with_capacity(buckets.len() + 1);
+    out.push(VendorEntry {
+        id: "all".to_owned(),
+        name: "全部供应商".to_owned(),
+        filter: ModelVendorFilter::All,
+        count: total,
+    });
+    for (id, name, count) in buckets {
+        let filter = if id == "weilai-chat" {
+            ModelVendorFilter::WeiLai { group: None }
+        } else {
+            ModelVendorFilter::Provider(id.clone())
+        };
+        out.push(VendorEntry { id, name, filter, count });
+    }
+    out
+}
+
+/// WeiLai groups `(provider_id, group_name, model_count)` for the group filter bar under WeiLai.
+pub(crate) fn weilai_groups(pk: &Pickers) -> Vec<(String, String, usize)> {
+    let mut groups: Vec<(String, String, usize)> = Vec::new();
+    for m in pk.catalog.models.iter().filter(|m| !m.is_speed() && pk.visible(m) && is_weilai(m.provider())) {
+        if let Some(entry) = groups.iter_mut().find(|(id, _, _)| id.as_str() == m.provider()) {
+            entry.2 += 1;
+        } else {
+            let name = pk
+                .catalog
+                .providers
+                .get(m.provider())
+                .cloned()
+                .unwrap_or_else(|| m.group.to_string());
+            groups.push((m.provider().to_owned(), name, 1));
+        }
+    }
+    groups.sort_by(|a, b| cmp_fold(&a.1, &b.1));
+    groups
+}
 
 /// Groups `models` by provider id in the order each provider first appears.
 fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(String, Vec<&'a Model>)> {
@@ -15,34 +120,39 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
     out
 }
 
-/// The model list, as Desktop's (`packages/app/src/providers/models/picker-sections.ts`
-/// `pickerSections`, `select-dialog.tsx`): with no search, Favorites then Recent lead it, each
-/// only when it has a model (with their provider after the name), and their models leave their
-/// provider's group, so none is listed twice. Console workspace providers list together at the
-/// first managed provider's position (even when a search hides the workspace root). Free models
-/// leave their provider for a group of their own, always last (both when browsing and searching).
-///
-/// A search lists what it finds best first (an exact field match, then prefix, substring, or
-/// letters in order, with the newest model breaking ties), each provider's models together:
-/// [`search::score`] finds a typo as well as a word (t1389), and one model under two ids is
-/// listed once.
-///
-/// With no search, each provider's shown models go newest first and the providers in Desktop's
-/// order (`select-dialog.tsx:85-98`, `:496`): its popular ones first, then the rest by name.
+/// Models organized strictly by **Supplier → (WeiLai Group) → Model**, filtered by the active
+/// left-rail supplier / WeiLai group tab and optional search query.
 pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
-    // Rows are grouped by the provider's id; the header says its name as sent.
-    let item = |m: &Model, group: &str, heading: &str, note: bool| Item {
-        key: m.key.to_string(), label: m.name.to_string(), group: group.to_owned(), heading: heading.to_owned(),
-        note: if note { m.group.to_string() } else { String::new() }, free: m.free(), latest: m.latest(),
-        workspace: None,
+    let item = |m: &Model| {
+        let heading = if is_weilai(m.provider()) && m.provider().starts_with("weilai-chat-group-") {
+            format!("WeiLai · {}", m.group)
+        } else {
+            m.group.to_string()
+        };
+        Item {
+            key: m.key.to_string(),
+            label: m.name.to_string(),
+            group: m.provider().to_owned(),
+            heading,
+            note: String::new(),
+            free: m.free(),
+            latest: m.latest(),
+            workspace: None,
+        }
     };
     let current = &pk.standard_key(current);
     let searching = !pk.search.text.trim().is_empty();
-    let (favorites, recent, raw_groups) = if searching {
-        let hits = pk.catalog.models.iter()
-            .filter(|m| !m.is_speed() && pk.visible(m))
+    let filter = &pk.vendor_filter;
+
+    let raw_groups = if searching {
+        let hits = pk
+            .catalog
+            .models
+            .iter()
+            .filter(|m| !m.is_speed() && pk.visible(m) && matches_vendor(m.provider(), filter, true))
             .filter_map(|m| {
-                let fields = [m.name.as_ref(), m.group.as_ref(), m.provider(), m.id()];
+                let vendor_label = if is_weilai(m.provider()) { "WeiLai" } else { m.provider() };
+                let fields = [m.name.as_ref(), m.group.as_ref(), vendor_label, m.provider(), m.id()];
                 search::score(&pk.search.text, &fields).map(|score| (score, m))
             });
         let mut kept: Vec<(usize, i64, &Model)> = collapse_aliases(hits, current, &pk.prefs)
@@ -50,79 +160,93 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
             .enumerate()
             .map(|(seq, (score, m))| (seq, score, m))
             .collect();
-        kept.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| newest_first(a.2, b.2)).then_with(|| a.0.cmp(&b.0)));
-        (Vec::new(), Vec::new(), group_by_provider(kept.into_iter().map(|(_, _, m)| m)))
+        kept.sort_unstable_by(|a, b| {
+            cmp_provider_rank(a.2, b.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| newest_first(a.2, b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        group_by_provider(kept.into_iter().map(|(_, _, m)| m))
     } else {
         let prefs = &pk.prefs;
-        let find = |k: &str| {
-            let std_key = pk.standard_key(k);
-            pk.catalog.models.find_key(&std_key).filter(|m| !m.is_speed() && pk.visible(m))
-        };
-        let cur = find(current);
-        let favorites = dedup_aliases(prefs.favorites.iter().filter_map(|k| find(k)), current, prefs);
-        let recent = dedup_aliases(
-            prefs.recent.iter()
-                .filter_map(|k| find(k))
-                .filter(|m| !favorites.iter().any(|f| same_name(m, f)))
-                .map(|m| cur.filter(|c| same_name(m, c)).unwrap_or(m)),
-            current,
-            prefs,
-        );
         let mut rest: Vec<(usize, &Model)> = dedup_aliases(
-            pk.catalog.models.iter()
-                .filter(|m| !m.is_speed() && pk.visible(m) && !favorites.iter().chain(&recent).any(|x| same_name(m, x))),
+            pk.catalog
+                .models
+                .iter()
+                .filter(|m| !m.is_speed() && pk.visible(m) && matches_vendor(m.provider(), filter, false)),
             current,
             prefs,
         )
         .into_iter()
         .enumerate()
         .collect();
-        rest.sort_unstable_by(|&(ia, a), &(ib, b)| cmp_provider_rank(a, b).then_with(|| newest_first(a, b)).then_with(|| ia.cmp(&ib)));
-        (favorites, recent, group_by_provider(rest.into_iter().map(|(_, m)| m)))
+        rest.sort_unstable_by(|&(ia, a), &(ib, b)| {
+            cmp_provider_rank(a, b)
+                .then_with(|| newest_first(a, b))
+                .then_with(|| cmp_fold(a.name.as_ref(), b.name.as_ref()))
+                .then_with(|| ia.cmp(&ib))
+        });
+        group_by_provider(rest.into_iter().map(|(_, m)| m))
     };
 
-    let split = opencode_kit::model::split_free_models(raw_groups);
-    let managed = pk.console_provider_ids();
-    let first_managed = split.groups.iter().position(|g| managed.contains(&g.category));
-
-    let mut out: Vec<Item> = favorites.iter().map(|m| item(m, FAVORITES, opencode_i18n::t!("dialog.model.favorites"), true))
-        .chain(recent.iter().map(|m| item(m, RECENT, opencode_i18n::t!("dialog.model.recent"), true)))
-        .collect();
-    let mut push_group = |g: &opencode_kit::model::ModelGroup<'_>| {
-        out.extend(g.items.iter().map(|m| item(m, m.provider(), &m.group, false)));
-    };
-    for (idx, group) in split.groups.iter().enumerate() {
-        if !managed.contains(&group.category) { push_group(group); }
-        else if Some(idx) == first_managed { split.groups.iter().filter(|g| managed.contains(&g.category)).for_each(&mut push_group); }
-    }
-    if let Some(free) = split.free {
-        let heading = opencode_i18n::t!("dialog.model.group.free");
-        out.extend(free.items.into_iter().map(|m| item(m, FREE, heading, false)));
-    }
-    workspace::apply_workspace_grouping(pk, out)
+    raw_groups
+        .into_iter()
+        .flat_map(|(_, models)| models.into_iter().map(item))
+        .collect()
 }
 
-/// Desktop's `popularProviders` (`providers/catalog/order.ts`), which lead the list in this order.
+/// Desktop's `popularProviders` (`providers/catalog/order.ts`), with WeiLai.Chat pinned first.
 // `packages/app/src/providers/catalog/order.ts` (`opencode#66736`).
-const POPULAR: [&str; 10] = ["opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
+const POPULAR: [&str; 11] = [
+    "weilai-chat",
+    "opencode-go",
+    "opencode",
+    "google-ai-plan",
+    "openai",
+    "anthropic",
+    "claude-agent",
+    "github-copilot",
+    "google",
+    "openrouter",
+    "vercel",
+];
 
 fn cmp_fold(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
-        return a.as_bytes().iter().map(u8::to_ascii_lowercase).cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase));
+        return a
+            .as_bytes()
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase));
     }
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
+fn popular_index(provider: &str) -> usize {
+    if is_weilai(provider) {
+        return 0;
+    }
+    POPULAR.iter().position(|p| *p == provider).unwrap_or(POPULAR.len())
+}
+
 pub(in crate::pickers) fn cmp_provider_rank(a: &Model, b: &Model) -> std::cmp::Ordering {
-    let pa = POPULAR.iter().position(|p| *p == a.provider()).unwrap_or(POPULAR.len());
-    let pb = POPULAR.iter().position(|p| *p == b.provider()).unwrap_or(POPULAR.len());
-    pa.cmp(&pb).then_with(|| if pa == POPULAR.len() { cmp_fold(&a.group, &b.group) } else { std::cmp::Ordering::Equal })
+    let pa = popular_index(a.provider());
+    let pb = popular_index(b.provider());
+    pa.cmp(&pb).then_with(|| {
+        if pa == 0 || pa == POPULAR.len() {
+            cmp_fold(&a.group, &b.group)
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    })
 }
 
 /// Where a model's provider goes: a popular one by its place, the rest after them by name.
 pub(in crate::pickers) fn provider_rank(m: &Model) -> (usize, String) {
-    match POPULAR.iter().position(|p| *p == m.provider()) {
-        Some(at) => (at, String::new()),
-        None => (POPULAR.len(), m.group.to_lowercase()),
+    let idx = popular_index(m.provider());
+    if idx == 0 || idx == POPULAR.len() {
+        (idx, m.group.to_lowercase())
+    } else {
+        (idx, String::new())
     }
 }

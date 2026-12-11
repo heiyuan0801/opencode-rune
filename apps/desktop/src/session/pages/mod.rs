@@ -9,7 +9,7 @@ use rune::time::Instant;
 use opencode_kit::{client::Server, model::{Message, WireMessagePage}};
 use rune::Waker;
 
-const STILL_TRYING: &str = "OpenCode isn't answering. Still trying.";
+const STILL_TRYING: &str = "WeiLai isn't answering. Still trying.";
 const ENTRIES: usize = 6;
 const MEMORY_BYTES: usize = 16 << 20;
 pub const WARM: usize = 2;

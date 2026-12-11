@@ -238,7 +238,7 @@ pub fn dep_version(app: &App) -> u64 {
     pub_version(app)
 }
 
-const PANEL_TITLE: &str = "OpenCode Performance";
+const PANEL_TITLE: &str = "WeiLai Performance";
 const PREF_NS: &str = "opencode.global.dat";
 const PREF_KEY: &str = "perf.panel";
 

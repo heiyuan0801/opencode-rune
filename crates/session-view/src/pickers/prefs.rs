@@ -25,6 +25,8 @@ pub struct ModelPrefs {
     /// The speed last chosen for each model, by `provider:id` (`ModelState.speed`, keyed
     /// `provider/model` there; absent means standard speed).
     speeds: BTreeMap<String, String>,
+    /// User-customized context window limits in tokens, by `provider:id` (`contextLimit`).
+    context_limits: BTreeMap<String, u64>,
     write: Option<Write>,
 }
 
@@ -52,7 +54,13 @@ impl ModelPrefs {
         let speeds = v["speed"].as_object().into_iter().flatten()
             .filter_map(|(k, speed)| Some((k.split_once('/').map(|(p, m)| [p, ":", m].concat())?, speed.as_str()?.to_owned())))
             .collect();
-        ModelPrefs { favorites: keys(&v["favorite"]), recent, user, variants, speeds, write }
+        let context_limits = v["contextLimit"].as_object().into_iter().flatten()
+            .filter_map(|(k, lim)| {
+                let n = lim.as_u64().filter(|&n| n >= 1024)?;
+                Some((k.split_once('/').map(|(p, m)| [p, ":", m].concat())?, n))
+            })
+            .collect();
+        ModelPrefs { favorites: keys(&v["favorite"]), recent, user, variants, speeds, context_limits, write }
     }
 
     pub fn is_favorite(&self, key: &str) -> bool {
@@ -155,6 +163,29 @@ impl ModelPrefs {
         self.save();
     }
 
+    /// User-configured context window limit in tokens for `key` (`provider:id`), if overridden.
+    pub fn context_limit(&self, key: &str) -> Option<u64> {
+        self.context_limits.get(key).copied()
+    }
+
+    /// Sets or clears a user-configured context window limit for `key` (`provider:id`).
+    pub fn set_context_limit(&mut self, key: &str, limit: Option<u64>) {
+        match limit.filter(|&n| n >= 1024) {
+            Some(n) => {
+                if self.context_limits.get(key) == Some(&n) {
+                    return;
+                }
+                self.context_limits.insert(key.to_owned(), n);
+            }
+            None => {
+                if self.context_limits.remove(key).is_none() {
+                    return;
+                }
+            }
+        }
+        self.save();
+    }
+
     /// Stars or unstars `standard_key`, removing any legacy speed-variant entries that map to it.
     pub fn toggle_favorite_standard(&mut self, standard_key: &str, normalize: impl Fn(&str) -> String) {
         // One pass and one `normalize` per key: whether any key maps to it is whether `retain`
@@ -180,9 +211,15 @@ impl ModelPrefs {
         let speed: serde_json::Map<String, Value> = self.speeds.iter()
             .filter_map(|(k, sp)| Some((k.split_once(':').map(|(p, m)| format!("{p}/{m}"))?, json!(sp))))
             .collect();
+        let context_limit: serde_json::Map<String, Value> = self.context_limits.iter()
+            .filter_map(|(k, lim)| Some((k.split_once(':').map(|(p, m)| format!("{p}/{m}"))?, json!(lim))))
+            .collect();
         let mut obj = json!({ "favorite": refs(&self.favorites), "recent": refs(&self.recent), "user": user, "variant": variant });
         if !speed.is_empty() {
             obj["speed"] = Value::Object(speed);
+        }
+        if !context_limit.is_empty() {
+            obj["contextLimit"] = Value::Object(context_limit);
         }
         write(obj.to_string());
     }

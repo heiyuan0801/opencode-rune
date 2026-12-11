@@ -12,7 +12,7 @@ use opencode_ui::palette::{Pal, kit};
 
 use super::{open_url, provider_id};
 use crate::catalog;
-use crate::dialog::{AccountAction, Event, Step};
+use crate::dialog::{AccountAction, Event, Step, WEILAI};
 use crate::run;
 use crate::ui::{self, BODY};
 use crate::{AccountMenu, ConnectHost, ConnectJob, ConnectRequest};
@@ -419,6 +419,9 @@ pub(super) fn view<H: ConnectHost + 'static>(s: &H, p: &Pal, can_add: bool, iden
             .child(text(opencode_i18n::t!("dialog.provider.accounts.add")).font(BODY).color(p.muted));
         add = if can_add { add.on_press(|s: &mut H, tx: &mut Tx| add_account(s, tx)) } else { add.opacity(0.5) };
         list_col = list_col.child(add);
+    }
+    if id == WEILAI && active.is_some() && *action == AccountAction::Idle {
+        list_col = list_col.child(super::models::refresh_button::<H>(p, false));
     }
     list_col
 }

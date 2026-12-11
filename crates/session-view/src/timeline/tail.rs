@@ -474,7 +474,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     let items_row = row().key("reply-footer-items").h(COPY).gap(4.0).center_y()
         .frame_motion(INSTANT)
         .child(copy)
-        .children((!items.is_empty()).then(|| meta_row(p, items)));
+        .children((!items.is_empty()).then(|| meta_row(p, items, true)));
     let wrapper = row().key("reply-footer").h(COPY).gap(4.0).center_y()
         .children(sources.as_ref().filter(|_| shown || footer_vis).map(|c| crate::sources_chip::chip(s, p, c)))
         .child(items_row)
@@ -523,7 +523,7 @@ pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Opti
     } else {
         let Some(button) = button else { return col() };
         let copy = button.ml(if sources.is_some() { 4.0 } else { COPY_AT.0 });
-        let items_row = row().key("reply-footer-items").h(COPY).gap(4.0).center_y().frame_motion(INSTANT).child(copy).children((!items.is_empty()).then(|| meta_row(p, items)));
+        let items_row = row().key("reply-footer-items").h(COPY).gap(4.0).center_y().frame_motion(INSTANT).child(copy).children((!items.is_empty()).then(|| meta_row(p, items, keep_copy)));
         let trailing = if keep_copy { items_row } else { crate::style::hover_reveal(items_row) };
         wrapper.children(sources.as_ref().map(|c| crate::sources_chip::chip(s, p, c))).child(trailing)
     };
@@ -563,9 +563,9 @@ fn interrupted_tail(p: &Pal, items: Vec<(String, bool, Option<String>)>, ride: b
     if !items.is_empty() {
         let sep = crate::style::hover_reveal(text("\u{00b7}").key("sep-interrupted").font(META).color(p.faint));
         let meta = if ride {
-            crate::style::hover_reveal(row().key("late-meta").h(COPY).gap(4.0).center_y().ride_trailing().child(meta_row(p, items)).child(sep))
+            crate::style::hover_reveal(row().key("late-meta").h(COPY).gap(4.0).center_y().ride_trailing().child(meta_row(p, items, false)).child(sep))
         } else {
-            row().key("late-meta").h(COPY).gap(4.0).center_y().child(meta_row(p, items)).child(sep)
+            row().key("late-meta").h(COPY).gap(4.0).center_y().child(meta_row(p, items, false)).child(sep)
         };
         end = end.child(meta);
     }
@@ -574,7 +574,7 @@ fn interrupted_tail(p: &Pal, items: Vec<(String, bool, Option<String>)>, ride: b
 }
 
 /// The footer's "Model · 1s", faint, with optional sent-time tooltip on duration (`opencode#67995`).
-fn meta_row(p: &Pal, items: Vec<(String, bool, Option<String>)>) -> El {
+fn meta_row(p: &Pal, items: Vec<(String, bool, Option<String>)>, always_visible: bool) -> El {
     let mut r = row().key("meta").h(COPY).gap(4.0).center_y().a11y_hidden();
     for (k, (label, variant, tooltip)) in items.into_iter().enumerate() {
         if k > 0 && !variant {
@@ -587,7 +587,7 @@ fn meta_row(p: &Pal, items: Vec<(String, bool, Option<String>)>) -> El {
         };
         r = r.child(item);
     }
-    crate::style::hover_reveal(r)
+    if always_visible { r } else { crate::style::hover_reveal(r) }
 }
 
 /// Copy on `button`: it copies reply `id`'s words, as they stand when pressed, and ticks.

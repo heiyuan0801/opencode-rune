@@ -11,9 +11,9 @@ expected="opencode-rune $version (${OPENCODE_RUNE_BUILD_CHANNEL:?})"
 # The stable channel is the production OpenCode: its name, icons and window class (the app id
 # `apps/desktop/src/workspace/lifecycle/launch/boot.rs` sets), not the Rune build's.
 if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
-  app_name=OpenCode wm_class=ai.opencode.desktop icon_assets=$(dirname "$0")/../assets/icon-prod
+  app_name=WeiLai wm_class=ai.opencode.desktop icon_assets=$(dirname "$0")/../assets/icon-prod
 else
-  app_name="OpenCode (Rune)" wm_class=opencode-rune icon_assets=$(dirname "$0")/../assets/icon
+  app_name=WeiLai wm_class=opencode-rune icon_assets=$(dirname "$0")/../assets/icon
 fi
 
 machine=$(uname -m)

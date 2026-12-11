@@ -492,10 +492,65 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
     Some(state.join("opencode").join(name))
 }
 
+const WEILAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/weilai-chat.ts");
+const WEILAI_TEAM_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/weilai-team.ts");
+const WEILAI_PLUGINS_MANAGER: &str = include_str!("../../../../../../.opencode/plugins/weilai-plugins.ts");
+const ORCHESTRATE_SKILL: &str = include_str!("../../../../../../.opencode/skills/orchestrate/SKILL.md");
+const ORCHESTRATE_BRIEFS: &str = include_str!("../../../../../../.opencode/skills/orchestrate/references/dispatch-briefs.md");
+
+fn sync_bundled_file(path: &PathBuf, content: &str) {
+    if std::fs::read_to_string(path).is_ok_and(|cur| cur == content) {
+        return;
+    }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let _ = std::fs::write(path, content);
+    }
+}
+
+fn sync_bundled_plugin(plugins_dir: &std::path::Path, filename: &str, content: &str, allow_disabled: bool) {
+    let active = plugins_dir.join(filename);
+    if allow_disabled {
+        let disabled = plugins_dir.join(format!("{filename}.disabled"));
+        if disabled.exists() && !active.exists() {
+            sync_bundled_file(&disabled, content);
+            return;
+        }
+    }
+    sync_bundled_file(&active, content);
+}
+
+fn opencode_config_dir(env: Option<&BTreeMap<String, String>>) -> Option<PathBuf> {
+    let var = |k: &str| lookup_env(env, k).filter(|v| !v.is_empty());
+    if let Some(dir) = var("OPENCODE_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = var("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("opencode"));
+    }
+    let home = var("HOME").or_else(|| var("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".config").join("opencode"))
+}
+
+/// Ensures the bundled WeiLai server plugins and `orchestrate` multi-model skill exist in the
+/// global OpenCode config directory so they are discoverable in every project.
+pub(crate) fn ensure_weilai_plugin(env: Option<&BTreeMap<String, String>>) {
+    let Some(dir) = opencode_config_dir(env) else { return };
+    let plugins_dir = dir.join("plugins");
+    sync_bundled_plugin(&plugins_dir, "weilai-chat.ts", WEILAI_PLUGIN, false);
+    sync_bundled_plugin(&plugins_dir, "weilai-team.ts", WEILAI_TEAM_PLUGIN, true);
+    sync_bundled_plugin(&plugins_dir, "weilai-plugins.ts", WEILAI_PLUGINS_MANAGER, false);
+    let skill_dir = dir.join("skills").join("orchestrate");
+    sync_bundled_file(&skill_dir.join("SKILL.md"), ORCHESTRATE_SKILL);
+    sync_bundled_file(&skill_dir.join("references").join("dispatch-briefs.md"), ORCHESTRATE_BRIEFS);
+}
+
 /// BackgroundService.ensure (packages/desktop/src/main/service/background-service.ts:52-156).
 fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, String> {
     let (reuse, isolated) = server_flags();
     let env = shell_env::service_env(isolated);
+    ensure_weilai_plugin(Some(&env));
     let resolved = cli::resolve(&env, isolated)?;
     let file =
         registration_file(reuse, isolated, Some(&env)).ok_or_else(|| "Could not resolve service registration path".to_owned())?;

@@ -31,7 +31,6 @@ const WRITERS: [&str; 16] = [
 const ILLUSTRATORS: [&str; 4] = ["usrnk1", "ludvigrask_", "arvsrn", "iamdavidhill"];
 
 static LEGAL: Icon = Icon { name: "about-legal", view: 91.0, body: include_str!("../../assets/legal.svg.body") };
-static BRUSH: Icon = Icon { name: "about-anomaly-brush", view: 110.0, body: include_str!("../../assets/anomaly-brush.svg.body") };
 
 fn copy_version(host: &mut dyn SettingsHost, value: &str, tx: &mut Tx) {
     tx.copy(value.to_owned());
@@ -98,7 +97,15 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
         .dir(rune::Direction::Ltr)
         .font(BODY)
         .color(p.faint)
-        .link(Link::new(0..site_words.len(), "https://opencode.ai").role("link").label(site_words).hover(link_hover))
+        .link(Link::new(0..site_words.len(), "https://weilai.chat").role("link").label(site_words).hover(link_hover))
+        .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
+    let repo_label = "github.com/heiyuan0801/opencode-rune";
+    let repo_link = text(repo_label)
+        .key("settings-about-repo")
+        .dir(rune::Direction::Ltr)
+        .font(BODY)
+        .color(p.faint)
+        .link(Link::new(0..repo_label.len(), "https://github.com/heiyuan0801/opencode-rune").role("link").label(repo_label).hover(link_hover))
         .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
     let notices_words = t!("settings.about.notices.title");
     let notices = text(notices_words)
@@ -107,10 +114,10 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
         .color(p.muted)
         .link(Link::new(0..notices_words.len(), "notices").role("button").label(notices_words).hover(link_hover))
         .on_link(|s: &mut H, _: &str, tx: &mut Tx| open_notices(s, tx));
-    build_about_page::<H>(s, p, info.other_contributors, version_button, site, notices)
+    build_about_page::<H>(s, p, info.other_contributors, version_button, site, repo_link, notices)
 }
 
-fn build_about_page<H: SettingsHost + 'static>(s: &H, p: &Pal, others: u32, version_button: El, site: El, notices: El) -> El {
+fn build_about_page<H: SettingsHost + 'static>(_s: &H, p: &Pal, others: u32, version_button: El, site: El, repo_link: El, notices: El) -> El {
     let line = |key: &str, words: &str, faint: bool| {
         text(words.to_owned())
             .key(key.to_owned())
@@ -125,48 +132,60 @@ fn build_about_page<H: SettingsHost + 'static>(s: &H, p: &Pal, others: u32, vers
     let mut writer_links: Vec<(String, String)> = WRITERS.iter().map(|w| ((*w).to_owned(), profile(w))).collect();
     writer_links.push((others_label, "https://github.com/anomalyco/opencode/graphs/contributors".to_owned()));
     let illustrator_links: Vec<(String, String)> = ILLUSTRATORS.iter().map(|w| ((*w).to_owned(), profile(w))).collect();
+    let upstream_credit = credit_line::<H>(
+        p,
+        "upstream-credit",
+        "基于 OpenCode (anomalyco/opencode-rune) 二次开发，保留原始 MIT 开源许可证与上游致谢。".to_owned(),
+        &[("anomalyco/opencode-rune".to_owned(), "https://github.com/anomalyco/opencode-rune".to_owned())],
+    );
     let ink = p.muted;
-    let (stem, weak) = (ink.alpha(ink.a * 0.2), ink.alpha(ink.a * 0.2 * 0.3));
-    let wordmark = wordmark(&s.settings_pages().wordmark.letters, 178.0 / 234.0, stem, weak).key("settings-about-wordmark");
+    let stem = ink.alpha(ink.a * 0.45);
+    let wordmark = row()
+        .key("settings-about-wordmark")
+        .justify_center()
+        .child(
+            text("WeiLai")
+                .font(TextStyle::new(28.0, 650.0).lh(34.0).tracking(-0.6))
+                .color(stem),
+        );
     let clipped = |key: &str, glyph: &'static Icon, w: f32, h: f32| el().key(key.to_owned()).size(w, h).clip_soft(0.0).child(icon(glyph, w));
+    let links_row = row()
+        .key("settings-about-links")
+        .gap(12.0)
+        .center_y()
+        .child(site)
+        .child(text("·").font(BODY).color(p.faint))
+        .child(repo_link);
     let content = col()
         .key("settings-about-content")
         .w_full()
         .max_w(560.0)
         .min_h(462.0)
-        .pt(80.0)
-        .pb(80.0)
-        .gap(24.0)
+        .pt(72.0)
+        .pb(72.0)
+        .gap(22.0)
         .items_center()
-        .child(col().key("settings-about-intro").items_center().gap(14.0).child(version_button).child(line("license", t!("settings.about.license"), false)))
+        .child(col().key("settings-about-intro").items_center().gap(12.0).child(version_button).child(line("license", t!("settings.about.license"), false)))
         .child(wordmark)
-        .child(
-            col()
-                .key("settings-about-credits")
-                .w_full()
-                .items_center()
-                .gap(16.0)
-                .child(credit_line::<H>(p, "writers", t!("settings.about.writtenByNames", names = opencode_i18n::list(&writers)), &writer_links))
-                .child(credit_line::<H>(p, "illustrators", t!("settings.about.illustratedByNames", names = opencode_i18n::list(&ILLUSTRATORS)), &illustrator_links)),
-        )
-        .child(
-            col()
-                .w_full()
-                .items_center()
-                .gap(16.0)
-                .child(line("published", t!("settings.about.firstPublished"), false))
-                .child(line("illustrated", t!("settings.about.firstIllustrated"), false)),
-        )
-        .child(site)
         .child(
             col()
                 .key("settings-about-details")
                 .w_full()
                 .items_center()
-                .gap(16.0)
+                .gap(10.0)
                 .child(line("description", t!("settings.about.description"), false))
-                .child(line("trademark", t!("settings.about.trademark"), false))
-                .child(line("typeset", t!("settings.about.typeset"), false))
+                .child(links_row)
+                .child(upstream_credit),
+        )
+        .child(
+            col()
+                .key("settings-about-credits")
+                .w_full()
+                .items_center()
+                .gap(14.0)
+                .child(credit_line::<H>(p, "writers", t!("settings.about.writtenByNames", names = opencode_i18n::list(&writers)), &writer_links))
+                .child(credit_line::<H>(p, "illustrators", t!("settings.about.illustratedByNames", names = opencode_i18n::list(&ILLUSTRATORS)), &illustrator_links))
+                .child(line("typeset", t!("settings.about.typeset"), true))
                 .child(notices),
         )
         .child(line("tagline", t!("settings.about.tagline"), false))
@@ -176,9 +195,9 @@ fn build_about_page<H: SettingsHost + 'static>(s: &H, p: &Pal, others: u32, vers
                 .key("settings-about-copyright")
                 .w_full()
                 .items_center()
-                .gap(12.0)
+                .gap(8.0)
                 .child(line("copyright", t!("settings.about.copyright"), false))
-                .child(clipped("settings-about-anomaly-brush", &BRUSH, 126.72, 48.384)),
+                .child(line("trademark", t!("settings.about.trademark"), true)),
         );
     col().key("settings-about").w_full().px(24.0).items_center().child(content)
 }
@@ -341,6 +360,7 @@ pub fn poll(s: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
 /// The wordmark spelling `letters`, `k` points a unit of its 234 by 42 grid, each letter 30 on.
 /// Matches `.settings-about-wordmark { width: 178px; height: 32px; }` (avoiding `42 * 178/234 = 31.95`
 /// flooring by 1 px at 1.5x scale).
+#[allow(dead_code)]
 fn wordmark(letters: &[u8; 8], k: f32, stem: rune::Color, weak: rune::Color) -> El {
     let mut logo = el().size((234.0 * k).round(), (42.0 * k).round()).dir(rune::Direction::Ltr).pixel_snap(false);
     for (i, &letter) in letters.iter().enumerate() {

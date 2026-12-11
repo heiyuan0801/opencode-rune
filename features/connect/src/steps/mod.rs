@@ -34,7 +34,7 @@ pub(super) const CONSOLE_URL: &str = "https://opencode.ai/console";
 pub fn inputs_id(d: &Dialog) -> String {
     let Some(p) = &d.provider else { return "picker".into() };
     let step = match &p.step {
-        Step::Models => "models".to_owned(),
+        Step::Models | Step::GatewayModels(_) => "models".to_owned(),
         Step::Accounts { .. } => "accounts".to_owned(),
         s => match s.connect() {
             Some(Conn::Form(_, f)) => format!("form:{}", f.key()),

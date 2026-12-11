@@ -67,29 +67,30 @@ fn single(s: &mut App, uid: &str, at: PopupAnchor, tx: &mut Tx) {
     session_menu::hydrate(s);
     let Some(t) = s.tab(uid).cloned() else { return };
     let target = crate::view::tab_strip::target(s, &t);
-    let own = sec::state(s).doc.section_of(uid).map(|x| x.id.clone());
-    let mut lines = vec![Line::Extra(Item::new("sec:new", t!("rune.sections.new")).keycaps(group_keys()))];
-    if let Some(m) = move_menu(s, own.as_deref()) {
-        lines.push(Line::Sub { id: "sec:move".into(), title: t!("rune.sections.moveTo").into(), menu: m });
-    }
-    if own.is_some() {
-        lines.push(Line::Extra(Item::new("sec:out", t!("rune.sections.removeFrom"))));
-    }
-    let mut rest = session_menu::lines(s, &target);
-    // The session's own menu has no Archive on a tab; with several at hand it's one press away.
-    if !t.is_draft() && matches!(rest.last(), Some(Line::Item(i)) if i.id == "delete") {
-        rest.insert(rest.len() - 2, Line::Extra(Item::new("archive", t!("common.archive"))));
-    }
-    if !rest.is_empty() {
-        lines.push(Line::Sep);
-        lines.extend(rest);
-    }
+    let lines = if t.is_draft() {
+        let own = sec::state(s).doc.section_of(uid).map(|x| x.id.clone());
+        let mut lines = vec![Line::Extra(Item::new("sec:new", t!("rune.sections.new")).keycaps(group_keys()))];
+        if let Some(m) = move_menu(s, own.as_deref()) {
+            lines.push(Line::Sub { id: "sec:move".into(), title: t!("rune.sections.moveTo").into(), menu: m });
+        }
+        if own.is_some() {
+            lines.push(Line::Extra(Item::new("sec:out", t!("rune.sections.removeFrom"))));
+        }
+        let rest = session_menu::lines(s, &target);
+        if !rest.is_empty() {
+            lines.push(Line::Sep);
+            lines.extend(rest);
+        }
+        lines
+    } else {
+        session_menu::lines(s, &target)
+    };
     s.finish_rename(true);
     s.kernel.slots.get_mut(&session_menu::MENUS).on = Some(target.clone());
     tx.instant();
     let uids = vec![uid.to_owned()];
     let again = at.clone();
-    popup::open(s, session_menu::menu(&lines), at, tx, move |s: &mut App, picked, tx| {
+    popup::open_drawn(s, session_menu::menu(&lines), at, tx, move |s: &mut App, picked, tx| {
         s.kernel.slots.get_mut(&session_menu::MENUS).on = None;
         tx.instant();
         match picked {

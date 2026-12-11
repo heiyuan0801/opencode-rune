@@ -100,7 +100,7 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
         s.model_flyout_dismissed(tx);
     }));
     list = list.child(separator(p, "details-separator"));
-    list = list.child(details(p, model, pk.catalog.limits.get(&model.key).copied().unwrap_or(0)));
+    list = list.child(details(p, model, pk.effective_limit(&model.key).unwrap_or(0)));
     let menu = super::hover::flyout::<S>(pop::surface::<S>(p, MENU, "effort-flyout", opencode_i18n::t!("ui.promptInput.chooseVariant")).w(W).child(list));
     let mut placed = menu.anchored("effort-anchor", Side::Right, Align::Start, GAP).anchored_round();
     // Match Official `placeFlyout` (`select-dialog-machine.ts:554-572`): keep full 160 pt width
