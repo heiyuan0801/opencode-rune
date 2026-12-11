@@ -21,6 +21,7 @@ pub use self::view::{Body, Frame, body, frame};
 pub const CONSOLE: &str = "opencode";
 pub const CLAUDE: &str = "claude-agent";
 pub const WEILAI: &str = "weilai-chat";
+pub const CUSTOM_OPENAI: &str = "custom-openai";
 /// `claude` gets 30 s to start and 30 more to read each model's context size.
 pub const CLAUDE_CHECK_TIMEOUT_S: f64 = 65.0;
 

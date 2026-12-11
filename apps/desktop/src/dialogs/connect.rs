@@ -82,6 +82,11 @@ impl ConnectHost for App {
         true
     }
 
+    fn open_custom_provider(&mut self, tx: &mut Tx) -> bool {
+        App::open_custom_provider(self, tx);
+        true
+    }
+
     fn active_directory(&self) -> String {
         match &*self.route {
             crate::Route::Session { id, .. } => self.session(id).map(|s| s.directory.clone()).unwrap_or_default(),
@@ -245,6 +250,10 @@ impl App {
     pub fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx) {
         if provider == Some("weilai-chat") {
             self.open_weilai_auth(tx);
+            return;
+        }
+        if provider == Some("custom-openai") || provider.is_some_and(|p| p.starts_with("custom-openai-")) {
+            self.open_custom_provider(tx);
             return;
         }
         open(self, provider, from_settings, tx);

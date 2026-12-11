@@ -305,6 +305,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
         false
     }
 
+    /// Optional native Custom OpenAI-compatible provider dialog override. Returns true if handled.
+    fn open_custom_provider(&mut self, _tx: &mut Tx) -> bool {
+        false
+    }
+
     /// Folder for a composer-launched sign-in (the active session's or draft's directory).
     fn active_directory(&self) -> String;
     /// Active composer directory for per-location `/api/agent` reads (`None` off a composer page,

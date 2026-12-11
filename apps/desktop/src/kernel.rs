@@ -238,6 +238,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::attachments::ComposerInputFeature);
     b.with_feature(&crate::connect::ConnectFeature);
     b.with_feature(&crate::weilai_auth::WeiLaiAuthFeature);
+    b.with_feature(&crate::custom_provider::CustomProviderFeature);
     b.with_feature(&crate::team::TeamFeature);
     #[cfg(not(target_arch = "wasm32"))]
     b.with_feature(&crate::dictation::DictationFeature);

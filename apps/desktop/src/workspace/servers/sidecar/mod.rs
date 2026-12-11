@@ -678,6 +678,7 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
 }
 
 const WEILAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/weilai-chat.ts");
+const CUSTOM_OPENAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/custom-openai.ts");
 const WEILAI_TEAM_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/weilai-team.ts");
 const WEILAI_PLUGINS_MANAGER: &str = include_str!("../../../../../../.opencode/plugins/weilai-plugins.ts");
 const ORCHESTRATE_SKILL: &str = include_str!("../../../../../../.opencode/skills/orchestrate/SKILL.md");
@@ -724,6 +725,7 @@ pub(crate) fn ensure_weilai_plugin(env: Option<&BTreeMap<String, String>>) {
     let Some(dir) = opencode_config_dir(env) else { return };
     let plugins_dir = dir.join("plugins");
     sync_bundled_plugin(&plugins_dir, "weilai-chat.ts", WEILAI_PLUGIN, false);
+    sync_bundled_plugin(&plugins_dir, "custom-openai.ts", CUSTOM_OPENAI_PLUGIN, false);
     sync_bundled_plugin(&plugins_dir, "weilai-team.ts", WEILAI_TEAM_PLUGIN, true);
     sync_bundled_plugin(&plugins_dir, "weilai-plugins.ts", WEILAI_PLUGINS_MANAGER, false);
     let skill_dir = dir.join("skills").join("orchestrate");

@@ -25,7 +25,7 @@ const DESCRIPTION: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.
 /// sign-ins live in the MCPs dialog (`providers/connect/dialog.tsx:288,316`, `opencode#66897`).
 /// Go is listed only with a saved Go key, before OpenCode (`providers/connect/dialog.tsx`, `#65466`).
 // `packages/app/src/providers/catalog/order.ts` (`opencode#66736`), with WeiLai.Chat pinned first.
-const POPULAR: [&str; 11] = ["weilai-chat", "opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
+const POPULAR: [&str; 12] = ["weilai-chat", "custom-openai", "opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
 
 fn popular_rank(id: &str) -> usize {
     POPULAR.iter().position(|&p| p == id).unwrap_or(POPULAR.len())
@@ -33,7 +33,11 @@ fn popular_rank(id: &str) -> usize {
 
 /// Muted note beside OpenCode Go while unconnected (`providerNote`, `#65466`).
 fn provider_note(id: &str) -> Option<&'static str> {
-    (id == "opencode-go").then(|| opencode_i18n::t!("dialog.provider.opencodeGo.tagline"))
+    match id {
+        "opencode-go" => Some(opencode_i18n::t!("dialog.provider.opencodeGo.tagline")),
+        "custom-openai" => Some("自定义 OpenAI 兼容地址、API Key 与模型"),
+        _ => None,
+    }
 }
 
 pub struct Row {
@@ -50,7 +54,7 @@ pub fn groups(host: &dyn ConnectHost) -> Vec<(&'static str, Vec<Row>)> {
     let query = open.map_or(String::new(), |o| o.search.text.trim().to_owned());
     let fold = ui::search_fold();
     let list = catalog::integrations(host, crate::connect_dir(host)).unwrap_or_default();
-    let rows: Vec<Row> = list
+    let mut rows: Vec<Row> = list
         .iter()
         .filter(|i| i.source.as_deref() != Some("mcp"))
         // OpenCode Go connects through OpenCode: listed only for someone who saved a Go key (`#65466`).
@@ -61,9 +65,20 @@ pub fn groups(host: &dyn ConnectHost) -> Vec<(&'static str, Vec<Row>)> {
             name: i.name.clone(),
             account: i.connections.first().map(|c| c.label.clone()),
             needs_sign_in: i.connections.first().is_some_and(|c| c.status.is_some()),
-            disabled: i.connect_methods().is_empty() && i.accounts().is_empty(),
+            disabled: i.id != dialog::CUSTOM_OPENAI && i.connect_methods().is_empty() && i.accounts().is_empty(),
         })
         .collect();
+    if !rows.iter().any(|r| r.id == dialog::CUSTOM_OPENAI)
+        && fold.contains("custom-openai 自定义 OpenAI 兼容 custom api key baseurl", &query)
+    {
+        rows.push(Row {
+            id: dialog::CUSTOM_OPENAI.to_owned(),
+            name: "自定义 OpenAI 兼容".to_owned(),
+            account: None,
+            needs_sign_in: false,
+            disabled: false,
+        });
+    }
     let connected = |r: &Row| r.account.is_some();
     let (mut connected_rows, rest): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(connected);
     // Popular providers keep their Popular order; the rest are alphabetical after them (opencode#66897).
@@ -132,6 +147,10 @@ pub fn title(host: &dyn ConnectHost) -> String {
 fn pick(host: &mut dyn ConnectHost, id: &str, tx: &mut Tx) {
     tx.instant();
     if id == dialog::WEILAI && host.open_weilai_auth(tx) {
+        crate::close(host, tx);
+        return;
+    }
+    if id == dialog::CUSTOM_OPENAI && host.open_custom_provider(tx) {
         crate::close(host, tx);
         return;
     }

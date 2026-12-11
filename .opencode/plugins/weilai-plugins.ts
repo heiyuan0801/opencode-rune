@@ -11,6 +11,7 @@ type Scope = "global" | "project"
 type Template = "tool" | "hook" | "rpc"
 const builtins = new Map([
   ["weilai-chat.ts", { name: "WeiLai.Chat", description: "账号连接与模型发现", core: true }],
+  ["custom-openai.ts", { name: "自定义 OpenAI 兼容", description: "自定义地址、Key 与模型", core: true }],
   ["weilai-team.ts", { name: "多 Worker 协作", description: "多 Worker 协作与回报", core: false }],
   ["weilai-plugins.ts", { name: "插件管理", description: "插件安装与启停管理", core: true }],
 ])
