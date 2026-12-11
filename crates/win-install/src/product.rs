@@ -4,7 +4,7 @@
 pub const EXE: &str = "opencode-desktop.exe";
 /// The publisher name shown in Apps & features and the Windows file properties.
 pub const PUBLISHER: &str = "WeiLai";
-pub const HOMEPAGE: &str = "https://opencode.ai";
+pub const HOMEPAGE: &str = "https://weilai.chat";
 /// The production scheme and app ID from `packages/desktop/electron-builder.config.ts`.
 pub const OPENCODE_SCHEME: &str = "opencode";
 pub const STABLE_ID: &str = "ai.opencode.desktop";
@@ -69,8 +69,7 @@ impl Product {
             v.filter(|v| !v.is_empty())
         }
         let name = set(title).unwrap_or_else(|| default_name(channel));
-        // Electron production installs under its app ID (packages/desktop/resources/windows/installer.nsh).
-        let folder = if channel == Some("stable") { STABLE_ID.to_owned() } else { folder_of(name) };
+        let folder = folder_of(name);
         Product {
             name: name.to_owned(),
             folder,

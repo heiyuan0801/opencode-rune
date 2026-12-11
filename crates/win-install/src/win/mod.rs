@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::{EXE, OPENCODE_SCHEME, Product};
 
 mod electron;
+mod folder_picker;
 pub(crate) mod folders;
 mod location;
 mod process;
@@ -15,6 +16,7 @@ mod registry;
 mod scheme;
 mod shortcut;
 
+pub use folder_picker::choose_install_folder;
 pub use location::InstallLocation;
 pub use process::{close_running, file_sha256, raw_command_line, running_under};
 pub use receipt::{RECEIPT, has_receipt, installed_by_setup, write_receipt};
