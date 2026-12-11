@@ -356,7 +356,7 @@ pub fn build() -> Kernel<App> {
     macro_rules! reg_slots { ($($s:path),+ $(,)?) => { $(b.register_slot(&$s);)+ }; }
     reg_slots!(
         crate::layout_state::PEEK, crate::layout_state::PEEK_INPUT,
-        crate::app::VIEW_RUNS, crate::app::DISPLAY_HZ, crate::app::OUTPUT_ERRORS,
+        crate::app::VIEW_RUNS, crate::app::DISPLAY_HZ, crate::app::ACTIVE_RENDERER, crate::app::OUTPUT_ERRORS,
         crate::app::CODE_WRAP, crate::app::MATH, crate::app::FRAMED,
         crate::app::FIXTURE_SENDS, crate::app::AGENT_HOVER,
         crate::open_story::OPEN_DEMO, crate::session_catalog::CATALOG,
@@ -373,6 +373,8 @@ pub fn build() -> Kernel<App> {
         crate::session::pages::HOVER_PREFETCH, crate::view::home::list::HOME_HOVER,
         crate::plugin_host::WINDOW_SLOT_REGIONS, crate::knobs::SAVED_KNOBS,
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    b.register_slot(&crate::servers::sidecar::VERSION_NOTICE);
     #[cfg(feature = "stories")]
     b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();

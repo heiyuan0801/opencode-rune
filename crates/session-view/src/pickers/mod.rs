@@ -180,6 +180,9 @@ pub struct PickersState {
     pub header_menu: workspace::HeaderMenu,
     /// Explicit state machine for the open overlay (`Closed | Model | Menu`).
     pub menu: menu::State,
+    /// Optional provider id restricting the open model dialog (`DialogSelectModel provider="..."`,
+    /// `opencode#69823`). Cleared on close and normal opens.
+    pub provider_filter: Option<String>,
     pub search: TextEdit,
     pub vendor_filter: ModelVendorFilter,
     pub(crate) active: Highlight,

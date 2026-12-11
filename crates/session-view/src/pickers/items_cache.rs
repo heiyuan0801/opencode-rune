@@ -154,6 +154,7 @@ impl ModelItemsStamp {
 struct CachedModelItems {
     stamp: ModelItemsStamp,
     query: String,
+    provider_filter: Option<String>,
     current_provider: String,
     current_id: String,
     items: PickerItems,
@@ -173,6 +174,7 @@ impl ModelItemsCache {
         &self,
         stamp: &ModelItemsStamp,
         query: &str,
+        provider_filter: Option<&str>,
         current_provider: &str,
         current_id: &str,
     ) -> Option<PickerItems> {
@@ -180,6 +182,7 @@ impl ModelItemsCache {
         let entry = borrow.as_ref()?;
         if entry.stamp == *stamp
             && entry.query == query
+            && entry.provider_filter.as_deref() == provider_filter
             && entry.current_provider == current_provider
             && entry.current_id == current_id
         {
@@ -193,6 +196,7 @@ impl ModelItemsCache {
         &self,
         stamp: ModelItemsStamp,
         query: &str,
+        provider_filter: Option<&str>,
         current_provider: &str,
         current_id: &str,
         items: PickerItems,
@@ -202,6 +206,7 @@ impl ModelItemsCache {
             Some(entry) => {
                 entry.stamp = stamp;
                 query.clone_into(&mut entry.query);
+                entry.provider_filter = provider_filter.map(str::to_owned);
                 current_provider.clone_into(&mut entry.current_provider);
                 current_id.clone_into(&mut entry.current_id);
                 entry.items = items;
@@ -210,6 +215,7 @@ impl ModelItemsCache {
                 *borrow = Some(CachedModelItems {
                     stamp,
                     query: query.to_owned(),
+                    provider_filter: provider_filter.map(str::to_owned),
                     current_provider: current_provider.to_owned(),
                     current_id: current_id.to_owned(),
                     items,
@@ -232,11 +238,12 @@ impl Pickers {
         let cat = &*self.catalog;
         let state = &*self.state;
         let stamp = ModelItemsStamp::capture(self, cat, state);
-        if let Some(hit) = state.items_cache.get(&stamp, &state.search.text, current_provider, current_id) {
+        let provider_filter = state.provider_filter.as_deref();
+        if let Some(hit) = state.items_cache.get(&stamp, &state.search.text, provider_filter, current_provider, current_id) {
             return hit;
         }
         let built = PickerItems::from_vec(build());
-        state.items_cache.store(stamp, &state.search.text, current_provider, current_id, built.clone());
+        state.items_cache.store(stamp, &state.search.text, provider_filter, current_provider, current_id, built.clone());
         built
     }
 
