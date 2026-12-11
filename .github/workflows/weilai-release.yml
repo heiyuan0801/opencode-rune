@@ -10,6 +10,15 @@ on:
         description: "Release tag to build and attach assets to (e.g. v2026.12.11). Defaults to vYYYY.MM.DD."
         required: false
         type: string
+      platforms:
+        description: "Platforms to build (default: all)"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - macos
+          - windows
 
 permissions:
   contents: read
@@ -55,6 +64,7 @@ jobs:
 
   build-macos:
     needs: [prepare]
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'macos'
     strategy:
       fail-fast: false
       matrix:
@@ -146,6 +156,7 @@ jobs:
 
   build-windows:
     needs: [prepare]
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'windows'
     strategy:
       fail-fast: false
       matrix:
