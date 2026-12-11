@@ -1,37 +1,5 @@
-//! Windows: a per-user install that replaces itself folder by folder.
-//!
-//! The install model, which the Windows installer lays out:
-//!
-//! ```text
-//! %LOCALAPPDATA%\Programs\OpenCode Rune\            the install root: Start menu shortcut,
-//!   opencode-desktop.exe                            taskbar pin, toast activator and
-//!                                                   uninstall entry all point in here
-//! %LOCALAPPDATA%\Programs\.OpenCode Rune.staged\    the next version, verified, beside it
-//! %LOCALAPPDATA%\Programs\.OpenCode Rune.old-<pid>\ the previous one while the swap runs
-//! %LOCALAPPDATA%\rune-opencode\Cache\Updates\       downloads, the helper's copy and its log
-//! %LOCALAPPDATA%\rune-opencode\Cache\Updates\ready  the version staged, so a restart knows it
-//! ```
-//!
-//! Why: a per-user folder needs no administrator to replace, as Hex's and VS Code's user
-//! installs; Windows locks a running program's files, so the swap waits for the app to exit;
-//! renaming a folder is atomic within a volume, and staging beside the root keeps it on the same
-//! volume; the root's path never changes, so nothing that points into it needs updating; and
-//! the previous folder stays until the new one is in place, so a failed swap puts it back.
-//!
-//! A check reads the feed's `windows-x64-zst` (or `windows-arm64-zst`) `.tar.zst` target,
-//! falling back to the legacy `windows-x64` / `windows-arm64` `.zip` target. The download's size
-//! and SHA-256 must match the manifest's, every program and library
-//! in it must carry a trusted Authenticode signature from [`EXPECTED_PUBLISHER`], and it unpacks
-//! beside the root. Clicking Update / Install and restart hard-links the staged version's own
-//! executable into the updates folder (a copy across volumes) and starts it as the helper (`--apply-update`, see
-//! `apply.rs`), which waits for this process to exit, swaps the folders and starts the new
-//! version with the same arguments. Windows never installs on plain quit (`platform.ts:30`).
-//!
-//! Only the setup's install replaces itself: its root carries the setup's receipt
-//! (`install.json`, `win_install::write_receipt`), which the helper's swap carries into each new
-//! version. Any other copy (a zip run in place, a folder this user can't write) keeps checking
-//! and offers the setup's download instead. `DisableUpdates` under
-//! `SOFTWARE\Policies\Anomaly\OpenCode` (machine or user) turns the updater off.
+//! Windows release updates open the GitHub installer. Debug loopback feeds
+//! exercise the existing same-volume staging and post-exit replacement flow.
 
 pub(super) mod bundle;
 pub(super) mod receipt;
@@ -55,8 +23,6 @@ pub const EXE: &str = "opencode-desktop.exe";
 /// `verify-windows` job reads it from here.
 pub const EXPECTED_PUBLISHER: &str = "Anomaly Innovations, Inc https://anoma.ly/";
 
-pub use authenticode::ACCEPTED_PUBLISHERS;
-
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -70,12 +36,10 @@ struct Staged {
     dir: PathBuf,
 }
 
-/// Whose builds an update may carry.
+/// How an update may be delivered for this build.
 enum Trust {
-    /// Programs and libraries Windows trusts, signed by [`EXPECTED_PUBLISHER`]: the release feed,
-    /// and a debug build's feed anywhere but this machine.
-    Publisher,
-    /// Anything, signed or not: a debug build's loopback feed, since local builds aren't signed.
+    ExternalOnly,
+    /// Unsigned packages are allowed only from a debug build's local feed.
     Anything,
 }
 
@@ -84,22 +48,18 @@ pub struct Windows {
     version: String,
     root: PathBuf,
     trust: Trust,
-    /// The setup's receipt (`install.json`) names this install, so it replaces itself; any other
-    /// copy only links to the setup.
-    owned: bool,
     staged: Mutex<Option<Staged>>,
     /// The arguments to start the new version with.
     args: Vec<std::ffi::OsString>,
 }
 
-/// The updater for the install `exe` runs from: on with the release feed in a build that
-/// [`EXPECTED_PUBLISHER`] signed, or with `OPENCODE_RUNE_UPDATE_FEED` in a debug build. Runs on
-/// the updater's worker thread: it reads the exe's signature and sweeps the install's siblings.
+/// Packaged releases use the external installer. Local development builds
+/// only check when they have an explicit debug feed.
 pub fn platform(exe: &Path, version: &str, build_channel: &str, updates: PathBuf) -> Option<Windows> {
     let (service, trust) = match feed::debug_feed() {
         Some(url) if feed::loopback(&url) => (url, Trust::Anything),
-        Some(url) => (url, Trust::Publisher),
-        None if release_signed(exe, build_channel) => (feed::WINDOWS_SERVICE_URL.to_owned(), Trust::Publisher),
+        Some(url) => (url, Trust::ExternalOnly),
+        None if build_channel != "local" => (feed::WINDOWS_SERVICE_URL.to_owned(), Trust::ExternalOnly),
         None => return None,
     };
     if !feed::allowed_update_url(&service) {
@@ -111,12 +71,12 @@ pub fn platform(exe: &Path, version: &str, build_channel: &str, updates: PathBuf
         return None;
     }
     let root = exe.parent()?.to_path_buf();
-    let owned = owned(&root, &trust);
-    sweep(&root, &updates);
-    let _ = receipt::at(&root);
+    if matches!(trust, Trust::Anything) {
+        sweep(&root, &updates);
+    }
     let facts = Facts { version: version.to_owned(), channel: feed::feed_channel(), service, updates };
     let args = rune::tooling::without_relaunch_drops(std::env::args_os().skip(1).collect());
-    Some(Windows { engine: Engine::new(facts), version: version.to_owned(), root, trust, owned, staged: Mutex::new(None), args })
+    Some(Windows { engine: Engine::new(facts), version: version.to_owned(), root, trust, staged: Mutex::new(None), args })
 }
 
 /// `HKEY_LOCAL_MACHINE` (or `HKEY_CURRENT_USER`) `\SOFTWARE\Policies\Anomaly\OpenCode`, value
@@ -127,46 +87,6 @@ fn updates_disabled_by_policy() -> bool {
     [windows_registry::LOCAL_MACHINE, windows_registry::CURRENT_USER]
         .into_iter()
         .any(|hive| hive.open(POLICY_KEY).and_then(|key| key.get_u32("DisableUpdates")).is_ok_and(|v| v != 0))
-}
-
-/// Whether this install is the setup's: its receipt names it, or (a setup from before the
-/// receipt) an Apps & features entry of the app does, and then its receipt is written now. A
-/// debug build testing a local feed counts as one.
-fn owned(root: &Path, trust: &Trust) -> bool {
-    if matches!(trust, Trust::Anything) || win_install::has_receipt(root) {
-        return true;
-    }
-    if !win_install::installed_by_setup(root) {
-        log(&format!("updater: {} has no install receipt; updates link to the setup", root.display()));
-        return false;
-    }
-    match win_install::write_receipt(root) {
-        Ok(()) => {
-            log(&format!("updater: wrote the install receipt for {}", root.display()));
-            true
-        }
-        Err(e) => {
-            log(&format!("updater: {e}; updates link to the setup"));
-            false
-        }
-    }
-}
-
-/// Only a build the release's publisher signed reads the release feed. A development build
-/// (channel `local`), a pull request's and any other unsigned build never do, so none of them
-/// replaces itself with a release by surprise.
-fn release_signed(exe: &Path, build_channel: &str) -> bool {
-    if build_channel == "local" {
-        return false;
-    }
-    let started = rune::time::Instant::now();
-    let signer = authenticode::embedded_signer(exe);
-    if signer.as_deref().is_some_and(|name| authenticode::publisher_matches(name, EXPECTED_PUBLISHER)) {
-        return true;
-    }
-    let found = signer.map_or_else(|| "no trusted signature".to_owned(), |s| format!("signed by {s}"));
-    log(&format!("updater: off: this build requires one of {} ({found}, read in {} µs)", ACCEPTED_PUBLISHERS.join(" or "), started.elapsed().as_micros()));
-    false
 }
 
 impl Platform for Windows {
@@ -182,9 +102,11 @@ impl Platform for Windows {
         {
             return Ok(Some(super::machine::Target::Installed(installed.version)));
         }
+        if matches!(self.trust, Trust::ExternalOnly) {
+            return self.engine.check_external();
+        }
         let Some(version) = self.engine.check()? else { return Ok(None) };
-        // Never overwrite an install that isn't the setup's, or one this user can't replace.
-        if !self.owned || check_replaceable(&self.root).is_err() {
+        if check_replaceable(&self.root).is_err() {
             let url = self.engine.artifact_url(&format!("{}-setup", feed::target_name()));
             return Ok(Some(super::machine::Target::External { version, url }));
         }
@@ -192,6 +114,9 @@ impl Platform for Windows {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        if matches!(self.trust, Trust::ExternalOnly) {
+            return Err("This update must be installed from the downloaded installer.".into());
+        }
         let found = self.engine.found().ok_or_else(|| "No update to download".to_owned())?;
         let matched_staged = std::iter::once(&found.target)
             .chain(found.fallback.as_ref())
@@ -238,12 +163,12 @@ impl Platform for Windows {
     }
 
     fn supports_install_on_quit(&self) -> bool {
-        self.owned
+        matches!(self.trust, Trust::Anything)
     }
 
     /// Opt-in install-on-quit (`packages/gui-plugins/src/updater/platform.ts`, `opencode#66501`).
     fn installs_on_quit(&self) -> bool {
-        self.owned && super::install_on_quit_enabled()
+        self.supports_install_on_quit() && super::install_on_quit_enabled()
     }
 
     fn install_on_quit(&self) {
@@ -337,10 +262,7 @@ impl Windows {
                     }
                     let reported = raw.trim();
                     let expected = format!("opencode-rune {expected_version} ({})", self.engine.facts.channel);
-                    let matches = match self.trust {
-                        Trust::Publisher => reported == expected,
-                        Trust::Anything => reported == expected || reported.starts_with(&format!("opencode-rune {expected_version} (")),
-                    };
+                    let matches = reported == expected || reported.starts_with(&format!("opencode-rune {expected_version} ("));
                     if !matches {
                         return Err(format!("reconstructed binary reported '{reported}', expected '{expected}'"));
                     }
@@ -367,12 +289,10 @@ impl Windows {
         binaries(app, &mut files);
         for file in &files {
             let name = file.strip_prefix(app).unwrap_or(file).display().to_string();
-            match (authenticode::signer(file), &self.trust) {
-                (Ok(signer), _) if authenticode::publisher_matches(&signer, EXPECTED_PUBLISHER) => {}
-                (Ok(signer), Trust::Anything) => log(&format!("updater: {name} is signed by {signer}; allowed from a local feed")),
-                (Err(e), Trust::Anything) => log(&format!("updater: {name}: {e}; allowed from a local feed")),
-                (Ok(signer), Trust::Publisher) => return Err(format!("{name} is signed by {signer}; expected {}", ACCEPTED_PUBLISHERS.join(" or "))),
-                (Err(e), Trust::Publisher) => return Err(format!("the update couldn't be verified: {name}: {e}")),
+            match authenticode::signer(file) {
+                Ok(signer) if authenticode::publisher_matches(&signer, EXPECTED_PUBLISHER) => {}
+                Ok(signer) => log(&format!("updater: {name} is signed by {signer}; allowed from a local feed")),
+                Err(e) => log(&format!("updater: {name}: {e}; allowed from a local feed")),
             }
         }
         log(&format!("updater: checked the signatures of {} files", files.len()));
@@ -382,6 +302,9 @@ impl Windows {
     /// Starts the staged version's executable as the helper, which swaps the folders once this
     /// process exits.
     fn hand_off(&self, relaunch: bool) -> Result<(), String> {
+        if matches!(self.trust, Trust::ExternalOnly) {
+            return Err("This update must be installed from the downloaded installer.".into());
+        }
         // The marks time each step between the click and a started helper, the wait a person
         // has before the app even starts to quit (310-665 ms in nine real updates of 25 Nov,
         // no step named): `--launch-trace` writes them with the process's other marks.
@@ -454,11 +377,7 @@ impl Windows {
         if !exe.is_file() {
             return Err(format!("the staged update lost {}", exe.display()));
         }
-        match (authenticode::signer(&exe), &self.trust) {
-            (Ok(signer), Trust::Publisher) if !authenticode::publisher_matches(&signer, EXPECTED_PUBLISHER) => Err(format!("the staged update is signed by {signer}; expected {}", ACCEPTED_PUBLISHERS.join(" or "))),
-            (Err(e), Trust::Publisher) => Err(format!("the staged update couldn't be verified: {e}")),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 }
 

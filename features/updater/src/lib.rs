@@ -1,35 +1,10 @@
-//! Keeps OpenCode (Rune) current from Anomaly's release feed.
+//! WeiLai update checks use the current GitHub release manifest. Packaged
+//! macOS and Windows builds offer the platform download for manual installation;
+//! debug loopback feeds retain staging and self-replacement.
 //!
-//! The update engine is a host service ([`service::UpdaterService`]: a state machine, download
-//! progress, and check and install actions) over a platform updater:
-//!
-//! - **macOS** (`mac.rs`): team builds download and verify a signed
-//!   bundle (code signature, signing team, Gatekeeper) into a private folder under
-//!   `~/Library/Caches/<bundle id>/Updates`, and swap it in atomically on Restart to
-//!   update, or on quit when the opt-in "Install updates on quit" setting is on (`opencode#66501`).
-//!   Local dev bundles and bare `cargo` binaries never update.
-//! - **Windows** (`windows.rs`): a per-user install verifies the download (size, SHA-256,
-//!   Authenticode), stages it beside the install folder, and swaps the folders once the app exits
-//!   (`apply.rs`, the app's own executable as the helper) on Restart to update, or without
-//!   relaunching on quit when the opt-in "Install updates on quit" setting is on (`opencode#66501`).
-//! - **Linux** (`linux.rs`): writable AppImages download, verify (size, SHA-256, and
-//!   `--appimage-extract-and-run --version`), atomically replace the running AppImage in place,
-//!   and relaunch (or swap in place on quit when "Install updates on quit" is enabled), falling
-//!   back to the direct HTTPS download link on failure. `.deb`, `.rpm`, and non-writable
-//!   AppImages open the direct download link via `xdg-open`. Snap, Flatpak, distro packages,
-//!   and bare binaries disable the updater.
-//!
-//! Stable builds follow `stable.json`; other builds with the updater enabled follow `dev.json`.
-//! They check ten seconds after launch and every ten minutes, also while an update is staged so a
-//! newer release replaces it. Only an install that is ours to replace updates itself (macOS: a
-//! writable, non-translocated team bundle; Windows: the setup's `install.json` receipt); any
-//! other copy keeps checking and links to the download. An administrator's `DisableUpdates`
-//! (macOS defaults key; Windows `SOFTWARE\Policies\Anomaly\OpenCode`) and source builds never
-//! check. The Updater plugin
-//! (`plugins/updater`) draws it, as Desktop's updater plugin does: the titlebar's Update pill while
-//! an update is ready, Settings > Updates, the toasts of a check the user asked for, and What's
-//! new. It reaches the service through the `Updater` plugin service, whose state, checks and
-//! installs this crate answers ([`state_data`], [`check_async`], [`install_async`]).
+//! Linux package handling remains platform-specific. The service checks ten
+//! seconds after launch and every ten minutes while automatic checks are enabled.
+//! The updater plugin shows status, Settings, and release notes.
 
 #[cfg(target_arch = "wasm32")]
 extern crate ureq_web as ureq;

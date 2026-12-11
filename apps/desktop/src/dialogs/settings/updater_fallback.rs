@@ -228,7 +228,7 @@ fn view(app: &App, p: &Pal) -> El {
         let lit_auto = crate::settings::search::reveal_of(app, "settings-auto-check");
         rows.push(crate::settings::pages::revealed(p, lit_auto, 20.0, auto_row));
 
-        if cfg!(any(target_os = "macos", windows)) || opencode_feature_updater::supports_install_on_quit(app) {
+        if opencode_feature_updater::supports_install_on_quit(app) {
             let quit_disabled = pref_disabled || phase == Some("download-required");
             let quit_on = !quit_disabled && install_on_quit_enabled();
             let quit_title = msg("installOnQuit.title", "Install updates on quit");

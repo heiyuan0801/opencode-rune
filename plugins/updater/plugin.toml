@@ -14,7 +14,7 @@ name = "releaseNotes"
 [[stores]]
 name = "autoCheck"
 
-# Opt-in: install downloaded updates automatically when OpenCode quits (opencode#66501).
+# Opt-in: install downloaded updates automatically when WeiLai quits (opencode#66501).
 [[stores]]
 name = "installOnQuit"
 
@@ -32,16 +32,16 @@ description = "Show What's New popups after updates"
 id = "settings-auto-check"
 page = "general"
 title = "Check for updates automatically"
-description = "Check when OpenCode starts and every 10 minutes while it runs"
+description = "Check when WeiLai starts and every 10 minutes while it runs"
 
 [[settings_search]]
 id = "settings-install-on-quit"
 page = "general"
 title = "Install updates on quit"
-description = "Automatically install downloaded updates when you quit OpenCode"
+description = "Automatically install downloaded updates when you quit WeiLai"
 
 [[settings_search]]
 id = "settings-check-updates"
 page = "general"
 title = "Check for updates"
-description = "Manually check for updates and install if available"
+description = "Manually check for a new version"
