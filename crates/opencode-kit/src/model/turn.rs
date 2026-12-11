@@ -19,9 +19,33 @@ pub fn tokens_per_second(messages: &[Message], index: usize) -> Option<f64> {
     let mut total = 0;
     for m in &messages[start.min(end)..end] {
         let Message::Assistant(a) = m else { continue };
+        let step_end = match a.streamed.get() {
+            Some(t) => Some(t),
+            None => match a.completed.get() {
+                // Step is still streaming: wait until every step in the turn finishes.
+                None => return None,
+                // Without `time.streamed`, only fall back to `completed` when no tool waited in this step.
+                Some(c) if !a.parts.iter().any(|p| matches!(p, super::Part::Tool(_))) => Some(c),
+                Some(_) => None,
+            },
+        };
+        let Some(step_end) = step_end else { continue };
+        let step_out = a.tokens().map_or(0, |t| t.output + t.reasoning);
+        if step_out == 0 {
+            continue;
+        }
+        // Prefer pure decode time (`first_token..step_end`); if a buffered proxy flushes in <50ms,
+        // fall back to `created..step_end` so burst delivery doesn't report fake 10k+ tok/s spikes.
+        let mut step_ms = a.first_token.get().map_or(0, |ft| (step_end - ft).max(0));
+        if step_ms < 50 && a.created > 0 && step_end > a.created {
+            step_ms = step_end - a.created;
+        }
+        if step_ms <= 0 {
+            continue;
+        }
         steps += 1;
-        total += (a.streamed.get()? - a.first_token.unwrap_or(a.created)).max(0);
-        output += a.tokens().map_or(0, |t| t.output + t.reasoning);
+        total += step_ms;
+        output += step_out;
     }
     if steps == 0 || output == 0 || total <= 0 {
         return None;

@@ -1,5 +1,5 @@
 //! Compact telemetry strip rendered below the composer for an active session:
-//! context usage percentage & tokens, cache read/write tokens, input/output tokens, and turn duration.
+//! turn input/output/reasoning/cache tokens, streaming tok/s, turn duration, and context usage.
 
 use std::hash::{Hash, Hasher};
 
@@ -31,6 +31,16 @@ fn format_duration_ms(ms: i64) -> String {
     }
 }
 
+struct TurnSummary {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cache_read: u64,
+    cache_write: u64,
+    duration_ms: Option<i64>,
+    tps: Option<f64>,
+}
+
 struct StripMetrics {
     context_used: u64,
     context_limit: Option<u64>,
@@ -41,9 +51,10 @@ struct StripMetrics {
     cache_read: u64,
     cache_write: u64,
     duration_ms: Option<i64>,
+    tps: Option<f64>,
 }
 
-fn last_turn_duration_ms(t: &Transcript) -> Option<i64> {
+fn last_turn_summary(t: &Transcript) -> Option<TurnSummary> {
     let last_ai = t.messages.iter().rposition(|m| matches!(m, Message::Assistant(_)))?;
     let prompt = t.messages[..last_ai]
         .iter()
@@ -60,9 +71,35 @@ fn last_turn_duration_ms(t: &Transcript) -> Option<i64> {
     let done = t.messages[from..=last_ai].iter().rev().find_map(|m| match m {
         Message::Assistant(a) => a.completed.get(),
         _ => None,
-    })?;
-    let since = started.or(first_step)?;
-    Some((done - since).max(0))
+    });
+    let duration_ms = done.zip(started.or(first_step)).map(|(done, since)| (done - since).max(0));
+
+    let mut input = 0u64;
+    let mut output = 0u64;
+    let mut reasoning = 0u64;
+    let mut cache_read = 0u64;
+    let mut cache_write = 0u64;
+    for msg in &t.messages[from..=last_ai] {
+        if let Message::Assistant(a) = msg
+            && let Some(tok) = a.tokens()
+        {
+            input = input.saturating_add(tok.input);
+            output = output.saturating_add(tok.output);
+            reasoning = reasoning.saturating_add(tok.reasoning);
+            cache_read = cache_read.saturating_add(tok.cache_read);
+            cache_write = cache_write.saturating_add(tok.cache_write);
+        }
+    }
+    let tps = opencode_kit::model::turn::tokens_per_second(&t.messages, last_ai);
+    Some(TurnSummary {
+        input,
+        output,
+        reasoning,
+        cache_read,
+        cache_write,
+        duration_ms,
+        tps,
+    })
 }
 
 fn collect_metrics(s: &App, session_id: &str) -> Option<StripMetrics> {
@@ -88,22 +125,32 @@ fn collect_metrics(s: &App, session_id: &str) -> Option<StripMetrics> {
         s.composer_ext.pickers.effective_limit(&key)
     });
     let percent = context_limit.map(|lim| ((context_used as f64 / lim as f64) * 100.0).round().clamp(0.0, 100.0) as u32);
-    let duration_ms = transcript.and_then(last_turn_duration_ms);
+    let turn = transcript.and_then(last_turn_summary);
+    let has_turn_tokens = turn.as_ref().is_some_and(|u| {
+        u.input > 0 || u.output > 0 || u.reasoning > 0 || u.cache_read > 0 || u.cache_write > 0
+    });
+    let (input, output, reasoning, cache_read, cache_write) = match (&turn, has_turn_tokens) {
+        (Some(u), true) => (u.input, u.output, u.reasoning, u.cache_read, u.cache_write),
+        _ => (tokens.input, tokens.output, tokens.reasoning, tokens.cache_read, tokens.cache_write),
+    };
+    let duration_ms = turn.as_ref().and_then(|u| u.duration_ms);
+    let tps = turn.as_ref().and_then(|u| u.tps);
     Some(StripMetrics {
         context_used,
         context_limit,
         percent,
-        input: tokens.input,
-        output: tokens.output,
-        reasoning: tokens.reasoning,
-        cache_read: tokens.cache_read,
-        cache_write: tokens.cache_write,
+        input,
+        output,
+        reasoning,
+        cache_read,
+        cache_write,
         duration_ms,
+        tps,
     })
 }
 
-/// Narrow untracked stamp for `composer_dock_hash` so token/cache/duration updates refresh the strip
-/// without subscribing `composer-dock` to unrelated transcript streaming ticks.
+/// Narrow untracked stamp for `composer_dock_hash` so token/cache/speed/duration updates refresh
+/// the strip without subscribing `composer-dock` to unrelated transcript streaming ticks.
 pub(super) fn stamp(s: &App) -> u64 {
     let crate::Route::Session { id, .. } = &*s.route else { return 0 };
     let Some(m) = collect_metrics(s, id) else { return 0 };
@@ -117,26 +164,20 @@ pub(super) fn stamp(s: &App) -> u64 {
         m.cache_read,
         m.cache_write,
         m.duration_ms,
+        m.tps.map(|v| (v * 10.0).round() as i64),
     )
         .hash(&mut h);
     h.finish() | 1
 }
 
-/// Compact telemetry strip under the composer showing context usage, cache tokens, input/output
-/// tokens, and elapsed seconds for the active session.
+/// Compact telemetry strip under the composer showing turn tokens, cache, streaming speed,
+/// elapsed duration, and context usage, aligned to the composer's exact width (`dock_w()`).
 pub(super) fn view(s: &App, p: &Pal) -> Option<El> {
     let crate::Route::Session { id, .. } = &*s.route else { return None };
     let m = collect_metrics(s, id)?;
     let font = STRIP_FONT.features("\"tnum\"");
 
-    let mut parts: Vec<El> = Vec::new();
-    let push_sep = |parts: &mut Vec<El>, idx: usize| {
-        if !parts.is_empty() {
-            parts.push(text("\u{00b7}").key(format!("sep-{idx}")).font(font).color(p.faint));
-        }
-    };
-
-    // Token breakdown: input / output (+ reasoning when present)
+    let mut left_parts: Vec<String> = Vec::new();
     let io = if m.reasoning > 0 {
         format!(
             "输入 {} · 输出 {} · 思考 {}",
@@ -147,28 +188,34 @@ pub(super) fn view(s: &App, p: &Pal) -> Option<El> {
     } else {
         format!("输入 {} · 输出 {}", format_compact_tokens(m.input), format_compact_tokens(m.output))
     };
-    parts.push(text(io).key("usage-io").font(font).color(p.faint));
+    left_parts.push(io);
 
-    // Cache tokens
     if m.cache_read > 0 || m.cache_write > 0 {
-        push_sep(&mut parts, 1);
         let cache = match (m.cache_read > 0, m.cache_write > 0) {
-            (true, true) => format!("缓存读 {} / 写 {}", format_compact_tokens(m.cache_read), format_compact_tokens(m.cache_write)),
-            (true, false) => format!("缓存命中 {}", format_compact_tokens(m.cache_read)),
+            (true, true) => format!("缓存 {} / 写 {}", format_compact_tokens(m.cache_read), format_compact_tokens(m.cache_write)),
+            (true, false) => format!("缓存 {}", format_compact_tokens(m.cache_read)),
             (false, true) => format!("缓存写 {}", format_compact_tokens(m.cache_write)),
             (false, false) => String::new(),
         };
-        parts.push(text(cache).key("usage-cache").font(font).color(p.faint));
+        left_parts.push(cache);
     }
 
-    // Last turn elapsed seconds
+    if let Some(tps) = m.tps {
+        left_parts.push(format!("{tps:.1} tok/s"));
+    }
+
     if let Some(ms) = m.duration_ms {
-        push_sep(&mut parts, 2);
-        parts.push(text(format!("耗时 {}", format_duration_ms(ms))).key("usage-duration").font(font).color(p.faint));
+        left_parts.push(format!("耗时 {}", format_duration_ms(ms)));
     }
 
-    // Context window usage + mini progress bar
-    push_sep(&mut parts, 3);
+    let left_summary = text(left_parts.join(" \u{00b7} "))
+        .key("usage-summary")
+        .font(font)
+        .color(p.faint)
+        .truncate()
+        .shrink()
+        .min_w(0.0);
+
     let ctx_color = match m.percent {
         Some(pct) if pct >= 90 => p.danger,
         Some(pct) if pct >= 75 => p.warning,
@@ -191,18 +238,18 @@ pub(super) fn view(s: &App, p: &Pal) -> Option<El> {
         ctx_group = ctx_group.child(bar);
     }
     ctx_group = ctx_group.child(text(ctx_label).font(font).color(ctx_color));
-    parts.push(ctx_group);
 
     Some(
         row()
             .key("composer-usage-strip")
             .w_full()
-            .max_w(880.0)
+            .max_w(session_view::style::dock_w())
             .pt(6.0)
             .px(4.0)
-            .gap(6.0)
+            .gap(12.0)
             .center_y()
+            .child(left_summary)
             .child(spacer())
-            .children(parts),
+            .child(ctx_group),
     )
 }
