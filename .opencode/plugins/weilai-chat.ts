@@ -77,9 +77,76 @@ const rolesSchema = {
   },
 } as const
 
+const balancePeriods = ["daily", "weekly", "monthly"] as const
+const balanceStatuses = ["ready", "needs_auth", "unavailable", "key_unavailable"] as const
+const nullableText = { type: ["string", "null"] } as const
+const nullableNumber = { type: ["number", "null"] } as const
+const balanceWindowSchema = {
+  type: "object",
+  properties: {
+    period: { enum: [...balancePeriods, "total"] },
+    used: nullableNumber,
+    limit: { type: "number" },
+    resetsAt: nullableNumber,
+  },
+  required: ["period", "used", "limit", "resetsAt"],
+  additionalProperties: false,
+} as const
+const balancePlanSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string" },
+    expiresAt: nullableNumber,
+    windows: { type: "array", items: balanceWindowSchema },
+  },
+  required: ["name", "expiresAt", "windows"],
+  additionalProperties: false,
+} as const
+type BalanceWindow = {
+  period: typeof balancePeriods[number] | "total"
+  used: number | null
+  limit: number
+  resetsAt: number | null
+}
+type BalancePlan = { name: string; expiresAt: number | null; windows: BalanceWindow[] }
+type Balance = {
+  status: typeof balanceStatuses[number]
+  method: "account" | "key" | null
+  email: string | null
+  balance: number | null
+  remaining: number | null
+  totalUsed: number | null
+  unit: string
+  subscriptions: BalancePlan[]
+  message: string | null
+}
+
+function balanceResult(status: Balance["status"], method: Balance["method"] = null, message: string | null = null): Balance {
+  return { status, method, message, email: null, balance: null, remaining: null, totalUsed: null, unit: "USD", subscriptions: [] }
+}
+
 const modelRPC = Rpc.define({
   id: "rune.weilai-chat",
   methods: {
+    getBalance: {
+      input: { type: "object", additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          status: { enum: balanceStatuses },
+          method: { enum: ["account", "key", null] },
+          email: nullableText,
+          balance: nullableNumber,
+          remaining: nullableNumber,
+          totalUsed: nullableNumber,
+          unit: { type: "string" },
+          subscriptions: { type: "array", items: balancePlanSchema },
+          message: nullableText,
+        },
+        required: ["status", "method", "email", "balance", "remaining", "totalUsed", "unit", "subscriptions", "message"],
+        additionalProperties: false,
+      },
+    },
     refresh: {
       input: { type: "object", additionalProperties: false },
       output: {
@@ -362,6 +429,126 @@ async function accountRequest<T>(path: string, signal: AbortSignal, options: Req
   if (!response.ok) throw new AccountError(response.status === 401 || response.status === 403, detail || `WeiLai.Chat 请求失败 (HTTP ${response.status})`)
   if (!body || body.code !== 0 || body.data === undefined) throw new AccountError(false, detail || "WeiLai.Chat 返回了无效响应")
   return body.data
+}
+
+function fields(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function displayText(value: unknown) {
+  return typeof value === "string" ? value.trim().slice(0, 320) || null : null
+}
+
+function amount(value: unknown) {
+  const number = typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value) : value
+  return typeof number === "number" && Number.isFinite(number) ? number : null
+}
+
+function dateTime(value: unknown) {
+  const ms = typeof value === "string" ? Date.parse(value) : NaN
+  return Number.isFinite(ms) && ms > 0 ? ms : null
+}
+
+const dayMs = 86_400_000
+const periodDays = { daily: 1, weekly: 7, monthly: 30 }
+
+function parsePlan(value: unknown, fallbackName = "订阅套餐"): BalancePlan {
+  // Sub2API backend/internal/handler/subscription_handler.go joins subscription and progress.
+  const row = fields(value)
+  const subscription = row.subscription ? fields(row.subscription) : row
+  const progress = fields(row.progress)
+  const group = fields(subscription.group)
+  const windows: BalanceWindow[] = []
+  for (const period of balancePeriods) {
+    const window = fields(progress[period])
+    const limit = amount(window.limit_usd ?? window.limit ?? subscription[period + "_limit_usd"] ?? group[period + "_limit_usd"])
+    if (limit === null || limit <= 0) continue
+    const start = dateTime(window.window_start ?? subscription[period + "_window_start"])
+    const reset = dateTime(window.resets_at ?? window.reset_at ?? subscription[period + "_reset_at"])
+      ?? (start !== null ? start + periodDays[period] * dayMs : null)
+    const used = amount(window.used_usd ?? window.used ?? subscription[period + "_usage_usd"] ?? subscription[period + "_used_usd"])
+    windows.push({ period, used: used !== null ? Math.max(0, used) : null, limit, resetsAt: reset })
+  }
+  return {
+    name: displayText(progress.group_name ?? subscription.group_name ?? group.name) ?? fallbackName,
+    expiresAt: dateTime(progress.expires_at ?? subscription.expires_at),
+    windows,
+  }
+}
+
+function accountSubscriptions(active: unknown, progress: unknown, summary: unknown) {
+  const rows = new Map<string, BalancePlan>()
+  const summaryRows = fields(summary).subscriptions
+  for (const items of [summaryRows, active, progress]) {
+    if (!Array.isArray(items)) continue
+    for (const raw of items.slice(0, 50)) {
+      const row = fields(raw)
+      const sub = row.subscription ? fields(row.subscription) : row
+      const id = sub.id ?? sub.group_id
+      if (typeof id !== "number" && typeof id !== "string") continue
+      const key = String(id)
+      const plan = parsePlan(row)
+      const previous = rows.get(key)
+      if (previous) {
+        plan.windows = balancePeriods.flatMap((period) => {
+          const prior = previous.windows.find((window) => window.period === period)
+          const next = plan.windows.find((window) => window.period === period)
+          if (!next) return prior ? [prior] : []
+          return [{ ...next, used: next.used ?? prior?.used ?? null, resetsAt: next.resetsAt ?? prior?.resetsAt ?? null }]
+        })
+      }
+      rows.set(key, plan)
+    }
+  }
+  return [...rows.values()]
+}
+
+async function keyBalance(apiKey: string, signal: AbortSignal): Promise<Balance> {
+  const result = balanceResult("key_unavailable", "key", "当前使用 API Key 登录，可前往 WeiLai.Chat 网页端查看余额。")
+  try {
+    const response = await fetch(baseURL + "/usage", {
+      headers: { Authorization: "Bearer " + apiKey, Accept: "application/json" }, redirect: "error", signal,
+    })
+    if (response.status === 401 || response.status === 403) {
+      return balanceResult("needs_auth", "key", "API Key 无效或权限不足，请重新连接 WeiLai.Chat。")
+    }
+    if (response.status >= 500 || response.status === 429) {
+      return balanceResult("unavailable", "key", "WeiLai.Chat 暂时无法查询余额，请重试。")
+    }
+    if (!response.ok) return result
+    const payload = await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) return null
+      throw error
+    })
+    const raw = fields(payload)
+    const usage = raw.code === 0 ? fields(raw.data) : raw
+    if (usage.isValid === false) return result
+    const quota = fields(usage.quota)
+    const planName = displayText(usage.planName)
+    const subscriptions: BalancePlan[] = []
+    if (usage.subscription && typeof usage.subscription === "object") {
+      subscriptions.push(parsePlan(usage.subscription, planName ?? "订阅套餐"))
+    }
+    const limit = amount(quota.limit)
+    if (limit !== null && limit > 0) {
+      subscriptions.push({ name: planName ?? "API Key 配额", expiresAt: null, windows: [
+        { period: "total", limit, used: amount(quota.used), resetsAt: null },
+      ] })
+    }
+    const balance = amount(usage.balance)
+    const total = fields(fields(usage.usage).total)
+    const totalUsed = amount(total.cost)
+    const reportedRemaining = amount(quota.remaining ?? usage.remaining)
+    const remaining = reportedRemaining !== null && reportedRemaining >= 0 ? reportedRemaining : null
+    if (balance === null && remaining === null && totalUsed === null && !subscriptions.length && planName === null) return result
+    return {
+      ...balanceResult("ready", "key"), balance, remaining, totalUsed,
+      unit: displayText(quota.unit ?? usage.unit) ?? "USD",
+      subscriptions: !subscriptions.length && planName ? [{ name: planName, expiresAt: null, windows: [] }] : subscriptions,
+    }
+  } catch {
+    return balanceResult("unavailable", "key", signal.aborted ? "查询超时，请重试。" : "无法连接 WeiLai.Chat，请重试。")
+  }
 }
 
 function credentials(result: LoginResult, email?: string): Credential.OAuth {
@@ -739,7 +926,63 @@ export default Plugin.define({
       return done
     }
 
+    const getBalance = async (requestSignal: AbortSignal): Promise<Balance> => {
+      const deadline = AbortSignal.any([requestSignal, signal, AbortSignal.timeout(15_000)])
+      let method: Balance["method"] = null
+      try {
+        const connection = await ctx.integration.connection.active(integrationID)
+        if (connection?.type !== "credential") return balanceResult("needs_auth")
+        method = connection.method === "oauth" ? "account" : "key"
+        const current = await ctx.integration.connection.resolve(connection)
+        if (current?.type === "key" && current.key.trim()) return await keyBalance(current.key.trim(), deadline)
+        if (current?.type !== "oauth" || !current.access) return balanceResult("needs_auth", method)
+
+        const options = (access: string) => ({
+          headers: { Authorization: "Bearer " + access, "Accept-Language": "zh-CN" },
+        })
+        let auth = options(current.access)
+        let profile: unknown
+        try {
+          profile = await accountRequest<unknown>("/auth/me", deadline, auth)
+        } catch (error) {
+          if (!(error instanceof AccountError && error.unauthorized)) throw error
+          // Let the host refresh and persist OAuth credentials via the registered refresh handler.
+          const renewed = await ctx.integration.connection.resolve(connection)
+          if (renewed?.type !== "oauth" || !renewed.access || renewed.access === current.access) {
+            return balanceResult("needs_auth", method, "登录已过期，请重新连接 WeiLai.Chat。")
+          }
+          auth = options(renewed.access)
+          profile = await accountRequest<unknown>("/auth/me", deadline, auth)
+        }
+
+        const [active, progress, summary] = await Promise.allSettled([
+          accountRequest<unknown>("/subscriptions/active", deadline, auth),
+          accountRequest<unknown>("/subscriptions/progress", deadline, auth),
+          accountRequest<unknown>("/subscriptions/summary", deadline, auth),
+        ])
+        const subscriptions = accountSubscriptions(
+          active.status === "fulfilled" ? active.value : null,
+          progress.status === "fulfilled" ? progress.value : null,
+          summary.status === "fulfilled" ? summary.value : null,
+        )
+        const user = fields(fields(profile).user ?? profile)
+        const balance = amount(user.balance)
+        const message = balance === null ? "WeiLai.Chat 未返回余额，可在网页端查看。"
+          : [active, progress, summary].every((item) => item.status === "rejected") ? "暂时无法读取订阅额度。" : null
+        return {
+          ...balanceResult("ready", "account", message), balance, subscriptions,
+          email: displayText(user.email ?? current.metadata?.email),
+        }
+      } catch (error) {
+        if (error instanceof AccountError && error.unauthorized) {
+          return balanceResult("needs_auth", method, "登录已过期，请重新连接 WeiLai.Chat。")
+        }
+        return balanceResult("unavailable", method, deadline.aborted ? "查询超时，请重试。" : "暂时无法读取 WeiLai.Chat 余额，请重试。")
+      }
+    }
+
     await ctx.rpc.register(modelRPC, {
+      getBalance: async (_, request) => getBalance(request.signal),
       refresh: async () => {
         if (refreshState.current.type === "refreshing") await refreshState.current.done
         return { status: await refresh() }
