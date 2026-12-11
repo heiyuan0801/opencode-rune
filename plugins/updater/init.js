@@ -70,8 +70,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    // Update Ready (Restart / Later) or, for a download this install can't put in place by itself
-    // (Linux), Update Available (Download OpenCode / Later). One at a time: a newer one replaces it.
+    // A manual check offers the current update. One offer at a time.
     let offer = null;
     function showOffer(version, ready) {
         if (offer) {
@@ -134,8 +133,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 variant: "success",
             });
         } else if (state.phase === "ready" || state.phase === "download-required") {
-            // Desktop confirms its one download-required case (Beta moving to Stable) in a
-            // dialog; here it is Linux's every update, so it toasts like a ready one.
+            // Packaged WeiLai downloads are installed by the user.
             showOffer(state.version || "", state.phase === "ready");
         } else if (state.phase === "error") {
             requestFailed(state.error);
@@ -195,11 +193,13 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     const isDesktop = App.Platform !== "web";
-    const supportsInstallOnQuit = isDesktop;
+    const supportsInstallOnQuit = App.Platform === "linux" || (isDesktop && App.Channel === "local");
     const settingsEntries = [{ id: "settings-release-notes", title: I18n.T("releaseNotes.title") }];
     if (isDesktop) {
         settingsEntries.push({ id: "settings-auto-check", title: I18n.T("autoCheck.title") });
-        settingsEntries.push({ id: "settings-install-on-quit", title: I18n.T("installOnQuit.title") });
+        if (supportsInstallOnQuit) {
+            settingsEntries.push({ id: "settings-install-on-quit", title: I18n.T("installOnQuit.title") });
+        }
     }
     settingsEntries.push({ id: "settings-check-updates", title: I18n.T("check.title") });
 

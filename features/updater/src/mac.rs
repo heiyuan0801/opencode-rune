@@ -1,13 +1,5 @@
-//! macOS: team builds update from their channel on Anomaly's release feed. A download is
-//! verified (size, SHA-256, code signature, signing team, Gatekeeper) and unpacked into a private
-//! folder under `~/Library/Caches/<bundle id>/Updates`; Restart to update or quitting
-//! with a ready update checks the staged bundle again and swaps it in atomically (the old bundle
-//! comes back when the move fails), and Restart to update hands off to a detached non-GUI helper
-//! that waits for this process to exit before reopening the swapped bundle via Launch Services
-//! without `-n`, so macOS reuses any pinned ("Keep in Dock") Dock tile instead of spawning a
-//! second icon. Local dev bundles (`anomaly.opencode-rune.dev`) and bare `cargo` binaries never
-//! update. A bundle this user can't replace (translocated, read-only) keeps checking and links to
-//! the DMG; `DisableUpdates` in the app's defaults domain turns updates off.
+//! macOS release updates offer the GitHub disk image. Debug loopback feeds
+//! can exercise bundle verification, replacement and post-exit relaunch.
 
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt as _;
@@ -31,11 +23,9 @@ pub use self::bundle::{BundleInfo, bundle_info, bundle_root_from_exe, verify_bun
 /// Stable uses OpenCode Desktop's production ID (`packages/desktop/src/main/identity.ts`).
 pub const TEAM_BUNDLE_ID: &str = if feed::STABLE { "ai.opencode.desktop" } else { "anomaly.opencode-rune" };
 
-/// Only the bundle the team release feed publishes updates (never local dev builds,
-/// `anomaly.opencode-rune.dev`, or a pull request's). A staged update must carry the running
-/// bundle's own id (`verify_bundle`).
+/// IDs supported by the release feed. Local `.dev` bundles stay disabled.
 pub fn is_updatable_bundle_id(bundle_id: &str) -> bool {
-    bundle_id == TEAM_BUNDLE_ID
+    bundle_id == TEAM_BUNDLE_ID || bundle_id == "ai.weilai.desktop"
 }
 const EXPECTED_SIGNING_TEAM: &str = "5NZ4Q7NXJ4";
 
@@ -95,9 +85,11 @@ pub fn platform(exe: &Path, updates: PathBuf) -> Option<Mac> {
     let local_loopback_test = feed::debug_skip_gatekeeper() && feed::loopback(&service) && bundle.team.is_none();
     // Always Anomaly's team, never whichever team signed the running bundle.
     let (check_team, check_gatekeeper) = if local_loopback_test { (None, false) } else { (Some(EXPECTED_SIGNING_TEAM.to_owned()), true) };
-    sweep_old_stages(&updates);
-    sweep_swap_leftovers(&app);
-    sync_installed_receipt(&updates, &exe, &app.join(&exe_rel));
+    if feed::loopback(&service) {
+        sweep_old_stages(&updates);
+        sweep_swap_leftovers(&app);
+        sync_installed_receipt(&updates, &exe, &app.join(&exe_rel));
+    }
     let facts = Facts { version: bundle.version.clone(), channel: feed::feed_channel(), service, updates };
     Some(Mac::new(facts, bundle, exe_rel, check_team, check_gatekeeper))
 }
@@ -105,6 +97,10 @@ pub fn platform(exe: &Path, updates: PathBuf) -> Option<Mac> {
 impl Mac {
     pub fn new(facts: Facts, bundle: BundleInfo, exe_rel: PathBuf, check_team: Option<String>, check_gatekeeper: bool) -> Self {
         Mac { engine: Engine::new(facts), bundle, exe_rel, check_team, check_gatekeeper, staged: Mutex::new(None) }
+    }
+
+    fn external_only(&self) -> bool {
+        !cfg!(debug_assertions) || !feed::loopback(&self.engine.facts.service)
     }
 
     /// Swaps the staged bundle in, without opening it (`install` spawns the post-exit relaunch
@@ -115,6 +111,9 @@ impl Mac {
     }
 
     fn apply_inner(&self, on_quit: bool) -> Result<(), String> {
+        if self.external_only() {
+            return Err("This update must be installed from the downloaded disk image.".into());
+        }
         let staged = self.staged.lock().ok().and_then(|mut s| s.take()).ok_or_else(|| "No staged update ready to install.".to_owned())?;
         // On quit, `spctl --assess` already passed during `stage()` and can stall online past
         // `exit_deadline`, so verify bundle ID, `codesign --verify --strict --deep`, and signing
@@ -147,6 +146,9 @@ impl Platform for Mac {
         {
             return Ok(Some(super::machine::Target::Installed(r.version)));
         }
+        if self.external_only() {
+            return self.engine.check_external();
+        }
         let Some(version) = self.engine.check()? else { return Ok(None) };
         // A bundle this user can't replace (translocated, read-only, another user's) is never
         // overwritten: the update links to the DMG instead.
@@ -159,6 +161,9 @@ impl Platform for Mac {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        if self.external_only() {
+            return Err("This update must be installed from the downloaded disk image.".into());
+        }
         let found = self.engine.found().ok_or_else(|| "No update to download".to_owned())?;
         let staged_app = self.staged.lock().ok().and_then(|staged| {
             let st = staged.as_ref()?;
@@ -211,14 +216,14 @@ impl Platform for Mac {
     }
 
     fn supports_install_on_quit(&self) -> bool {
-        true
+        !self.external_only()
     }
 
     /// Opt-in install-on-quit (`packages/gui-plugins/src/updater/platform.ts`, `opencode#66501`).
     /// Because Rune swaps the signed bundle directly at quit (no Squirrel.Mac), turning the
     /// setting off mid-session always disarms quit-install cleanly.
     fn installs_on_quit(&self) -> bool {
-        super::install_on_quit_enabled()
+        self.supports_install_on_quit() && super::install_on_quit_enabled()
     }
 
     fn install_on_quit(&self) {
@@ -228,7 +233,7 @@ impl Platform for Mac {
     }
 
     fn auto_install(&self) -> bool {
-        feed::env("OPENCODE_RUNE_AUTO_INSTALL_ON_READY").as_deref() == Some("1")
+        !self.external_only() && feed::env("OPENCODE_RUNE_AUTO_INSTALL_ON_READY").as_deref() == Some("1")
     }
 
     fn external(&self) -> bool {

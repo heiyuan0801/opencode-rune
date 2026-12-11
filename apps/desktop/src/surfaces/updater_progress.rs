@@ -166,6 +166,16 @@ pub(crate) fn request(s: &mut App) {
     dispatch(s, Event::Requested, None);
 }
 
+pub(super) fn is_watching(s: &App) -> bool {
+    !matches!(s.kernel.slots.untracked(&WATCH), Watch::Idle)
+}
+
+pub(super) fn notify_available(s: &mut App, view: &StateView) {
+    if let Some((entry, duration, _)) = result_entry(s, view.clone()) {
+        status_toast::show(s, entry, duration);
+    }
+}
+
 /// The updater moved on: the progress toast says where it is now.
 pub(crate) fn changed(s: &mut App, tx: &mut Tx) {
     if matches!(s.kernel.slots.untracked(&WATCH), Watch::Showing { .. }) && busy(s) {
@@ -290,6 +300,12 @@ fn progress_entry(app: &App) -> Entry {
 
 /// What the check found, in toast `toast` when it still shows, or a new one.
 fn report(s: &mut App, toast: Option<u64>, view: Option<StateView>) {
+    if let Some(view) = &view
+        && matches!(view.phase, "ready" | "download-required")
+        && let Some(version) = &view.version
+    {
+        super::mark_available_announced(s, version);
+    }
     let Some((entry, secs, urgent)) = view.and_then(|view| result_entry(s, view)) else {
         if let Some(toast) = toast {
             status_toast::dismiss_id(s, toast);
@@ -334,7 +350,7 @@ fn result_entry(app: &App, view: StateView) -> Option<(Entry, Option<f64>, bool)
         }
         "download-required" => {
             let description = msg("dialog.available.message", "WeiLai {{version}} is available to download.").replace("{{version}}", &version);
-            let buttons = vec![button(msg("action.download", "Download WeiLai"), "toast-update-download", true, UpdateButton::Download), later()];
+            let buttons = vec![button(msg("action.download", "Download New Version"), "toast-update-download", true, UpdateButton::Download), later()];
             (Entry { buttons, ..Entry::new(msg("dialog.available.title", "Update Available"), Some(description), true) }, None, false)
         }
         "installed" => {

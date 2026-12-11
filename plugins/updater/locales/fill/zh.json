@@ -4,8 +4,8 @@
   "autoCheck.title": "自动检查更新",
   "check.isolated": "此隔离运行环境（RUNE_DIRS_ROOT）已关闭更新。",
   "check.unavailable": "此版本在 WeiLai 外部更新，例如通过你的包管理器。",
-  "dialog.available.message": "WeiLai {{version}} 已可供下载。",
-  "dialog.available.title": "有可用更新",
+  "dialog.available.message": "WeiLai {{version}} 已发布，点击下载更新。",
+  "dialog.available.title": "发现新版本",
   "installOnQuit.description": "退出 WeiLai 时自动安装已下载的更新",
   "installOnQuit.pendingMac": "已下载的更新仍会在本次退出时安装；后续更新将不再自动安装。",
   "installOnQuit.title": "退出时安装更新"

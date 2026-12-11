@@ -15,11 +15,7 @@ use std::time::Duration;
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(unused_imports))]
 pub use super::protocol::DEFAULT_SERVICE_URL;
 
-/// The feed Windows builds read: the release workflow publishes each signed build's install
-/// folder there as target `windows-x64-zst` / `windows-arm64-zst` (plus legacy `.zip` targets
-/// `windows-x64` / `windows-arm64`). Only a build that the release's publisher signed reads it
-/// (`windows::EXPECTED_PUBLISHER`); a debug build reaches a local feed through
-/// `OPENCODE_RUNE_UPDATE_FEED` instead.
+/// The release feed Windows builds use to offer the platform installer.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const WINDOWS_SERVICE_URL: &str = DEFAULT_SERVICE_URL;
 
@@ -72,9 +68,28 @@ pub(crate) const STABLE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL")
 };
 pub(crate) const CHANNEL: &str = if STABLE { "stable" } else { "dev" };
 
-/// The feed channel this build follows.
+/// Packaged builds look for the public stable asset. Local loopback fixtures can
+/// still exercise the channel compiled into a debug build.
 pub fn feed_channel() -> String {
-    CHANNEL.to_owned()
+    let debug_url = if cfg!(windows) { debug_feed() } else { debug_release_url() };
+    if debug_url.as_deref().is_some_and(loopback) { CHANNEL } else { "stable" }.to_owned()
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn external_targets() -> &'static [&'static str] {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &["macos-arm64-dmg", "macos-arm64"]
+    } else if cfg!(target_os = "macos") {
+        &["macos-x64-dmg", "macos-x64"]
+    } else if cfg!(all(windows, target_arch = "aarch64")) {
+        &["windows-arm64-setup", "windows-arm64"]
+    } else if cfg!(windows) {
+        &["windows-x64-setup", "windows-x64"]
+    } else if cfg!(target_arch = "aarch64") {
+        &["linux-arm64"]
+    } else {
+        &["linux-x64"]
+    }
 }
 
 pub fn initial_delay() -> Duration {
@@ -152,6 +167,31 @@ pub fn loopback(url: &str) -> bool {
 /// plus loopback `http://` in debug builds only. Non-loopback `http://` is always refused.
 pub fn allowed_update_url(url: &str) -> bool {
     url.starts_with("https://") || (cfg!(debug_assertions) && loopback(url))
+}
+
+fn github_repo_path(url: &str) -> Option<&str> {
+    url.strip_prefix("https://github.com/")?
+        .strip_prefix(super::protocol::GITHUB_REPO)?
+        .strip_prefix('/')
+}
+
+pub(crate) fn github_release_feed(service: &str) -> bool {
+    github_repo_path(service).is_some()
+}
+
+pub fn allowed_download_url(url: &str, service_base: &str) -> bool {
+    if !allowed_update_url(url) || !browser_policy::is_safe_os_external_url(url) {
+        return false;
+    }
+    if !github_release_feed(service_base) {
+        return true;
+    }
+    github_repo_path(url)
+        .and_then(|path| path.strip_prefix("releases/"))
+        .is_some_and(|path| {
+            !path.is_empty() && !path.contains(['@', '?', '#', '\\', '%'])
+                && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        })
 }
 
 /// Whether the HTTP transport must enforce HTTPS-only (including across redirects).

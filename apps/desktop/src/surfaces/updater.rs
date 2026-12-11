@@ -36,7 +36,7 @@ mod progress;
 pub enum UpdateButton {
     /// Update Ready's Restart Now.
     Restart,
-    /// Update Available's Download OpenCode.
+    /// Update Available's Download New Version.
     Download,
     Later,
     /// A failed check's Retry.
@@ -187,7 +187,7 @@ pub fn check_with_dialog(s: &mut App) {
         let ready_tpl = msg("dialog.ready.message", "Update {{version}} downloaded. Restart now?");
         let avail_title = msg("dialog.available.title", "Update Available");
         let avail_tpl = msg("dialog.available.message", "WeiLai {{version}} is available to download.");
-        let download_label = msg("action.download", "Download WeiLai");
+        let download_label = msg("action.download", "Download New Version");
         let restart_label = msg("dialog.restart", "Restart");
         let later_label = msg("dialog.later", "Later");
         let waker = (*s.waker).clone();
@@ -574,62 +574,76 @@ pub fn init() {
     });
 }
 
-/// Explicit per-window state machine tracking which externally-installed version has already
-/// woken this window, so the 10-minute background re-check (`Installed -> Checking -> Installed`
-/// for the same version) does not re-wake a dormant `updater` VM and repeat the toast, while a
-/// newer `Installed` version or any pill-visible phase wakes it immediately.
+/// Per-window deduplication for the two independent update notices.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum InstalledNoticeState {
-    #[default]
-    None,
-    Announced { version: String },
+struct NoticeState {
+    announced_installed: Option<String>,
+    announced_available: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-enum InstalledNoticeEvent<'a> {
-    StateChanged(Option<&'a UpdaterState>),
+enum NoticeEvent<'a> {
+    StateChanged { view: &'a StateView, visible: bool, manual: bool },
+    ManualAvailable(&'a str),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InstalledNoticeEffect {
+enum NoticeEffect {
     None,
     Wake,
+    NotifyAndWake,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn step_installed_notice(
-    state: &mut InstalledNoticeState,
-    event: InstalledNoticeEvent<'_>,
-) -> InstalledNoticeEffect {
-    let InstalledNoticeEvent::StateChanged(Some(st)) = event else {
-        return InstalledNoticeEffect::None;
-    };
-    match st.phase {
-        UpdaterPhase::Ready | UpdaterPhase::DownloadRequired | UpdaterPhase::Installing => {
-            if matches!(state, InstalledNoticeState::Announced { version } if st.version.as_deref() != Some(version.as_str())) {
-                *state = InstalledNoticeState::None;
-            }
-            InstalledNoticeEffect::Wake
+fn step_notice(state: &mut NoticeState, event: NoticeEvent<'_>) -> NoticeEffect {
+    let (view, visible, manual) = match event {
+        NoticeEvent::ManualAvailable(version) => {
+            state.announced_available = Some(version.to_owned());
+            return NoticeEffect::None;
         }
-        UpdaterPhase::Installed => {
-            let Some(v) = st.version.as_deref().filter(|v| !v.is_empty()) else {
-                return InstalledNoticeEffect::None;
-            };
-            match state {
-                InstalledNoticeState::Announced { version } if version == v => InstalledNoticeEffect::None,
-                _ => {
-                    *state = InstalledNoticeState::Announced { version: v.to_owned() };
-                    InstalledNoticeEffect::Wake
+        NoticeEvent::StateChanged { view, visible, manual } => (view, visible, manual),
+    };
+    let version = view.version.as_deref().filter(|v| !v.trim().is_empty());
+    match view.phase {
+        "ready" | "download-required" | "installing" => {
+            if state.announced_installed.as_deref() != version {
+                state.announced_installed = None;
+            }
+            if view.phase != "installing"
+                && let Some(version) = version
+                && state.announced_available.as_deref() != Some(version)
+            {
+                if manual {
+                    state.announced_available = Some(version.to_owned());
+                } else if visible {
+                    state.announced_available = Some(version.to_owned());
+                    return NoticeEffect::NotifyAndWake;
                 }
             }
+            NoticeEffect::Wake
         }
-        UpdaterPhase::Checking | UpdaterPhase::Idle | UpdaterPhase::Error => InstalledNoticeEffect::None,
-        UpdaterPhase::Disabled | UpdaterPhase::UpToDate | UpdaterPhase::Downloading => {
-            *state = InstalledNoticeState::None;
-            InstalledNoticeEffect::None
+        "installed" => {
+            let Some(version) = version else { return NoticeEffect::None };
+            if state.announced_installed.as_deref() == Some(version) {
+                return NoticeEffect::None;
+            }
+            state.announced_installed = Some(version.to_owned());
+            NoticeEffect::Wake
         }
+        "disabled" | "up-to-date" | "downloading" => {
+            state.announced_installed = None;
+            NoticeEffect::None
+        }
+        _ => NoticeEffect::None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mark_available_announced(s: &mut App, version: &str) {
+    if !version.trim().is_empty() {
+        step_notice(s.kernel.slots.get_mut(&UPDATER_NOTICE), NoticeEvent::ManualAvailable(version));
     }
 }
 
@@ -637,7 +651,7 @@ fn step_installed_notice(
 pub(crate) static UPDATER: opencode_kernel::Slot<Updater> = opencode_kernel::Slot::new();
 
 #[cfg(not(target_arch = "wasm32"))]
-static UPDATER_NOTICE: opencode_kernel::Slot<InstalledNoticeState> = opencode_kernel::Slot::new();
+static UPDATER_NOTICE: opencode_kernel::Slot<NoticeState> = opencode_kernel::Slot::new();
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UpdaterHost for App {
@@ -685,20 +699,25 @@ impl Feature<App> for UpdaterFeature {
                     }
                 });
             }
+            let manual = progress::is_watching(s)
+                || s.kernel.slots.untracked(&UPDATER).manual_check_active();
             let polled = poll(s, tx);
             if polled != Polled::Unchanged {
                 progress::changed(s, tx);
             }
             // Only the view or an answer moves what plugins hear: progress stays with the toast,
             // the pill and Settings › Updates.
-            if polled == Polled::Changed {
-                let state = state_record(s);
+            if polled == Polled::Changed && let Some(view) = opencode_feature_updater::state_view(s) {
                 let mut notice = s.kernel.slots.untracked(&UPDATER_NOTICE).clone();
-                let effect = step_installed_notice(&mut notice, InstalledNoticeEvent::StateChanged(state.as_ref()));
+                let effect = step_notice(&mut notice, NoticeEvent::StateChanged { view: &view, visible: !s.window.hidden, manual });
                 if notice != *s.kernel.slots.untracked(&UPDATER_NOTICE) {
                     *s.kernel.slots.get_mut(&UPDATER_NOTICE) = notice;
                 }
-                if effect == InstalledNoticeEffect::Wake {
+                if effect == NoticeEffect::NotifyAndWake {
+                    progress::notify_available(s, &view);
+                    tx.animated();
+                }
+                if effect != NoticeEffect::None {
                     crate::plugin_host::notify_updater_state_changed(s, tx);
                 }
             }

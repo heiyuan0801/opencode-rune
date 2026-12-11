@@ -1,6 +1,6 @@
-//! Anomaly Release protocol v1 (`https://anoma.ly/release`) manifest parser and update decision
-//! rules. Versions are display text and never ordered:
-//! an install updates whenever the channel's current release differs from the running build.
+//! WeiLai's GitHub Releases manifest and update decision rules.
+
+use std::cmp::Ordering;
 
 use serde_json::Value;
 
@@ -12,9 +12,11 @@ fn fail(args: std::fmt::Arguments<'_>) -> String {
 }
 
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-pub const DEFAULT_SERVICE_URL: &str = "https://anoma.ly/release";
-pub const APP_NAME: &str = "opencode";
-pub const ARTIFACT_NAME: &str = "desktop-rune";
+pub const DEFAULT_SERVICE_URL: &str = "https://github.com/heiyuan0801/opencode-rune/releases/latest/download";
+pub const GITHUB_REPO: &str = "heiyuan0801/opencode-rune";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/heiyuan0801/opencode-rune/releases/latest";
+pub const APP_NAME: &str = "weilai";
+pub const ARTIFACT_NAME: &str = "desktop";
 pub const TARGET_MACOS_ARM64: &str = "macos-arm64";
 pub const PATCH_FORMAT_OCPATCH_V1: &str = "ocpatch-v1";
 
@@ -101,7 +103,8 @@ pub enum Decision {
 }
 
 pub fn manifest_url(service_base: &str, channel: &str) -> String {
-    format!("{}/{APP_NAME}/{ARTIFACT_NAME}/{channel}.json", service_base.trim_end_matches('/'))
+    let base = service_base.trim_end_matches('/');
+    if base.ends_with(".json") { base.to_owned() } else { format!("{base}/{channel}.json") }
 }
 
 /// Resolves a manifest target URL (typically `/release/<app>/files/<sha256>/<name>`) against the
@@ -185,7 +188,7 @@ pub fn parse_manifest_targets(text: &str, manifest_url: &str, preferred_targets:
     let parse_target = |candidate: &str, t: &Value| -> Result<Target, String> {
         let raw_url = str_field(t, "url")?;
         let url = resolve_target_url(manifest_url, &raw_url)?;
-        let size = t.get("size").and_then(Value::as_u64).ok_or_else(|| "target missing size".to_owned())?;
+        let size = t.get("size").and_then(Value::as_u64).filter(|size| *size > 0).ok_or_else(|| "target size must be positive".to_owned())?;
         let sha256 = str_field(t, "sha256")?.to_ascii_lowercase();
         if !is_sha256_hex(&sha256) {
             return Err("target sha256 must be 64 hex chars".into());
@@ -255,6 +258,76 @@ fn parse_patches(value: Option<&Value>, manifest_url: &str, target_sha256: &str)
         .collect()
 }
 
+fn normalized_version(version: &str) -> &str {
+    let version = version.trim();
+    version.strip_prefix(['v', 'V']).unwrap_or(version).trim()
+}
+
+fn numeric(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn version_fields(version: &str) -> Option<(&str, Option<&str>)> {
+    let (base, suffix) = version.split_once('-').map_or((version, None), |(base, suffix)| (base, Some(suffix)));
+    if !base.split('.').all(numeric)
+        || suffix.is_some_and(|suffix| suffix.split('.').any(|part| {
+            part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }))
+    {
+        return None;
+    }
+    Some((base, suffix))
+}
+
+fn compare_numeric(a: &str, b: &str) -> Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
+    let (a, b) = match (a, b) {
+        (None, None) => return Ordering::Equal,
+        (None, Some(_)) => return Ordering::Greater,
+        (Some(_), None) => return Ordering::Less,
+        (Some(a), Some(b)) => (a, b),
+    };
+    let mut a = a.split('.');
+    let mut b = b.split('.');
+    loop {
+        let order = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(a), Some(b)) => match (numeric(a), numeric(b)) {
+                (true, true) => compare_numeric(a, b),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => a.cmp(b),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
+fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    let (a, a_suffix) = version_fields(a)?;
+    let (b, b_suffix) = version_fields(b)?;
+    let mut a = a.split('.');
+    let mut b = b.split('.');
+    loop {
+        let order = match (a.next(), b.next()) {
+            (None, None) => return Some(compare_prerelease(a_suffix, b_suffix)),
+            (a, b) => compare_numeric(a.unwrap_or("0"), b.unwrap_or("0")),
+        };
+        if order != Ordering::Equal {
+            return Some(order);
+        }
+    }
+}
+
 pub fn decide(
     manifest: &Manifest,
     expected_channel: &str,
@@ -274,13 +347,17 @@ pub fn decide(
     let Some(target) = &manifest.release.target else {
         return Ok(Decision::NoTarget);
     };
-    let already_running = match installed_sha256 {
-        Some(sha) if !sha.is_empty() => {
-            sha.eq_ignore_ascii_case(&target.sha256)
-                || manifest.release.alternate_sha256s.iter().any(|alt| sha.eq_ignore_ascii_case(alt))
-        }
-        _ => manifest.release.version == running_version,
-    };
+    let released = normalized_version(&manifest.release.version);
+    let running = normalized_version(running_version);
+    let already_running = compare_versions(released, running).map_or_else(
+        || {
+            released == running || installed_sha256.is_some_and(|sha| {
+                sha.eq_ignore_ascii_case(&target.sha256)
+                    || manifest.release.alternate_sha256s.iter().any(|alt| sha.eq_ignore_ascii_case(alt))
+            })
+        },
+        |order| order != Ordering::Greater,
+    );
     if already_running {
         return Ok(Decision::UpToDate);
     }

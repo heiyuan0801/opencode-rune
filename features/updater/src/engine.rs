@@ -194,6 +194,11 @@ impl Engine {
         }
         let text = self.fetch_manifest(&url).map_err(|e| fail(&e))?;
         let manifest = protocol::parse_manifest_targets(&text, &url, target_names).map_err(|e| fail(&e))?;
+        if !manifest.release.target.iter().chain(&manifest.release.fallback)
+            .all(|target| feed::allowed_download_url(&target.url, &self.facts.service))
+        {
+            return Err("The release manifest contains an untrusted download URL.".into());
+        }
         let installed = read_installed_sha(&self.facts.version);
         let decision = protocol::decide(&manifest, &self.facts.channel, &self.facts.version, installed.as_deref(), self.rollout_bucket).map_err(|e| fail(&e))?;
         let found = match decision {
@@ -215,6 +220,17 @@ impl Engine {
         };
         drop(prev);
         Ok(found)
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub fn check_external(&self) -> Result<Option<super::machine::Target>, String> {
+        let Some(found) = self.check_targets(feed::external_targets())? else {
+            return Ok(None);
+        };
+        if !feed::allowed_download_url(&found.target.url, &self.facts.service) {
+            return Err("The release manifest contains an untrusted download URL.".into());
+        }
+        Ok(Some(super::machine::Target::External { version: found.version, url: found.target.url }))
     }
 
     pub fn found(&self) -> Option<Found> {
@@ -250,6 +266,9 @@ impl Engine {
 
     /// Direct download URL for `target_slug` on this engine's feed and channel.
     pub fn artifact_url(&self, target_slug: &str) -> String {
+        if feed::github_release_feed(&self.facts.service) {
+            return self.found().map_or_else(|| protocol::RELEASES_PAGE_URL.to_owned(), |found| found.target.url);
+        }
         format!("{}/{}/{}/{}/{target_slug}", self.facts.service.trim_end_matches('/'), protocol::APP_NAME, protocol::ARTIFACT_NAME, self.facts.channel)
     }
 
