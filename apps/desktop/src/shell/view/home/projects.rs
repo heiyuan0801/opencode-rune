@@ -73,6 +73,8 @@ pub(super) fn column(s: &App, p: &Pal, selected: Option<&model::Project>, wide: 
 pub(super) fn utility(p: &Pal, stacked: bool) -> El {
     let automations = nav_row(p, "home-automations", &crate::automations::CLOCK, t!("automations.title"))
         .on_press(|s: &mut App, tx: &mut Tx| crate::automations::open(s, tx));
+    let image_gen = nav_row(p, "home-image-gen", &crate::image_gen::ICON, "在线生图")
+        .on_press(|s: &mut App, tx: &mut Tx| crate::image_gen::open(s, tx));
     let settings = nav_row(p, "home-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings")).on_press(|s: &mut App, tx: &mut Tx| {
         if !s.settings_open() {
             s.toggle_settings(tx);
@@ -88,11 +90,12 @@ pub(super) fn utility(p: &Pal, stacked: bool) -> El {
             .pr(12.0)
             .gap(4.0)
             .child(automations.w_full())
+            .child(image_gen.w_full())
             .child(settings.w_full())
             .child(help.w_full());
     }
     // `[&>button]:w-auto`: each as wide as its icon and label.
-    row().w_full().gap(4.0).justify_between().child(automations).child(settings).child(help)
+    row().w_full().gap(4.0).justify_between().child(automations).child(image_gen).child(settings).child(help)
 }
 
 /// `HomeProjectNavButton`: 28 tall, `px-1.5 gap-2`, the normal (16 pt) icon in icon-muted, the

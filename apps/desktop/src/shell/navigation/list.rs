@@ -233,11 +233,13 @@ pub fn view(s: &App, p: &Pal) -> El {
 
     let home_active = *s.route == Route::Home && !s.settings_open();
     let auto_active = *s.route == Route::Automations && !s.settings_open();
+    let img_active = *s.route == Route::ImageGen && !s.settings_open();
     let (_, home_glyph) = crate::view::sidebar::pinned_area::home_label(s);
     let new_btn = action_btn(p, "nav-new", &ic::EDIT, t!("command.session.new"), false);
     // Under New navigation Sessions mode, Home hosts inline search (`homeSearch`, `opencode#67795`).
     let home = action_btn(p, "nav-home", home_glyph, t!("navigation.allSessions"), home_active);
     let automations = action_btn(p, "nav-automations", &crate::automations::CLOCK, t!("automations.title"), auto_active);
+    let image_gen = action_btn(p, "nav-image-gen", &crate::image_gen::ICON, "在线生图", img_active);
     let settings_btn = action_btn(p, "nav-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings"), s.settings_open());
     let actions = col()
         .key("nav-sessions-actions")
@@ -248,6 +250,7 @@ pub fn view(s: &App, p: &Pal) -> El {
             s.toggle_home(tx);
         }))
         .child(automations.on_press(|s: &mut App, tx: &mut Tx| crate::automations::toggle(s, tx)))
+        .child(image_gen.on_press(|s: &mut App, tx: &mut Tx| crate::image_gen::toggle(s, tx)))
         .child(settings_btn.on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx)));
 
     let bar = row().key("nav-sessions-bar").w_full().h(28.0).mt(10.0).mb(4.0).px(8.0).center_y().justify_between();

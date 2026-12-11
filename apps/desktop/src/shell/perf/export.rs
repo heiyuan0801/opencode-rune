@@ -175,6 +175,7 @@ fn build_meta(app: &App, slot: &WindowPerf) -> ExportMeta {
             Route::Draft(_) => "draft",
             Route::Session { .. } => "session",
             Route::Automations => "automations",
+            Route::ImageGen => "image_gen",
         }
     };
     let window_kind = match app.window.kind {

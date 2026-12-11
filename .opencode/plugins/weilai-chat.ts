@@ -1,8 +1,11 @@
 import { randomBytes } from "node:crypto"
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { lookup } from "node:dns/promises"
 import { createServer } from "node:http"
+import { request as httpsRequest } from "node:https"
+import { isIP } from "node:net"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 import { Credential, Integration, Model, Plugin, Provider, Rpc } from "@opencode/plugin"
 
 const providerID = Provider.ID.make("weilai-chat")
@@ -125,9 +128,71 @@ function balanceResult(status: Balance["status"], method: Balance["method"] = nu
   return { status, method, message, email: null, balance: null, remaining: null, totalUsed: null, unit: "USD", subscriptions: [] }
 }
 
+type ImageModel = {
+  key: string
+  providerID: string
+  groupName: string
+  modelID: string
+  name: string
+  dedicated: boolean
+}
+type ImageRecord = {
+  id: string
+  createdAt: number
+  prompt: string
+  revisedPrompt: string | null
+  modelID: string
+  groupName: string
+  size: string
+  mime: string
+  filePath: string
+  bytesSize: number
+}
+
+const rpcString = { type: "string" } as const
+const rpcNumber = { type: "number" } as const
+const rpcBool = { type: "boolean" } as const
+function rpcObject<const P, const K extends readonly (keyof P & string)[]>(properties: P, required: K) {
+  return { type: "object", properties, required, additionalProperties: false } as const
+}
+const imageModelSchema = rpcObject({
+  key: rpcString, providerID: rpcString, groupName: rpcString, modelID: rpcString, name: rpcString, dedicated: rpcBool,
+}, ["key", "providerID", "groupName", "modelID", "name", "dedicated"])
+const imageRecordSchema = rpcObject({
+  id: rpcString, createdAt: rpcNumber, prompt: rpcString, revisedPrompt: nullableText, modelID: rpcString,
+  groupName: rpcString, size: rpcString, mime: rpcString, filePath: rpcString, bytesSize: rpcNumber,
+}, ["id", "createdAt", "prompt", "revisedPrompt", "modelID", "groupName", "size", "mime", "filePath", "bytesSize"])
+const imageHistorySchema = { type: "array", items: imageRecordSchema } as const
+
 const modelRPC = Rpc.define({
   id: "rune.weilai-chat",
   methods: {
+    listImageModels: {
+      input: { type: "object", additionalProperties: false },
+      output: rpcObject({
+        status: { enum: ["ready", "needs_auth", "unavailable"] },
+        models: { type: "array", items: imageModelSchema }, history: imageHistorySchema, message: nullableText,
+      }, ["status", "models", "history", "message"]),
+    },
+    generateImage: {
+      input: rpcObject({
+        modelKey: rpcString, prompt: rpcString, size: rpcString, n: { type: "integer" },
+        quality: rpcString, referenceImagePath: nullableText,
+      }, ["modelKey", "prompt"]),
+      output: rpcObject({
+        ok: rpcBool, status: { enum: ["ready", "needs_auth", "error"] }, images: imageHistorySchema, message: nullableText,
+      }, ["ok", "status", "images", "message"]),
+    },
+    readImage: {
+      input: rpcObject({ id: rpcString }, ["id"]),
+      output: rpcObject({
+        ok: rpcBool, mime: nullableText, dataBase64: nullableText, filePath: nullableText, message: nullableText,
+      }, ["ok", "mime", "dataBase64", "filePath", "message"]),
+    },
+    deleteImageHistory: {
+      input: rpcObject({ id: nullableText, clearAll: rpcBool }, []),
+      output: rpcObject({ ok: rpcBool }, ["ok"]),
+    },
     getBalance: {
       input: { type: "object", additionalProperties: false },
       output: {
@@ -718,6 +783,354 @@ async function groupModels(access: string, signal: AbortSignal) {
   return records
 }
 
+const IMAGE_MODEL = /(?:^|[-_/. :])(?:image|imagen|dall-e|flux|seedream|midjourney|grok-imagine|recraft|ideogram|cogview|wanx|kolors|sdxl|sd3|banana|kontext|mj)(?=$|[-_/. :0-9])|生图|画图|绘图/i
+const IMAGE_GROUP = /生图|画图|绘图|image/i
+const IMAGE_ID = /^img-[a-zA-Z0-9_-]{4,64}$/
+const IMAGE_SIZES = new Set(["1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792", "auto"])
+const IMAGE_QUALITIES = new Set(["auto", "low", "medium", "high"])
+const IMAGE_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" } as const
+const IMAGE_LIMIT = 30 * 1024 * 1024
+const IMAGE_READ_LIMIT = 20 * 1024 * 1024
+const IMAGE_HISTORY_LIMIT = 60
+const BASE64_LIMIT = Math.ceil(IMAGE_LIMIT / 3) * 4
+const IMAGE_FLAGSHIPS = ["gpt-image-2.5-flare", "gpt-image-2.6-flare", "gpt-image-2.5", "gpt-image-2.6-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2"]
+type ImageMime = keyof typeof IMAGE_EXT
+type ImageBytes = { bytes: Buffer; mime: ImageMime; frames: number }
+type ImageData = ImageBytes & { revisedPrompt: string | null }
+
+function imageModel(model: Model.Info, groupName: string): ImageModel | undefined {
+  const dedicated = IMAGE_GROUP.test(groupName)
+  if (!dedicated && !IMAGE_MODEL.test(model.id) && !IMAGE_MODEL.test(model.name)) return undefined
+  return { key: modelKeyFor(model), providerID: model.providerID, groupName, modelID: model.id, name: model.name, dedicated }
+}
+
+function imageRank(id: string) {
+  const index = IMAGE_FLAGSHIPS.indexOf(id.toLowerCase().split("/").pop() ?? id)
+  return index === -1 ? IMAGE_FLAGSHIPS.length : index
+}
+
+function compareImageModels(a: ImageModel, b: ImageModel) {
+  return Number(b.dedicated) - Number(a.dedicated) || Number(b.groupName.includes("请选择")) - Number(a.groupName.includes("请选择"))
+    || a.groupName.localeCompare(b.groupName, "zh-CN") || imageRank(a.modelID) - imageRank(b.modelID)
+    || a.name.localeCompare(b.name, "zh-CN") || a.key.localeCompare(b.key)
+}
+
+function gifFrames(bytes: Buffer) {
+  let offset = 13 + (bytes[10] & 0x80 ? 3 << ((bytes[10] & 7) + 1) : 0)
+  let frames = 0
+  while (offset < bytes.length) {
+    const block = bytes[offset++]
+    if (block === 0x3b) return offset === bytes.length ? frames : 0
+    if (block === 0x21) {
+      offset++ // Extension label.
+    } else if (block === 0x2c && offset + 9 <= bytes.length) {
+      if (!bytes.readUInt16LE(offset + 4) || !bytes.readUInt16LE(offset + 6)) return 0
+      const colors = bytes[offset + 8]
+      offset += 9 + (colors & 0x80 ? 3 << ((colors & 7) + 1) : 0)
+      offset++ // LZW minimum code size.
+      frames++
+    } else {
+      return 0
+    }
+    let size: number
+    do {
+      if (offset >= bytes.length) return 0
+      size = bytes[offset++]
+      offset += size
+    } while (size)
+  }
+  return 0
+}
+
+function validJpeg(bytes: Buffer) {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8
+    || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return false
+  let frame = false
+  for (let offset = 2; offset + 4 < bytes.length;) {
+    if (bytes[offset++] !== 0xff) return false
+    while (bytes[offset] === 0xff) offset++
+    const marker = bytes[offset++]
+    if (offset + 2 > bytes.length) break
+    const size = bytes.readUInt16BE(offset)
+    if (size < 2 || offset + size > bytes.length - 2) return false
+    if (marker === 0xda) return frame && size >= 6 && offset + size < bytes.length - 2
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (size < 8 || !bytes.readUInt16BE(offset + 3) || !bytes.readUInt16BE(offset + 5)) return false
+      frame = true
+    }
+    offset += size
+  }
+  return false
+}
+
+function identifyImage(bytes: Buffer): ImageBytes | undefined {
+  if (bytes.length < 12 || bytes.length > IMAGE_LIMIT) return undefined
+  const header = bytes.toString("ascii", 0, 6)
+  if ((header === "GIF87a" || header === "GIF89a") && bytes.length > 13) {
+    const frames = gifFrames(bytes)
+    if (frames) return { bytes, mime: "image/gif", frames }
+    return undefined
+  }
+  if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    if (bytes.length < 45 || bytes.readUInt32BE(8) !== 13 || bytes.toString("ascii", 12, 16) !== "IHDR"
+      || !bytes.readUInt32BE(16) || !bytes.readUInt32BE(20)) return undefined
+    let hasImageData = false
+    for (let offset = 8; offset + 12 <= bytes.length;) {
+      const end = offset + 12 + bytes.readUInt32BE(offset)
+      if (end > bytes.length) break
+      const chunk = bytes.toString("ascii", offset + 4, offset + 8)
+      if (chunk === "IDAT" && end > offset + 12) hasImageData = true
+      if (chunk === "IEND") {
+        if (end === bytes.length && end === offset + 12 && hasImageData) return { bytes, mime: "image/png", frames: 1 }
+        break
+      }
+      offset = end
+    }
+    return undefined
+  }
+  if (validJpeg(bytes)) {
+    return { bytes, mime: "image/jpeg", frames: 1 }
+  }
+  if (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP"
+    && bytes.readUInt32LE(4) + 8 === bytes.length) {
+    let frames = 0
+    for (let offset = 12; offset < bytes.length;) {
+      if (offset + 8 > bytes.length) return undefined
+      const chunk = bytes.toString("ascii", offset, offset + 4)
+      const size = bytes.readUInt32LE(offset + 4)
+      offset += 8 + size + (size & 1)
+      if (offset > bytes.length) return undefined
+      if (size && ["VP8 ", "VP8L", "ANMF"].includes(chunk)) frames++
+    }
+    if (frames) return { bytes, mime: "image/webp", frames }
+  }
+  return undefined
+}
+
+function readImageFile(path: string, sizeLimit: number) {
+  if (!lstatSync(path).isFile()) throw new Error("请选择存在的普通图片文件。")
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size <= 0 || stat.size > sizeLimit) throw new Error("图片文件必须小于或等于 20 MB。")
+    // Bound the read even when another process changes the file while it is open.
+    const bytes = Buffer.alloc(stat.size + 1)
+    let offset = 0
+    while (offset < bytes.length) {
+      const read = readSync(fd, bytes, offset, bytes.length - offset, null)
+      if (!read) break
+      offset += read
+    }
+    if (offset !== stat.size) throw new Error("图片文件在读取期间发生变化。")
+    return bytes.subarray(0, offset)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function publicImageAddress(address: string) {
+  if (isIP(address) === 4) {
+    const [a, b, c] = address.split(".").map(Number)
+    return a > 0 && a < 224 && a !== 10 && a !== 127
+      && !(a === 100 && b >= 64 && b <= 127) && !(a === 169 && b === 254)
+      && !(a === 172 && b >= 16 && b <= 31) && !(a === 192 && (b === 168 || b === 0 || (b === 88 && c === 99)))
+      && !(a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
+      && !(a === 203 && b === 0 && c === 113)
+  }
+  // Global unicast only. Exclude transition and special-purpose networks.
+  return /^[23][a-f\d]{3}:/i.test(address) && !/^(?:2001:|2002:|3fff:)/i.test(address)
+}
+
+async function imageFromURL(value: string, signal: AbortSignal): Promise<Buffer> {
+  const url = new URL(value)
+  if (url.protocol !== "https:" || url.username || url.password) throw new Error("图片下载地址必须使用 HTTPS。")
+  const host = url.hostname.replace(/^\[|\]$/g, "")
+  const addresses = await lookup(host, { all: true })
+  signal.throwIfAborted()
+  const endpoint = addresses.find(({ address }) => publicImageAddress(address))
+  if (!endpoint) throw new Error("网关未提供公开的 HTTPS 图片地址。")
+  // Connect to the validated address without resolving the hostname a second time.
+  return new Promise((resolveImage, reject) => {
+    const request = httpsRequest({
+      hostname: endpoint.address,
+      servername: isIP(host) ? undefined : host,
+      port: url.port || 443,
+      path: url.pathname + url.search,
+      headers: { Host: url.host, Accept: "image/png,image/jpeg,image/webp,image/gif" },
+      signal,
+      agent: false,
+    }, (response) => {
+      if (response.statusCode !== 200 || Number(response.headers["content-length"]) > IMAGE_LIMIT) {
+        response.destroy()
+        reject(new Error("下载图片失败或图片超过 30 MB。"))
+        return
+      }
+      const chunks: Buffer[] = []
+      let length = 0
+      response.on("data", (chunk: Buffer) => {
+        length += chunk.length
+        if (length > IMAGE_LIMIT) {
+          response.destroy(new Error("下载图片超过 30 MB。"))
+          return
+        }
+        chunks.push(chunk)
+      })
+      response.on("error", reject)
+      response.on("end", () => resolveImage(Buffer.concat(chunks, length)))
+    })
+    request.on("error", reject)
+    request.end()
+  })
+}
+
+async function imageResponseJSON(response: Response, maxSize: number): Promise<unknown> {
+  if (!response.body) return null
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let length = 0
+  try {
+    if (Number(response.headers.get("content-length")) > maxSize) throw new Error("WeiLai.Chat 返回的图片数据过大。")
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) break
+      length += next.value.length
+      if (length > maxSize) throw new Error("WeiLai.Chat 返回的图片数据过大。")
+      chunks.push(next.value)
+    }
+    try { return JSON.parse(Buffer.concat(chunks, length).toString("utf8")) as unknown }
+    catch { return null }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+}
+
+async function extractImages(payload: unknown, n: number, animation: boolean, signal: AbortSignal) {
+  const data = fields(payload).data
+  const found: ImageData[] = []
+  const animationRank = (image: ImageData) => Number(image.frames > 1) * 2 + Number(image.mime === "image/gif")
+  if (!Array.isArray(data)) return found
+  for (const item of data.slice(0, 12)) {
+    signal.throwIfAborted()
+    const row = fields(item)
+    let image: ImageBytes | undefined
+    const encoded = row.b64_json
+    if (typeof encoded === "string" && encoded.length <= BASE64_LIMIT
+      && /^[A-Za-z0-9+/]+={0,2}$/.test(encoded) && encoded.length % 4 !== 1) {
+      image = identifyImage(Buffer.from(encoded, "base64"))
+    }
+    if (!image && typeof row.url === "string") {
+      try { image = identifyImage(await imageFromURL(row.url, signal)) }
+      catch { signal.throwIfAborted() }
+    }
+    if (!image) continue
+    found.push({
+      ...image,
+      revisedPrompt: typeof row.revised_prompt === "string" ? row.revised_prompt.slice(0, 8000) : null,
+    })
+    if (animation) {
+      found.sort((a, b) => animationRank(b) - animationRank(a))
+      if (found.length > n) found.pop()
+      if (found.length === n && animationRank(found[n - 1]) === 3) break
+    } else if (found.length === n) {
+      break
+    }
+  }
+  return found
+}
+
+function imageDirectory(create = false) {
+  const path = resolve(configDir(), "weilai-images")
+  if (create) mkdirSync(path, { recursive: true, mode: 0o700 })
+  if (!lstatSync(path).isDirectory()) throw new Error("生图存储必须是本地目录。")
+  return path
+}
+
+function storedImagePath(directory: string, id: string, mime: string): string | undefined {
+  if (!IMAGE_ID.test(id) || !Object.hasOwn(IMAGE_EXT, mime)) return undefined
+  const file = resolve(directory, id + "." + IMAGE_EXT[mime as ImageMime])
+  return dirname(file) === directory ? file : undefined
+}
+
+function imageHistory(directory: string): ImageRecord[] {
+  const file = join(directory, "history.json")
+  let raw: unknown
+  try {
+    const stat = lstatSync(file)
+    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return []
+    raw = JSON.parse(readFileSync(file, "utf8"))
+  } catch {
+    return []
+  }
+  if (!Array.isArray(raw)) return []
+  const found = new Map<string, ImageRecord>()
+  for (const item of raw) {
+    const row = fields(item)
+    const { id, createdAt, prompt, revisedPrompt, modelID, groupName, size, mime, bytesSize } = row
+    if (typeof id !== "string" || typeof mime !== "string" || typeof createdAt !== "number" || !Number.isFinite(createdAt)
+      || typeof bytesSize !== "number" || !Number.isSafeInteger(bytesSize) || bytesSize <= 0 || bytesSize > IMAGE_LIMIT
+      || typeof prompt !== "string" || (revisedPrompt !== null && typeof revisedPrompt !== "string")
+      || typeof modelID !== "string" || typeof groupName !== "string" || typeof size !== "string") continue
+    const filePath = storedImagePath(directory, id, mime)
+    if (!filePath) continue
+    try {
+      const stat = lstatSync(filePath)
+      if (stat.isFile() && stat.size === bytesSize) {
+        found.set(id, { id, createdAt, prompt, revisedPrompt, modelID, groupName, size, mime, bytesSize, filePath })
+      }
+    } catch { /* The image may have been removed outside the editor. */ }
+  }
+  return [...found.values()].sort((a, b) => b.createdAt - a.createdAt)
+}
+
+function imageHistoryView() {
+  try { return imageHistory(imageDirectory()).slice(0, IMAGE_HISTORY_LIMIT) }
+  catch { return [] }
+}
+
+function atomicImageWrite(file: string, contents: string | Buffer) {
+  const temp = file + "." + randomBytes(8).toString("hex") + ".tmp"
+  try {
+    writeFileSync(temp, contents, { flag: "wx", mode: 0o600 })
+    renameSync(temp, file)
+  } finally {
+    try { rmSync(temp, { force: true }) } catch { /* Preserve the write result. */ }
+  }
+}
+
+function writeImageHistory(directory: string, history: ImageRecord[]) {
+  atomicImageWrite(join(directory, "history.json"), JSON.stringify(history, null, 2) + "\n")
+}
+
+function storeImages(data: ImageData[], model: ImageModel, prompt: string, size: string) {
+  const directory = imageDirectory(true)
+  const existing = imageHistory(directory)
+  const saved: ImageRecord[] = []
+  try {
+    for (const image of data) {
+      const createdAt = Date.now()
+      const id = "img-" + createdAt + "-" + randomBytes(10).toString("hex")
+      const filePath = storedImagePath(directory, id, image.mime)
+      if (!filePath) throw new Error("图片存储路径无效。")
+      atomicImageWrite(filePath, image.bytes)
+      saved.push({
+        id, createdAt, prompt, revisedPrompt: image.revisedPrompt, size, mime: image.mime, filePath,
+        bytesSize: image.bytes.length, modelID: model.modelID, groupName: model.groupName,
+      })
+    }
+    const combined = [...saved, ...existing].sort((a, b) => b.createdAt - a.createdAt)
+    writeImageHistory(directory, combined.slice(0, IMAGE_HISTORY_LIMIT))
+    for (const old of combined.slice(IMAGE_HISTORY_LIMIT)) {
+      try { rmSync(old.filePath, { force: true }) } catch { /* A retired file no longer appears in history. */ }
+    }
+    return saved
+  } catch (error) {
+    for (const image of saved) {
+      try { rmSync(image.filePath, { force: true }) } catch { /* Preserve the original error. */ }
+    }
+    throw error
+  }
+}
+
 export default Plugin.define({
   id: "rune.provider.weilai-chat",
   async setup(ctx) {
@@ -981,7 +1394,180 @@ export default Plugin.define({
       }
     }
 
+    const imageCatalog = async () => {
+      let connection = await ctx.integration.connection.active(integrationID)
+      if (connection?.type !== "credential") {
+        return { status: "needs_auth" as const, models: [], connection }
+      }
+      const sameConnection = (candidate?: Connection) =>
+        candidate?.type === "credential" && connection?.type === "credential" && candidate.id === connection.id
+      const loaded = connection.method === "oauth" ? sameConnection(groupAuth) : sameConnection(inventory?.connection)
+      if ((!groups.length && !inventory) || !loaded) {
+        const result = await refresh()
+        if (result !== "ready") return { status: result, models: [], connection }
+        connection = await ctx.integration.connection.active(integrationID)
+      }
+      if (connection?.type !== "credential") return { status: "needs_auth" as const, models: [], connection }
+      const models: ImageModel[] = []
+      if (connection.method === "oauth" && sameConnection(groupAuth)) {
+        for (const group of groups) {
+          for (const entry of group.models) {
+            const model = imageModel(entry, group.group.name)
+            if (model) models.push(model)
+          }
+        }
+      } else if (connection.method === "key" && inventory && sameConnection(inventory.connection)) {
+        for (const entry of inventory.models) {
+          const model = imageModel(entry, name)
+          if (model) models.push(model)
+        }
+      }
+      return { status: "ready" as const, models: models.sort(compareImageModels), connection }
+    }
+
+    const generateImage = async (raw: unknown, requestSignal: AbortSignal) => {
+      const input = fields(raw)
+      const fail = (message: string, status: "needs_auth" | "error" = "error") => ({
+        ok: false, status, images: [], message,
+      })
+      const prompt = typeof input.prompt === "string" ? input.prompt.trim() : ""
+      if (!prompt || [...prompt].length > 8000) return fail("提示词不能为空，长度须为 1–8000 个字符。")
+      const modelKey = typeof input.modelKey === "string" ? input.modelKey.trim() : ""
+      if (!isModelKey(modelKey)) return fail("请选择可用的 WeiLai.Chat 生图模型。")
+      const size = input.size ?? "1024x1024"
+      if (typeof size !== "string" || !IMAGE_SIZES.has(size)) return fail("请选择受支持的图片尺寸。")
+      const n = input.n ?? 1
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 4) return fail("图片数量必须为 1–4 张。")
+      const quality = input.quality
+      if (quality !== undefined && (typeof quality !== "string" || !IMAGE_QUALITIES.has(quality))) {
+        return fail("请选择 auto、low、medium 或 high 图片质量。")
+      }
+      const referencePath = typeof input.referenceImagePath === "string" ? input.referenceImagePath.trim() : ""
+      let reference: ImageBytes | undefined
+      if (referencePath) {
+        try {
+          if (!isAbsolute(referencePath)) return fail("请选择绝对路径指向的本地参考图。")
+          reference = identifyImage(readImageFile(referencePath, IMAGE_READ_LIMIT))
+          if (!reference || reference.mime === "image/gif") return fail("参考图仅支持有效的 PNG、JPEG 或 WebP 文件。")
+        } catch {
+          return fail("无法读取参考图，请确认文件存在、可访问且不超过 20 MB。")
+        }
+      }
+
+      const timeout = AbortSignal.timeout(240_000)
+      const deadline = AbortSignal.any([requestSignal, signal, timeout])
+      try {
+        const catalog = await imageCatalog()
+        if (catalog.status === "needs_auth" || catalog.connection?.type !== "credential") {
+          return fail("请先连接 WeiLai.Chat，再使用在线生图。", "needs_auth")
+        }
+        if (catalog.status !== "ready") return fail("暂时无法读取 WeiLai.Chat 生图模型，请重试。")
+        const model = catalog.models.find((entry) => entry.key === modelKey)
+        if (!model) return fail("所选生图模型已不可用，请刷新模型后重试。")
+        const connection = await ctx.integration.connection.active(integrationID)
+        if (connection?.type !== "credential" || connection.id !== catalog.connection.id) {
+          return fail("WeiLai.Chat 连接已切换，请刷新模型后重试。", "needs_auth")
+        }
+        let apiKey: string | undefined
+        if (connection.method === "oauth" && groupAuth?.type === "credential" && connection.id === groupAuth.id) {
+          apiKey = groups.find((group) => group.info.id === model.providerID)?.key
+        } else if (connection.method === "key" && model.providerID === providerID) {
+          const credential = await ctx.integration.connection.resolve(connection)
+          if (credential?.type === "key") apiKey = credential.key.trim()
+        }
+        if (!apiKey) return fail("所选分组的 API Key 不可用，请重新连接 WeiLai.Chat。", "needs_auth")
+
+        const requestData = {
+          model: model.modelID, prompt, n, response_format: "b64_json",
+          ...(size === "auto" ? {} : { size }),
+          ...(quality && quality !== "auto" ? { quality } : {}),
+        }
+        const headers = new Headers({ Authorization: "Bearer " + apiKey, Accept: "application/json" })
+        let body: string | FormData
+        if (reference) {
+          const form = new FormData()
+          for (const [key, value] of Object.entries(requestData)) form.append(key, String(value))
+          const copy = Uint8Array.from(reference.bytes)
+          form.append("image", new Blob([copy], { type: reference.mime }), "reference." + IMAGE_EXT[reference.mime])
+          body = form
+        } else {
+          headers.set("Content-Type", "application/json")
+          body = JSON.stringify(requestData)
+        }
+        const response = await fetch(baseURL + (reference ? "/images/edits" : "/images/generations"), {
+          method: "POST", headers, body, redirect: "error", signal: deadline,
+        })
+        const payload = await imageResponseJSON(response, response.ok ? BASE64_LIMIT * 4 + 1024 * 1024 : 128 * 1024)
+        if (!response.ok) {
+          const row = fields(payload)
+          const detail = displayText(fields(row.error).message ?? row.message)
+          const explain = (fallback: string) => detail ? fallback + " " + detail : fallback
+          if (response.status === 401 || response.status === 403) return fail(explain("生图请求未授权，请检查账号或分组权限。"), "needs_auth")
+          if (response.status === 402) return fail(explain("WeiLai.Chat 余额或额度不足，请充值后重试。"))
+          if (response.status === 429) return fail(explain("生图请求过于频繁，请稍后重试。"))
+          if (response.status >= 500) return fail(explain("WeiLai.Chat 生图服务暂不可用，请稍后重试。"))
+          return fail(explain(`生图请求失败（HTTP ${response.status}）。`))
+        }
+        const valid = await extractImages(payload, n, /\bgif\b|动图/i.test(prompt), deadline)
+        if (!valid.length) return fail("WeiLai.Chat 未返回可用的 PNG、JPEG、WebP 或 GIF 图片。")
+        deadline.throwIfAborted()
+        const images = storeImages(valid, model, prompt, size)
+        return { ok: true, status: "ready" as const, images, message: null }
+      } catch (error) {
+        if (timeout.aborted) return fail("生图超时（4 分钟），请稍后重试。")
+        if (deadline.aborted) return fail("生图请求已取消。")
+        return fail(error instanceof Error && error.message.startsWith("WeiLai.Chat 返回")
+          ? error.message : "无法完成生图，请检查网络或本地图片存储后重试。")
+      }
+    }
+
+    const readStoredImage = (id: unknown) => {
+      const fail = (message: string) => ({ ok: false, mime: null, dataBase64: null, filePath: null, message })
+      if (typeof id !== "string" || !IMAGE_ID.test(id)) return fail("图片 ID 无效。")
+      try {
+        const entry = imageHistory(imageDirectory()).find((row) => row.id === id)
+        if (!entry) return fail("图片不存在或已从历史记录删除。")
+        if (entry.bytesSize > IMAGE_READ_LIMIT) return fail("图片超过 20 MB，无法通过远程接口读取。")
+        const bytes = readImageFile(entry.filePath, IMAGE_READ_LIMIT)
+        if (identifyImage(bytes)?.mime !== entry.mime) return fail("本地图片格式无效。")
+        return { ok: true, mime: entry.mime, dataBase64: bytes.toString("base64"), filePath: entry.filePath, message: null }
+      } catch {
+        return fail("无法读取本地图片。")
+      }
+    }
+
+    const deleteStoredImages = (raw: unknown) => {
+      const { id, clearAll } = fields(raw)
+      if (clearAll !== true && (typeof id !== "string" || !IMAGE_ID.test(id))) return { ok: false }
+      try {
+        const directory = imageDirectory(clearAll === true)
+        const current = imageHistory(directory)
+        const removed = current.filter((entry) => clearAll === true || entry.id === id)
+        if (!removed.length && clearAll !== true) return { ok: true }
+        writeImageHistory(directory, clearAll === true ? [] : current.filter((entry) => entry.id !== id))
+        for (const entry of removed) rmSync(entry.filePath, { force: true })
+        return { ok: true }
+      } catch (error) {
+        return { ok: (error as NodeJS.ErrnoException).code === "ENOENT" }
+      }
+    }
+
     await ctx.rpc.register(modelRPC, {
+      listImageModels: async () => {
+        const history = imageHistoryView()
+        try {
+          const { status, models } = await imageCatalog()
+          const message = status === "needs_auth" ? "请先连接 WeiLai.Chat，再使用在线生图。"
+            : status === "unavailable" ? "暂时无法读取生图模型，请重试。"
+            : models.length === 0 ? "当前连接没有可用的生图模型。" : null
+          return { status, models, history, message }
+        } catch {
+          return { status: "unavailable", models: [], history, message: "暂时无法读取生图模型，请重试。" }
+        }
+      },
+      generateImage: async (raw, request) => generateImage(raw, request.signal),
+      readImage: async (raw) => readStoredImage(fields(raw).id),
+      deleteImageHistory: async (raw) => deleteStoredImages(raw),
       getBalance: async (_, request) => getBalance(request.signal),
       refresh: async () => {
         if (refreshState.current.type === "refreshing") await refreshState.current.done

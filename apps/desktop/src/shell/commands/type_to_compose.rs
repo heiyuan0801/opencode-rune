@@ -279,7 +279,7 @@ impl App {
                 crate::launch::saved::page_tab::root_of(self, id) == id
                     && crate::session_state::view(self, id) == crate::session_state::View::Session
             }
-            crate::Route::Home | crate::Route::Automations => false,
+            crate::Route::Home | crate::Route::Automations | crate::Route::ImageGen => false,
         }
     }
 

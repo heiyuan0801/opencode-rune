@@ -225,6 +225,7 @@ pub fn build() -> Kernel<App> {
     register_core_systems(&mut b);
     b.with_feature(&crate::diag_viewer::CaptureViewerFeature);
     b.with_feature(&crate::surfaces::automations::AutomationsFeature);
+    b.with_feature(&crate::surfaces::image_gen::ImageGenFeature);
     b.with_feature(&crate::surfaces::egg::EggFeature);
     #[cfg(feature = "office")]
     b.with_feature(&crate::surfaces::office::OfficeFeature);

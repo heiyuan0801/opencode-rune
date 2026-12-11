@@ -356,6 +356,17 @@ impl Server {
         self.write_within(method, path, body, Duration::from_secs(15))
     }
 
+    /// A write with an explicit request timeout (e.g. long-running image generation RPCs).
+    pub fn write_with_timeout(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, WireError> {
+        self.write_within(method, path, body, timeout)
+    }
+
     /// A prompt's or command's POST (`body` already made, `Prompt::body_bytes`), taken only on an
     /// answer that proves OpenCode took it: OpenCode's JSON (`http::Answer::json`) of the shape
     /// `expect` names. Anything else is an error, so the prompt's outbox row stays.

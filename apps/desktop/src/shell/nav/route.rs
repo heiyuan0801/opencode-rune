@@ -34,6 +34,8 @@ pub enum Route {
     Home,
     /// Automations screen (`/automations`, opencode#66393).
     Automations,
+    /// Native WeiLai.Chat online image generation Studio (`/image-gen`).
+    ImageGen,
     /// Session `id` on `server`. The window works against `server` while it shows it
     /// (`servers::runtime`'s checkout).
     Session { server: ServerKey, id: String },
@@ -61,7 +63,7 @@ impl Route {
     pub fn server(&self) -> Option<&ServerKey> {
         match self {
             Route::Session { server, .. } => Some(server),
-            Route::Home | Route::Automations | Route::Draft(_) => None,
+            Route::Home | Route::Automations | Route::ImageGen | Route::Draft(_) => None,
         }
     }
 }

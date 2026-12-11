@@ -338,6 +338,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         let settings_open = s.settings_open();
         let home = s.route == Route::Home && !settings_open;
         let automations_open = *s.route == Route::Automations && !settings_open;
+        let image_gen_open = *s.route == Route::ImageGen && !settings_open;
         let nav_proto = s.settings.navigation_prototype();
         let proj_nav = s.project_navigation();
         let actions_inputs = (
@@ -345,14 +346,10 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
             opencode_i18n::locale().id(),
             session_view::scroller::device_scale().to_bits(),
             crate::keymap::overrides::version(),
-            (home, automations_open, settings_open, nav_proto, proj_nav),
+            (home, automations_open, image_gen_open, settings_open, nav_proto, proj_nav),
         );
         rune::region_with("sidebar-actions", actions_inputs, || {
-            col()
-                .key("sidebar-actions")
-                .w_full()
-                .gap(3.0)
-                .children(actions(p, home, automations_open, settings_open, nav_proto, proj_nav))
+            col().key("sidebar-actions").w_full().gap(3.0).children(actions(p, home, automations_open, image_gen_open, settings_open, nav_proto, proj_nav))
         })
     });
     let header_slots = crate::plugin_host::sidebar_header_slots(s, p);
@@ -427,22 +424,11 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         .children(selection::bar(s, p))
         .children(crate::plugin_host::sidebar_items(s, p))
         .child(
-            col()
-                .key("sidebar-bottom-footer")
-                .w_full()
-                .mt(8.0)
-                .gap(6.0)
+            col().key("sidebar-bottom-footer").w_full().mt(8.0).gap(6.0)
                 .child(rune::rule(1.0, p.border_muted))
                 .child(
-                    action_row(
-                        p,
-                        "sidebar-footer-settings",
-                        &ic::SETTINGS_GEAR,
-                        t!("sidebar.settings"),
-                        crate::keymap::Bind::Settings.keycaps(),
-                        s.settings_open(),
-                    )
-                    .on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx)),
+                    action_row(p, "sidebar-footer-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings"), crate::keymap::Bind::Settings.keycaps(), s.settings_open())
+                        .on_press(|s: &mut App, tx: &mut Tx| s.toggle_settings(tx)),
                 )
                 .child(crate::weilai_auth::sidebar_button(s, p)),
         )
@@ -450,7 +436,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
 
 /// Home, Search sessions and New session; Customize trades Home for Settings at the end;
 /// Consolidated lists New session, Sessions and Settings (`titlebar.tsx`, #64668).
-fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, nav_proto: bool, proj_nav: bool) -> Vec<El> {
+fn actions(p: &Pal, home: bool, automations_open: bool, image_gen_open: bool, settings_open: bool, nav_proto: bool, proj_nav: bool) -> Vec<El> {
     let new = || action_row(p, "new", &ic::EDIT, t!("command.session.new"), crate::keymap::Bind::TabNew.keycaps(), false)
         .matched(super::titlebar::NAV_NEW).matched_crop().motion(GLIDE)
         .preserve_focus_on_press(true)
@@ -460,17 +446,12 @@ fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, nav
         let label = if nav_proto { t!("sidebar.sessions") } else { t!("home.title") };
         action_row(p, "home", &pinned_area::SESSIONS_STACK, label, crate::keymap::Bind::Home.keycaps(), home)
             .matched(super::titlebar::NAV_HOME).matched_crop().motion(GLIDE)
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                s.toggle_home(tx);
-            })
+            .on_press(|s: &mut App, tx: &mut Tx| { s.toggle_home(tx); })
     };
     let search = || {
         action_row(p, "search", &ic::MAGNIFYING_GLASS, t!("command.session.search"), crate::keymap::Bind::SessionSearch.keycaps(), false)
             .matched(super::titlebar::NAV_SEARCH).matched_crop().motion(GLIDE)
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                s.close_settings();
-                s.open_session_search(tx)
-            })
+            .on_press(|s: &mut App, tx: &mut Tx| { s.close_settings(); s.open_session_search(tx) })
     };
     let settings = || {
         action_row(p, "sidebar-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings"), crate::keymap::Bind::Settings.keycaps(), settings_open)
@@ -482,22 +463,18 @@ fn actions(p: &Pal, home: bool, automations_open: bool, settings_open: bool, nav
             .matched(super::titlebar::NAV_AUTOMATIONS).matched_crop().motion(GLIDE)
             .on_press(|s: &mut App, tx: &mut Tx| crate::automations::toggle(s, tx))
     };
-    let mut out = Vec::with_capacity(4);
+    let image_gen = || {
+        action_row(p, "vertical-tabs-image-gen", &crate::image_gen::ICON, "在线生图", vec![], image_gen_open)
+            .matched(super::titlebar::NAV_IMAGE_GEN).matched_crop().motion(GLIDE)
+            .on_press(|s: &mut App, tx: &mut Tx| crate::image_gen::toggle(s, tx))
+    };
+    let mut out = Vec::with_capacity(5);
     if nav_proto {
-        out.push(new());
-        out.push(home_row());
-        out.push(automations());
-        out.push(settings());
+        out.extend([new(), home_row(), automations(), image_gen(), settings()]);
     } else if proj_nav {
-        out.push(new());
-        out.push(search());
-        out.push(automations());
-        out.push(settings());
+        out.extend([new(), search(), automations(), image_gen(), settings()]);
     } else {
-        out.push(home_row());
-        out.push(search());
-        out.push(automations());
-        out.push(new());
+        out.extend([home_row(), search(), automations(), image_gen(), new()]);
     }
     out
 }

@@ -415,6 +415,9 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
                 let dir = active_dir(s);
                 s.sync_catalogs(None);
                 if let Some(d) = dir { s.sync_catalogs(Some(d)); }
+                if *s.route == crate::Route::ImageGen {
+                    crate::surfaces::image_gen::source::refresh(s, tx);
+                }
             }
         }
     }

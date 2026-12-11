@@ -24,12 +24,12 @@ static KEPT_PLACES: Slot<places::Kept> = Slot::new();
 
 /// The draft key for a desktop [`Route`]: a session's id, or a draft tab's.
 pub fn draft_key(route: &Route) -> Option<String> {
-    match route { Route::Session { id, .. } | Route::Draft(id) => Some(id.clone()), Route::Home | Route::Automations => None }
+    match route { Route::Session { id, .. } | Route::Draft(id) => Some(id.clone()), Route::Home | Route::Automations | Route::ImageGen => None }
 }
 
 fn to_restore_route(route: &Route) -> RestoreRoute {
     match route {
-        Route::Home | Route::Automations => RestoreRoute::Home,
+        Route::Home | Route::Automations | Route::ImageGen => RestoreRoute::Home,
         Route::Draft(id) => RestoreRoute::Draft(id.clone()),
         Route::Session { server, id } => RestoreRoute::Session { server: server.clone(), id: id.clone() },
     }

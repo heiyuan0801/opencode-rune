@@ -217,7 +217,7 @@ pub(super) fn active_context(app: &App) -> (&str, Option<Cow<'_, str>>) {
             let dir = app.composer_directory();
             (server, (!dir.is_empty()).then_some(Cow::Owned(dir)))
         }
-        Route::Home | Route::Automations => {
+        Route::Home | Route::Automations | Route::ImageGen => {
             let server = crate::servers::runtime::active(app).as_str();
             let dir = app.home_selected().map(|p| Cow::Borrowed(p.directory.as_str()));
             (server, dir)
