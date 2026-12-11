@@ -12,8 +12,11 @@ use crate::handlers::{CdpPending, FrameRing, PendingClear, ViewRectState};
 use crate::preview::{PreviewGrant, PreviewRegistry};
 use crate::wire::{EngineMsg, HostMsg, PreviewSpec, RemoteProxyConfig, TabSnapshot};
 
-/// Opaque page background (ARGB) for pages that specify none. macOS uses Rune's dark base.
-const BASE_COLOR: u32 = if cfg!(target_os = "macos") { 0xFF11_1318 } else { 0xFFFF_FFFF };
+/// Opaque page canvas background (ARGB) for pages that specify no CSS background color.
+/// Matches Chromium's standard opaque white canvas on all platforms so default dark page text
+/// remains readable when a page does not declare `background-color` or `color-scheme: dark`
+/// (before first paint, the Rune viewport paints `p.bg_base`).
+const BASE_COLOR: u32 = 0xFFFF_FFFF;
 
 pub(crate) struct ManagedTab {
     pub(crate) browser: Browser,
@@ -57,6 +60,7 @@ pub(crate) struct ManagedTab {
     /// Whether it's currently visible in a desktop pane, to preserve visibility on transport reset.
     shown: bool,
     frames: FrameRing,
+    pub(crate) cpu_shm: Arc<Mutex<crate::cpu_transport::TabCpuShm>>,
     #[cfg(target_os = "linux")]
     pub(crate) accel_watchdog: crate::dmabuf_frames::AccelWatchdog,
     #[cfg(not(target_os = "linux"))]
@@ -126,6 +130,8 @@ pub struct EngineManager {
     transport: crate::dmabuf_frames::Transport,
     /// Cross-platform software OSR mode & bounded first-displayable-frame watchdog state.
     software_mode: software_mode::SoftwareModeState,
+    /// True once the connected host negotiated `cpu_shm_version >= 1` in `Hello`.
+    cpu_shm_enabled: bool,
 }
 
 impl EngineManager {
@@ -193,6 +199,7 @@ impl EngineManager {
                 #[cfg(target_os = "macos")]
                 { launch_mode.is_software() }
             }),
+            cpu_shm_enabled: false,
             #[cfg(windows)]
             gpu,
             #[cfg(target_os = "linux")]
@@ -205,6 +212,10 @@ impl EngineManager {
     }
 
     pub fn on_host_disconnected(&mut self) {
+        self.cpu_shm_enabled = false;
+        for t in self.tabs.values() {
+            t.cpu_shm.lock().unwrap().reset_for_disconnect();
+        }
         self.previews.cancel_all_proxies();
         self.downloads.cancel_all_pending_saves();
         self.on_disconnect_lifecycle();
@@ -229,6 +240,7 @@ impl EngineManager {
     }
 
     fn teardown_tab_handles(&self, tab_id: u64, t: &ManagedTab) {
+        t.cpu_shm.lock().unwrap().release(&self.out_tx);
         self.release_preview(tab_id, t.preview.as_ref());
         t.menu.cancel_all();
         t.prompts.dismiss_all();
@@ -296,6 +308,7 @@ mod dispatch;
 mod emulation;
 mod extensions;
 mod frames;
+mod guards;
 mod lifecycle;
 mod nav;
 mod open_tab;

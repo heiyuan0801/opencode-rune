@@ -249,7 +249,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const line = progressLine(state);
             const busy = state != null && (state.phase === "checking" || state.phase === "downloading" || state.phase === "installing");
             const bar = state != null && state.stage != null && state.progress != null ? state.progress : null;
-            const enabled = asObject(releaseNotes.Get()).enabled !== false;
+            const enabled = boolPref(releaseNotes.Get(), true);
             const updaterDisabled = state == null || state.phase === "disabled";
             const installOnQuitDisabled = updaterDisabled || state.phase === "download-required";
             const autoCheckOn = boolPref(autoCheck.Get(), true);
@@ -331,31 +331,49 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     });
 
-    let highlightIndex = 0;
     ctx.AddDialog({
         id: "release",
-        size: "large",
+        title: I18n.T("releaseNotes.title"),
+        size: "tall",
         render(v, props) {
             const data = props.data || {};
-            const highlights = data.highlights || [];
-            // The shown feature's picture landing or failing, or its video failing, rebuilds the dialog.
-            const feature = highlights[highlightIndex];
-            const media = feature && feature.media;
-            const picture =
-                media && media.type === "image"
-                    ? Images.State(Images.Load(media.src)).status
-                    : media && media.type === "video" && Images.VideoFailed(media.src)
-                      ? "failed"
-                      : "";
+            const highlights = Array.isArray(data.highlights) ? data.highlights : [];
+            // Any highlight's picture landing or failing, or its video failing, rebuilds the dialog.
+            const mediaStates = [];
+            const failedMedia = {};
+            const itemsKey = [];
+            for (let i = 0; i < highlights.length; i++) {
+                const feature = highlights[i];
+                const media = feature && feature.media;
+                itemsKey.push(`${(feature && feature.title) || ""}\u001e${(feature && feature.description) || ""}\u001e${(media && media.type) || ""}\u001e${(media && media.src) || ""}\u001e${(media && media.alt) || ""}`);
+                if (!media) {
+                    continue;
+                }
+                if (media.type === "image") {
+                    const status = Images.State(Images.Load(media.src)).status;
+                    mediaStates.push(`${i}:${status}`);
+                    if (status === "failed") {
+                        failedMedia[i] = true;
+                    }
+                } else if (media.type === "video") {
+                    const failed = Images.VideoFailed(media.src);
+                    mediaStates.push(`${i}:${failed ? "failed" : "ok"}`);
+                    if (failed) {
+                        failedMedia[i] = true;
+                    }
+                }
+            }
             const dark = Theme.IsDark();
-            return v.Memo("release-dialog", `${highlightIndex}:${picture}:${dark}:${I18n.Locale().id}`, () =>
+            const hidden = !boolPref(releaseNotes.Get(), true);
+            const memoKey = `${highlights.length}:${itemsKey.join("\u001f")}:${mediaStates.join(",")}:${hidden}:${dark}:${I18n.Locale().id}`;
+            return v.Memo("release-dialog", memoKey, () =>
                 getView().highlights(I18n, v, {
                     highlights,
-                    index: highlightIndex,
+                    failedMedia,
                     dark,
-                    go(i) {
-                        highlightIndex = i;
-                        changed.Fire();
+                    hidden,
+                    setHidden(hide) {
+                        releaseNotes.Set({ enabled: !hide });
                     },
                     close() {
                         Dialog.Close();
@@ -370,37 +388,44 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     // What's New after an update (`whats-new-machine.ts`). Skip loading `whatsnew.js` on
-    // unchanged versions, first runs, and disabled release notes (same transition as `whatsnew.init`).
+    // unchanged versions, first runs, disabled release notes, and dev builds (same transition as
+    // `whatsnew.init`).
     const previous = asObject(seen.Get());
     const previousVersion = typeof previous.version === "string" ? previous.version : null;
-    const notesEnabled = asObject(releaseNotes.Get()).enabled !== false;
+    const previousTag = typeof previous.tag === "string" && previous.tag.trim() !== "" ? previous.tag.trim() : null;
+    const notesEnabled = boolPref(releaseNotes.Get(), true);
     let whatsState;
     let startEffects;
     if (!App.Version || previousVersion === App.Version) {
         whatsState = { status: "done" };
         startEffects = [];
-    } else if (!previousVersion || !notesEnabled) {
+    } else if (!previousVersion || !notesEnabled || App.Channel === "dev" || getWhatsNew().isDevVersion(App.Version)) {
         whatsState = { status: "done" };
-        startEffects = [{ type: "mark-seen", version: App.Version }];
+        startEffects = [{ type: "mark-seen", version: App.Version, tag: previousTag }];
     } else {
         [whatsState, startEffects] = getWhatsNew().init({
             version: App.Version,
             previousVersion,
+            previousTag,
             enabled: notesEnabled,
+            channel: App.Channel,
         });
     }
     let timer = null;
 
     function runWhatsNew(effect) {
         if (effect.type === "mark-seen") {
-            seen.Set({ version: effect.version });
+            const next = { version: effect.version };
+            if (typeof effect.tag === "string" && effect.tag !== "") {
+                next.tag = effect.tag;
+            }
+            seen.Set(next);
         } else if (effect.type === "abort-load") {
             if (timer) {
                 task.cancel(timer);
                 timer = null;
             }
         } else if (effect.type === "open") {
-            highlightIndex = 0;
             Dialog.Open("release", { highlights: effect.content.highlights });
         } else if (effect.type === "load") {
             timer = task.delay(effect.timeout, () => {
@@ -419,10 +444,13 @@ module.exports = plugin.defineWindow((ctx) => {
                         dispatchWhatsNew({ type: "load.failed" });
                         return;
                     }
+                    const resolved = wn.resolve(res.json, effect.version, effect.previousVersion, effect.previousTag);
                     dispatchWhatsNew({
                         type: "loaded",
+                        tag: resolved.tag,
+                        published: resolved.published,
                         content: {
-                            highlights: wn.highlights(res.json, effect.version, effect.previousVersion),
+                            highlights: resolved.highlights,
                         },
                     });
                 } catch (_err) {
@@ -448,7 +476,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     // Turning release notes off while the notes load means they never open.
     releaseNotes.Changed.Connect(() => {
-        if (whatsState.status === "loading" && asObject(releaseNotes.Get()).enabled === false) {
+        if (whatsState.status === "loading" && !boolPref(releaseNotes.Get(), true)) {
             dispatchWhatsNew({ type: "disabled" });
         }
     });

@@ -251,7 +251,11 @@ struct Effects {
 
 impl Default for Wordmark {
     fn default() -> Self {
-        Wordmark { letters: TARGET, scramble: Scramble::Still, clock: Cell::new(0.0) }
+        Wordmark {
+            letters: TARGET,
+            scramble: Scramble::Still,
+            clock: Cell::new(0.0),
+        }
     }
 }
 
@@ -336,11 +340,19 @@ fn pick(next_unit: &mut impl FnMut(u64) -> f64, seed: u64, below: u8) -> u8 {
 
 /// Runs the scramble on the app's clock: an opening's first letters, then each tick's.
 pub fn poll(s: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    let web_changed = notices::poll(s);
+    #[cfg(target_arch = "wasm32")]
+    if web_changed {
+        tx.instant();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let web_changed = false;
     let reduced = s.reduced_motion();
     let wm = &s.settings_pages().wordmark;
     if wm.scramble == Scramble::Still {
         wm.clock.set(now);
-        return false;
+        return web_changed;
     }
     let mut w = wm.clone();
     let fx = w.step(Event::Poll { now, reduced }, |seed| s.about_random_unit(seed).unwrap_or_else(|| local_unit(seed)));
@@ -354,7 +366,7 @@ pub fn poll(s: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
     if let Some(due) = fx.wake {
         tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.001)));
     }
-    fx.drew
+    fx.drew || web_changed
 }
 
 /// The wordmark spelling `letters`, `k` points a unit of its 234 by 42 grid, each letter 30 on.

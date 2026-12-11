@@ -92,7 +92,8 @@ fn open_connected_draft(s: &mut App, dir: Option<String>, key: &str, model: open
         s.close_project_switcher(false);
         s.project_state.home_menu_open = false;
         *s.opening = None;
-        s.open_draft_tab();
+        let draft_id = s.open_draft_tab();
+        crate::shell::navigation::list::reveal_draft(s, &draft_id, tx);
         if s.fixture_run.stage.is_none() && crate::auto_focus_composer(tx) {
             s.composer.focused = true;
         }
@@ -356,6 +357,7 @@ impl App {
     }
 
     /// Puts a scene's integrations and providers in the server's default slot, as a sync would.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn seed_catalogs(&mut self, integrations: Vec<Integration>, providers: Vec<ProviderInfo>) { seed_catalogs(self, integrations, providers); }
     /// Reads `dir`'s integrations, providers, and model list again.
     pub(crate) fn sync_catalogs(&mut self, dir: Option<String>) { sync_catalogs(self, dir); }
@@ -426,6 +428,7 @@ impl Feature<App> for ConnectFeature {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod scenes {
     //! The connect dialog's steps that only a write reaches, as scenes (`--scene connect-models`):
     //! a run that can't write still shows them. Each sets the step as the simulated server leaves

@@ -82,8 +82,14 @@ enum State {
         started: Instant,
         draw: DrawPhase,
     },
-    /// Default-project draft opened; overlay fades `opacity: 1.0 -> 0.0` over `300 ms ease-out`
-    /// (`FADE_TIMEOUT_MS` fallback) while passing pointer and keyboard input through.
+    /// Default-project draft opened before the 1000 ms stroke draw completed; finish tracing
+    /// cleanly to 100% outline while the aligned draft settles underneath, then enter `Fading`.
+    FinishingDraw {
+        draw_started: Instant,
+        target_stamp: u64,
+    },
+    /// Default-project draft opened and stroke draw finished; overlay fades `opacity: 1.0 -> 0.0`
+    /// over `300 ms ease-out` (`FADE_TIMEOUT_MS` fallback) while passing pointer and keyboard input through.
     Fading {
         draw_started: Instant,
         started: Instant,
@@ -100,7 +106,8 @@ enum Event {
     /// Immediate dismissal without fade (offline, non-local/Drive launch, restored tabs, Settings,
     /// skipped onboarding, or hydration timeout).
     RevealNow,
-    /// Onboarding created and opened the default-project draft: 300 ms ease-out fade unless reduced motion.
+    /// Onboarding created and opened the default-project draft: finish any remaining stroke draw
+    /// then fade out over `300 ms ease-out` (or reveal immediately under reduced motion).
     DraftReady { now: Instant, reduced_motion: bool, target_stamp: u64 },
     Tick { now: Instant, reduced_motion: bool },
 }
@@ -128,20 +135,27 @@ fn step(state: &mut State, event: Event) -> Effects<Effect> {
             *state = State::Revealed;
             Effects::none()
         }
-        (State::Hydrating { .. } | State::Fading { .. }, Event::RevealNow) => {
+        (State::Hydrating { .. } | State::FinishingDraw { .. } | State::Fading { .. }, Event::RevealNow) => {
             *state = State::Revealed;
             Effects::one(Effect::Repaint)
         }
         (
-            State::Hydrating { started: draw_started, .. },
+            State::Hydrating { started: draw_started, draw },
             Event::DraftReady { now, reduced_motion, target_stamp },
         ) => {
-            if reduced_motion {
+            let elapsed = now.saturating_duration_since(draw_started);
+            if reduced_motion || elapsed >= HYDRATION_TIMEOUT {
                 *state = State::Revealed;
                 Effects::one(Effect::Repaint)
             } else {
-                *state = State::Fading { draw_started, started: now, target_stamp };
-                Effects::two(Effect::Repaint, Effect::WakeAfter(DRAW_STEP_INTERVAL))
+                if draw == DrawPhase::Drawing && elapsed < DRAW_DURATION {
+                    let next = DRAW_STEP_INTERVAL.min(DRAW_DURATION.saturating_sub(elapsed));
+                    *state = State::FinishingDraw { draw_started, target_stamp };
+                    Effects::two(Effect::Repaint, Effect::WakeAfter(next))
+                } else {
+                    *state = State::Fading { draw_started, started: now, target_stamp };
+                    Effects::two(Effect::Repaint, Effect::WakeAfter(DRAW_STEP_INTERVAL))
+                }
             }
         }
         (State::Hydrating { started, draw }, Event::Tick { now, reduced_motion }) => {
@@ -164,6 +178,21 @@ fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 DrawPhase::Complete => Effects::one(Effect::WakeAfter(remaining)),
             }
         }
+        (State::FinishingDraw { draw_started, target_stamp }, Event::Tick { now, reduced_motion }) => {
+            if reduced_motion {
+                *state = State::Revealed;
+                Effects::one(Effect::Repaint)
+            } else {
+                let elapsed = now.saturating_duration_since(draw_started);
+                if elapsed >= DRAW_DURATION {
+                    *state = State::Fading { draw_started, started: now, target_stamp };
+                    Effects::two(Effect::Repaint, Effect::WakeAfter(DRAW_STEP_INTERVAL))
+                } else {
+                    let next = DRAW_STEP_INTERVAL.min(DRAW_DURATION.saturating_sub(elapsed));
+                    Effects::two(Effect::Repaint, Effect::WakeAfter(next))
+                }
+            }
+        }
         (State::Fading { started, .. }, Event::Tick { now, reduced_motion }) => {
             let elapsed = now.saturating_duration_since(started);
             if reduced_motion || elapsed >= FADE_TIMEOUT {
@@ -177,6 +206,7 @@ fn step(state: &mut State, event: Event) -> Effects<Effect> {
         (State::Revealed, _)
         | (State::Booting, Event::Tick { .. })
         | (State::Hydrating { .. }, Event::Activate { .. })
+        | (State::FinishingDraw { .. }, Event::Activate { .. } | Event::DraftReady { .. })
         | (State::Fading { .. }, Event::Activate { .. } | Event::DraftReady { .. }) => Effects::none(),
     }
 }
@@ -185,6 +215,14 @@ fn step(state: &mut State, event: Event) -> Effects<Effect> {
 #[derive(Default)]
 pub(crate) struct Splash {
     state: Cell<State>,
+}
+
+impl Splash {
+    /// True once the boot splash has settled into [`State::Revealed`].
+    #[inline]
+    pub(crate) fn is_revealed(&self) -> bool {
+        self.state.get() == State::Revealed
+    }
 }
 
 pub(crate) static SPLASH: Slot<Splash> = Slot::new();
@@ -243,6 +281,14 @@ pub(crate) fn on_ready(s: &mut App, tx: &mut Tx) {
                 Some(HYDRATION_TIMEOUT.saturating_sub(elapsed))
             }
         }
+        State::FinishingDraw { draw_started, .. } => {
+            let elapsed = now.saturating_duration_since(draw_started);
+            if reduced_motion || elapsed >= DRAW_DURATION {
+                Some(Duration::ZERO)
+            } else {
+                Some(DRAW_STEP_INTERVAL.min(DRAW_DURATION.saturating_sub(elapsed)))
+            }
+        }
         State::Fading { started, .. } => {
             let elapsed = now.saturating_duration_since(started);
             if reduced_motion || elapsed >= FADE_TIMEOUT {
@@ -293,8 +339,8 @@ pub(crate) fn reveal_now(s: &mut App, tx: &mut Tx) {
 }
 
 /// Notifies the splash that first-launch onboarding created and opened the default-project draft
-/// (transitions to the 300 ms ease-out fade into New Session, or skips straight to `Revealed`
-/// under reduced motion or open Settings).
+/// (finishes any remaining stroke draw then transitions to the 300 ms ease-out fade into New Session,
+/// or skips straight to `Revealed` under reduced motion or open Settings).
 pub(crate) fn onboarding_settled(s: &mut App, tx: &mut Tx) {
     if s.settings_open() {
         reveal_now(s, tx);
@@ -329,6 +375,10 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
             Event::RevealNow
         }
         State::Hydrating { .. } => Event::Tick { now, reduced_motion },
+        State::FinishingDraw { target_stamp, .. } if should_abort_fade(s, target_stamp) => {
+            Event::RevealNow
+        }
+        State::FinishingDraw { .. } => Event::Tick { now, reduced_motion },
         State::Fading { target_stamp, .. } if should_abort_fade(s, target_stamp) => Event::RevealNow,
         State::Fading { .. } => Event::Tick { now, reduced_motion },
         State::Revealed => return false,
@@ -348,18 +398,64 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Top padding matching Official Electron's `first-launch-splash` (`splash.tsx:31-59`) and Rune's
-/// draft panel inset (`shell/view/chrome.rs`, `shell/view/draft.rs:59`).
-fn pad_top(zoom: f32) -> f32 {
-    let z = zoom.max(0.25);
-    if cfg!(target_os = "macos") {
-        36.0_f32.max(36.0 / z) + 8.0
-    } else if cfg!(target_os = "windows") {
-        36.0_f32.max(44.0 / z.min(1.0)) + 1.0
-    } else {
-        let c = super::chrome();
-        if c.caption_row { c.row_h + 1.0 } else { 36.0 + 8.0 }
+/// Use the same 52 pt line and WeiLai aspect ratio on the splash and the draft.
+/// The upstream 78 by 14 pitch grid only applies to the OpenCode logo.
+fn wordmark_size(panel_w: f32) -> [f32; 2] {
+    let width = (panel_w - 48.0).clamp(0.0, 52.0 * WORDMARK_VIEW_W / WORDMARK_VIEW_H);
+    [width, width * WORDMARK_VIEW_H / WORDMARK_VIEW_W]
+}
+
+pub(super) fn draft_wordmark(panel_w: f32, color: Color) -> El {
+    let [w, h] = wordmark_size(panel_w);
+    let mut shape = Shape::with_capacity(WORDMARK_PATHS.len()).view_box(WORDMARK_VIEW_W, WORDMARK_VIEW_H);
+    for path in wordmark_paths() {
+        shape = shape.fill_path_with(path, rune::FillRule::EvenOdd, color);
     }
+    canvas(shape)
+        .key("wordmark")
+        .label_static("WeiLai")
+        .size(w, h)
+        .dir(Direction::Ltr)
+        .unmirrored()
+}
+
+/// Match the draft column's centering and 25.375% vertical offset on the first frame.
+fn wordmark_rect(s: &App, cx: &Cx<App>, safe: [f32; 4]) -> ([f32; 2], [f32; 4]) {
+    let (raw_w, raw_h) = cx.window_size();
+    let win_w = (if raw_w > 0.0 { raw_w } else { 1280.0 } - safe[1] - safe[3]).max(0.0);
+    let win_h = (if raw_h > 0.0 { raw_h } else { 800.0 } - safe[0] - safe[2]).max(0.0);
+    let c = super::chrome();
+    let inset = if s.narrow() { 1.0 } else { 8.0 };
+    let sidebar_open = *s.sidebar_open && s.shows_sidebar();
+    let main_x = match *s.gestures.sidebar_drag {
+        super::sidebar::Resize::Dragging(from) if sidebar_open => from,
+        _ => s.sidebar_shown_w(),
+    };
+    let main = [main_x, c.main_top()];
+    let rtl = super::ui_direction() == Direction::Rtl;
+    let fallback_panel = [
+        if rtl { inset } else { main_x + inset },
+        c.top(),
+        (win_w - main_x - 2.0 * inset).max(0.0),
+        (win_h - c.top() - (8.0 + c.foot())).max(0.0),
+    ];
+    let [panel_x, panel_y, panel_w, panel_h] = cx
+        .layout("panel")
+        .filter(|r| r[2] > 0.0 && r[3] > 0.0)
+        .map(|r| [r[0] - safe[3], r[1] - safe[0], r[2], r[3]])
+        .unwrap_or(fallback_panel);
+    let draft_h = cx
+        .layout("draft")
+        .filter(|r| r[3] > 0.0)
+        .map(|r| r[3])
+        .unwrap_or_else(|| if *s.diag.debug { (panel_h - 28.0).max(0.0) } else { panel_h });
+    if panel_w <= 48.0 || draft_h <= 0.0 {
+        return (main, [0.0; 4]);
+    }
+    let [w, h] = wordmark_size(panel_w);
+    let x = panel_x + (panel_w - w) * 0.5;
+    let y = panel_y + 48.0 + (0.25375 * draft_h - 48.0).max(0.0);
+    (main, [x, y, w, h])
 }
 
 /// Builds the 6-path `478×128` outlined WeiLai wordmark trimmed to normalized `progress` (`0..=1`),
@@ -387,9 +483,9 @@ fn wordmark_shape(color: Color, progress: f32) -> Shape {
     combined
 }
 
-/// Renders the full-window first-launch splash overlay while `Hydrating` or `Fading`; returns `None`
-/// once revealed so returning users incur zero layout or paint overhead.
-pub(super) fn view(s: &App, p: &Pal, cx: &Cx<App>, zoom: f32, reduced_motion: bool) -> Option<El> {
+/// Renders the full-window first-launch splash overlay while `Hydrating`, `FinishingDraw`, or
+/// `Fading`; returns `None` once revealed so returning users incur zero layout or paint overhead.
+pub(super) fn view(s: &App, p: &Pal, cx: &Cx<App>, safe: [f32; 4], reduced_motion: bool) -> Option<El> {
     let slot = s.kernel.slots.try_untracked(&SPLASH)?;
     let now = Instant::now();
     let mut state = slot.state.get();
@@ -397,15 +493,23 @@ pub(super) fn view(s: &App, p: &Pal, cx: &Cx<App>, zoom: f32, reduced_motion: bo
         for _ in step(&mut state, Event::Activate { show: should_show(s), now, reduced_motion }) {}
         slot.state.set(state);
     }
-    let (draw_started, opacity, fading) = match state {
+    let (draw_started, draw_done, opacity, fading) = match state {
         State::Booting | State::Revealed => return None,
-        State::Hydrating { started, .. } => {
+        State::Hydrating { started, draw } => {
             if should_reveal_immediately(s) {
                 for _ in step(&mut state, Event::RevealNow) {}
                 slot.state.set(state);
                 return None;
             }
-            (started, 1.0, false)
+            (started, draw == DrawPhase::Complete, 1.0, false)
+        }
+        State::FinishingDraw { draw_started, target_stamp } => {
+            if should_abort_fade(s, target_stamp) || reduced_motion {
+                for _ in step(&mut state, Event::RevealNow) {}
+                slot.state.set(state);
+                return None;
+            }
+            (draw_started, false, 1.0, false)
         }
         State::Fading { draw_started, started, target_stamp } => {
             if should_abort_fade(s, target_stamp) || reduced_motion {
@@ -415,11 +519,11 @@ pub(super) fn view(s: &App, p: &Pal, cx: &Cx<App>, zoom: f32, reduced_motion: bo
             }
             let t = (now.saturating_duration_since(started).as_secs_f32() / FADE_DURATION_SECS).clamp(0.0, 1.0);
             let opacity = (1.0 - Easing::EASE_OUT.eval(t)).clamp(0.0, 1.0);
-            (draw_started, opacity, true)
+            (draw_started, true, opacity, true)
         }
     };
 
-    let progress = if reduced_motion {
+    let progress = if reduced_motion || draw_done {
         1.0
     } else {
         let t = (now.saturating_duration_since(draw_started).as_secs_f32() * 1000.0 / DRAW_DURATION_MS)
@@ -427,24 +531,27 @@ pub(super) fn view(s: &App, p: &Pal, cx: &Cx<App>, zoom: f32, reduced_motion: bo
         Easing::EASE_OUT.eval(t)
     };
 
-    let (raw_w, raw_h) = cx.window_size();
-    let win_w = if raw_w > 0.0 { raw_w } else { 1280.0 };
-    let win_h = if raw_h > 0.0 { raw_h } else { 800.0 };
-    let top_pad = pad_top(zoom);
-    let inner_w = (win_w - 64.0).max(0.0);
-    let inner_h = (win_h - top_pad - 8.0).max(0.0);
-    let top_offset = top_pad + inner_h * 0.25375;
-    let mark_w = inner_w.min(WORDMARK_VIEW_W) * 0.8;
-    let mark_h = mark_w * (WORDMARK_VIEW_H / WORDMARK_VIEW_W);
-    let mark_x = (win_w - mark_w) * 0.5;
+    let c = super::chrome();
+    let top_pad = c.top();
+    let (main, [mark_x, mark_y, mark_w, mark_h]) = wordmark_rect(s, cx, safe);
 
     let stroke = p.icon_faint.alpha(p.icon_faint.a * 0.5);
     let mark = (mark_w > 0.0 && mark_h > 0.0).then(|| {
-        canvas(wordmark_shape(stroke, progress))
-            .key("first-launch-splash-mark")
-            .absolute(mark_x, top_offset)
-            .size(mark_w, mark_h)
+        // Match `main-content`'s `.paint_contained(main)` so fractional-DPI pixel snapping aligns
+        // the splash outline with the filled WeiLai wordmark in `draft.rs`.
+        el().key("first-launch-splash-stage")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .dir(Direction::Ltr)
+            .unmirrored()
+            .paint_contained(main)
+            .child(
+                canvas(wordmark_shape(stroke, progress))
+                    .key("first-launch-splash-mark")
+                    .absolute(mark_x, mark_y)
+                    .size(mark_w, mark_h)
+                    .dir(Direction::Ltr)
+                    .unmirrored(),
+            )
     });
 
     let mut overlay = el()
@@ -458,7 +565,7 @@ pub(super) fn view(s: &App, p: &Pal, cx: &Cx<App>, zoom: f32, reduced_motion: bo
         .a11y_hidden()
         .children((!fading).then(|| {
             el().key("first-launch-splash-drag")
-                .pin(Some(0.0), Some(0.0), Some(super::chrome().caption_w), None)
+                .pin(Some(0.0), Some(0.0), Some(c.caption_w), None)
                 .h(top_pad)
                 .window_drag()
                 .unmirrored()

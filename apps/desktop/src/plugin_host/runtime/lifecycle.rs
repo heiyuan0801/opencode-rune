@@ -90,10 +90,8 @@ pub(super) fn start_app_half(app: &mut App, id: &str) -> bool {
         return false;
     }
     super::first_screen::migrate_pairing_keep_screen_active(app, id);
-    let (manifest, origin, tier) = (p.manifest.clone(), p.origin.clone(), p.tier);
-    let catalogs = origin.own_catalogs();
-    let sources = origin.own_scripts(&plugin_folder(&origin, &manifest.id), &entry);
-    let compiled = p.precompiled.clone().or_else(|| dormant::peek_precompiled(app, id, &origin)).and_then(|c| c.with_entry(&entry).ok());
+    let (manifest, origin, tier, precompiled) = (p.manifest.clone(), p.origin.clone(), p.tier, p.precompiled.clone());
+    let (catalogs, sources, compiled) = super::precompile::resolve_app_half(app, id, &origin, precompiled, &entry);
     app_half::ensure(app, tier, &manifest, catalogs, &origin, sources, compiled);
     true
 }
@@ -103,13 +101,15 @@ fn start_loaded(app: &mut App, i: usize) {
     let id = app.plugins.list[i].manifest.id.clone();
     super::first_screen::migrate_pairing_keep_screen_active(app, &id);
     let precompiled = app.plugins.list[i].precompiled.take();
-    let p = &app.plugins.list[i];
-    let (manifest, origin, tier) = (p.manifest.clone(), p.origin.clone(), p.tier);
-    let catalogs = origin.own_catalogs();
-    *p.half.catalogs.borrow_mut() = catalogs.clone();
-    sources::intern_origin_icons(&id, &origin);
+    let (manifest, origin, tier) = {
+        let p = &app.plugins.list[i];
+        (p.manifest.clone(), p.origin.clone(), p.tier)
+    };
     let folder = plugin_folder(&origin, &id);
-    let sources = origin.own_scripts(&folder, &manifest.entry);
+    let (catalogs, sources, precompiled) =
+        super::precompile::take_for_start(app, &id, &origin, precompiled, &folder, &manifest.entry);
+    *app.plugins.list[i].half.catalogs.borrow_mut() = catalogs.clone();
+    sources::intern_origin_icons(&id, &origin);
     // Reuse a precompiled bundle (from `boot::adopt` or `dormant` off-thread precompile) or the
     // running app half's bundle. Embedded plugins are already `.psbc`-validated at build time, so
     // synchronous fallback decodes lazily without eager unused-module work or worker-thread spawns.
@@ -170,6 +170,7 @@ pub struct Restarts {
     count: std::collections::BTreeMap<String, u32>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Restarts {
     /// The window is closing or the app is quitting: no plugin starts again on the way out.
     pub fn cancel_all(&mut self) { self.due.clear(); }
@@ -211,6 +212,7 @@ fn poll_restarts(app: &mut App, tx: &mut Tx) -> bool {
 }
 
 /// Explicit per-window disposal state machine so `ctx.Disposing` fires at most once per window.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowDisposePhase {
     #[default]
@@ -219,6 +221,7 @@ pub enum WindowDisposePhase {
 }
 
 /// Registered in `PluginHostFeature::register`.
+#[cfg(not(target_arch = "wasm32"))]
 pub static WINDOW_DISPOSE: opencode_kernel::Slot<WindowDisposePhase> = opencode_kernel::Slot::new();
 
 fn fire_disposing(app: &App, half: &plugin::Half, script: &Script, reason: opencode_plugin_spec::DisposeReason) {
@@ -230,6 +233,7 @@ fn fire_disposing(app: &App, half: &plugin::Half, script: &Script, reason: openc
 
 /// Fires `ctx.Disposing(reason)` on every running window-half plugin as the host window closes or
 /// the application quits, then reaps non-detached resources and flushes detached child spawns.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn dispose_window(app: &mut App, reason: opencode_plugin_spec::DisposeReason) {
     let slot = app.kernel.slots.get_mut(&WINDOW_DISPOSE);
     if *slot == WindowDisposePhase::Disposed {
@@ -253,6 +257,7 @@ pub fn dispose_window(app: &mut App, reason: opencode_plugin_spec::DisposeReason
         }
         services::browser_contract::revoke_half(&half.token, None);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     opencode_plugin_runtime::process::flush_detached(std::time::Duration::from_millis(300));
 }
 
@@ -328,8 +333,8 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
     if let Origin::Dir { dir, .. } = &p.origin {
         app.plugins.list[i].origin = Origin::Dir { dir: dir.clone(), files: prepared.files.clone().into() };
     }
-    // Always discard any boot-time precompiled bundle on reload so disk edits recompile fresh.
     app.plugins.list[i].precompiled = None;
+    super::precompile::clear(app, &app.plugins.list[i].manifest.id);
     if app.plugins.list[i].tier.needs_trust() {
         step_trust(app, i, TrustEvent::FilesChanged(prepared.hash.clone()));
         if !app.plugins.list[i].trust.allows() {
@@ -525,7 +530,7 @@ pub fn poll(
         false
     };
     changed |= dormant_woke | poll_restarts(app, tx);
-    if app.plugins.boot.later().is_empty() { dormant::save(app); }
+    if cfg!(target_arch = "wasm32") || app.plugins.boot.later().is_empty() { dormant::save(app); }
     changed |= spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_VM, Some("plugin:app_half"), || app_half::poll(app, now, tx));
     #[cfg(feature = "alloc-sites")]
     super::memory::publish_vms(app);
@@ -603,7 +608,11 @@ pub fn poll(
             let run_watches = !half.signals.borrow().is_empty()
                 && (fresh || (transcript_fresh && half.watches_transcript()) || pre_loop_dirty || epoch() != loop_entry_epoch || services::store::generation() != entry_store_gen || broadcast_pending);
             let has_catch_up = has_any_catch_up && app.plugins.dormant.catch_up.contains_key(&*half.id);
-            let has_work = run_watches || half.procs.has_pending() || half.watchers.has_pending()
+            #[cfg(not(target_arch = "wasm32"))]
+            let procs_pending = half.procs.has_pending();
+            #[cfg(target_arch = "wasm32")]
+            let procs_pending = false;
+            let has_work = run_watches || procs_pending || half.watchers.has_pending()
                 || half.sockets.has_pending() || has_catch_up
                 || (!events.is_empty() && !half.events.borrow().is_empty())
                 || video_changes.iter().any(|(id, _)| *id == *half.id)
@@ -615,14 +624,19 @@ pub fn poll(
             let half = app.plugins.list[i].half.clone();
             spans::record_opt(perf_spans.as_ref(), spans::POLL_PLUGINS_EVENTS, label, || {
                 let mut ran = false;
-                let (proc_events, proc_more) = services::process::drain_bounded(&half, vm, proc_limit);
-                for (signal, args) in proc_events { ran |= fire_value(app, i, signal, args); }
+                #[cfg(not(target_arch = "wasm32"))]
+                let proc_more = {
+                    let (proc_events, proc_more) = services::process::drain_bounded(&half, vm, proc_limit);
+                    for (signal, args) in proc_events { ran |= fire_value(app, i, signal, args); }
+                    proc_more
+                };
                 let (watch_events, watch_more) = services::workspace::drain(&half, vm);
                 for (signal, args) in watch_events { ran |= fire_value(app, i, signal, args); }
                 let (ws_events, ws_more) = services::websocket::drain(&half, vm);
                 for (signal, payload) in ws_events {
                     ran |= fire_with_args(app, i, signal, |ctx, vals| vals.extend(payload.into_js_args(ctx)));
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 if proc_more { tx.wake_after(std::time::Duration::ZERO); }
                 if (watch_more || ws_more) && let Some(w) = &app.plugins.waker { w(); }
                 // Taken only when there is some: a write to the host rebuilds every region showing it.

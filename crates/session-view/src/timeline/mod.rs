@@ -20,6 +20,7 @@ mod projection;
 pub mod rhythm;
 mod row_build;
 mod stamp_cache;
+mod stream_prefix;
 mod row_height;
 mod span;
 mod tls;
@@ -31,7 +32,10 @@ mod wrap;
 pub use dividers::divider_runs;
 pub use parts::*;
 pub use tail::*;
-pub use projection::{Projection, TurnMeta, poll as projection_poll, rows, wanted as projection_wanted};
+pub use projection::{
+    Projection, TurnMeta, is_climbing as projection_climbing, poll as projection_poll, rows,
+    wanted as projection_wanted,
+};
 pub use turn_cache::turn_rows;
 pub(crate) use row_height::{math_version_tracked, note_math_changed};
 pub(crate) use tls::{forget_sessions, rest_trim, retain_sessions};
@@ -357,7 +361,9 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
     let sticky = if header.is_some() { crate::style::HEADER_H } else { 0.0 };
     crate::style::set_sticky_top(sticky);
     crate::knobs::sync_tables(s.knobs());
-    let e = crate::experiments::stream_edge(s.knobs());
+    let suppress_decorative = s.software_decorative_reduced();
+    let e = crate::experiments::stream_edge_for(s.knobs(), suppress_decorative);
+    let growth_spring = if suppress_decorative { rune::Spring::NONE } else { crate::knobs::growth(s.knobs()) };
     let specs = t.map(|t| rows(s, t)).unwrap_or_default();
     let working_foot = crate::working::LANE - crate::working::LANE_TEXT_TOP - crate::working::LINE;
     let fade_floor = (crate::jump::fade(s, lane) - working_foot).max(crate::jump::fade(s, 0.0));
@@ -387,7 +393,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         // Rows stack on whole points, as Desktop's virtualizer rounds each row's measured
         // height and places it at the running total (`virtualizer.tsx:362,370,1081`).
         .whole_rows()
-        .growth(GrowthSpec { spring: crate::knobs::growth(s.knobs()), edge: e });
+        .growth(GrowthSpec { spring: growth_spring, edge: e });
     let eager = EAGER_ROWS.get();
     // Where it's drawn, for its place when it shows again (`recall`).
     let marks = s.ends().recall.marks(id);
@@ -461,7 +467,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 move |s: &S, i| {
                     // Rows build after this returns, maybe beside another timeline's.
                     crate::style::set_sticky_top(env_row.sticky);
-                    env_row.row_ctx.table_knobs.apply();
+                    let _render_tier = env_row.row_ctx.table_knobs.apply();
                     let Some(r) = env_row.specs.get(i) else { return col() };
                     if matches!(r.content, RowContent::Gap { .. }) {
                         return s

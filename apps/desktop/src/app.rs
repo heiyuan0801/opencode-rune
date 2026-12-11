@@ -20,12 +20,15 @@ use crate::{
     Route, appearance, background, commands, context_window, demo, dictation, dirs, events, files,
     find, history, inbox_model, jobs, keymap, knobs, launch, layout_state, model_prefs,
     plugin_host, popup, projects, prompt_history, recent_page, restore, send_failed, servers,
-    session_catalog, session_pages, session_status, settings, shortcuts, slash, start_location, status_toast, stop,
+    session_catalog, session_pages, session_status, settings, shortcuts, start_location, status_toast, stop,
     switcher, tabs, telemetry, turn_diffs, view, wall_ms, windows,
 };
 
 // A static, not a const: a const's bytes are copied into every codegen unit that names it.
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(crate) static FIXTURE: &str = include_str!("../assets/fixture.json");
+#[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+pub(crate) static FIXTURE: &str = "";
 
 pub use opencode_runtime::TabStatus;
 
@@ -46,9 +49,13 @@ pub(crate) struct ViewRuns(pub(crate) std::cell::Cell<u64>);
 /// `TimelineHost::display_hz` to pace streaming text bursts with the display cadence.
 #[derive(Default)]
 pub(crate) struct DisplayHz(pub(crate) std::cell::Cell<Option<f64>>);
-/// Active renderer backing this window (`Cx::renderer_kind`), updated on each root view pass.
+/// Active renderer (`Cx::renderer_kind`) and settled rendering tier (`Cx::render_tier`)
+/// backing this window, updated on each root view pass.
 #[derive(Default)]
-pub(crate) struct ActiveRenderer(pub(crate) std::cell::Cell<rune::RendererKind>);
+pub(crate) struct ActiveRenderer {
+    pub(crate) kind: std::cell::Cell<rune::RendererKind>,
+    pub(crate) tier: std::cell::Cell<Option<rune::RenderTier>>,
+}
 
 pub(crate) static OUTPUT_ERRORS: Slot<OutputErrors> = Slot::new();
 pub(crate) static VIEW_RUNS: Slot<ViewRuns> = Slot::new();
@@ -222,22 +229,11 @@ impl App {
     pub fn mark_copied(&mut self, key: impl Into<String>, tx: &mut Tx) { session_view::copied::mark_copied(self, key, tx); }
     pub fn copied(&self, key: &str) -> bool { session_view::copied::is_copied(self, key) }
     pub(crate) fn view_runs(&self) -> u64 { self.kernel.slots.try_untracked(&VIEW_RUNS).map_or(0, |r| r.0.get()) }
-
-    pub(crate) fn bump_view_runs(&self) {
-        if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) {
-            r.0.set(r.0.get().wrapping_add(1));
-        }
-    }
-
-    pub(crate) fn active_renderer(&self) -> rune::RendererKind {
-        self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.0.get())
-    }
-
-    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) {
-        if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) {
-            r.0.set(kind);
-        }
-    }
+    pub(crate) fn bump_view_runs(&self) { if let Some(r) = self.kernel.slots.try_untracked(&VIEW_RUNS) { r.0.set(r.0.get().wrapping_add(1)); } }
+    pub(crate) fn active_renderer(&self) -> rune::RendererKind { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).map_or(rune::RendererKind::Gpu, |r| r.kind.get()) }
+    pub(crate) fn set_active_renderer(&self, kind: rune::RendererKind) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.kind.set(kind); } }
+    pub(crate) fn render_tier(&self) -> Option<rune::RenderTier> { self.kernel.slots.try_untracked(&ACTIVE_RENDERER).and_then(|r| r.tier.get()) }
+    pub(crate) fn set_render_tier(&self, tier: Option<rune::RenderTier>) { if let Some(r) = self.kernel.slots.try_untracked(&ACTIVE_RENDERER) { r.tier.set(tier); } }
 
     pub(crate) fn empty() -> App {
         crate::init_features();
@@ -289,11 +285,11 @@ impl App {
         let deferred = fixture_path.is_none() && launch::deferred();
         let want_live = fixture_path.is_none() && !demo::requested() && (deferred || flag("--live") || (!headless()));
         if want_live && app.load_live(server, false) { return app; }
-        let src = match &fixture_path {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
+        app.load_fixture(&match &fixture_path {
             Some(p) => std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}")),
             None => FIXTURE.to_owned(),
-        };
-        app.load_fixture(&src);
+        });
         // The demo plays on Kit's own zoom; a fixture run never saves it.
         if demo::requested() && arg("--zoom").is_none() && !headless() && let Some(z) = tabs::load_zoom() {
             *app.zoom = clamp_zoom(z);
@@ -355,11 +351,12 @@ impl App {
         app
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
     pub(crate) fn load_fixture(&mut self, src: &str) {
         let (v, transcripts) = opencode_kit::model::parse_fixture_json(src).unwrap_or_else(|e| panic!("fixture JSON: {e}"));
         self.composer_ext.pickers.load(&v);
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).load(&v);
-        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(slash::commands(&v["commands"]));
+        self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(crate::slash::commands(&v["commands"]));
         *self.fixture_run.base_ms = v["now"].as_i64().unwrap_or(0);
         *self.now_ms = *self.fixture_run.base_ms;
         *self.projects = opencode_kit::model::parse_projects(&v["projects"]);
@@ -395,6 +392,8 @@ impl App {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+    pub(crate) fn load_fixture(&mut self, _src: &str) {}
     pub(crate) fn load_live(&mut self, server: Server, fallback_fixture: bool) -> bool {
         *self.settings = settings::load();
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
@@ -782,7 +781,8 @@ impl App {
             *self.default_dir = dir;
         }
         *self.opening = None;
-        self.open_draft_tab();
+        let draft_id = self.open_draft_tab();
+        crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
         if self.fixture_run.stage.is_none() && auto_focus_composer(tx) { self.composer.focused = true; }
         tx.settle();
     }

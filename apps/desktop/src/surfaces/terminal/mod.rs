@@ -2,6 +2,7 @@
 
 pub use opencode_feature_terminal_surface::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod story;
 
 use std::path::PathBuf;
@@ -117,6 +118,7 @@ impl TerminalSurfaceHost for App {
     }
 
     fn poll_story_variant(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.fixture_run.stage.is_some()
             && self.kernel.slots.get(&TERMINAL).story.needs_rebuild(*self.fixture_run.variant)
         {
@@ -135,6 +137,27 @@ impl TerminalSurfaceHost for App {
 
     fn is_window_blurred(&self) -> bool {
         rune::Tracked::untracked(&self.plugins).window_blurred.get()
+    }
+
+    fn narrow_terminal_active(&self) -> bool {
+        if self.fixture_run.stage.is_some()
+            || self
+                .kernel
+                .slots
+                .try_untracked(&crate::settings::SETTINGS_SCREEN)
+                .is_some_and(|screen| screen.is_open())
+        {
+            return false;
+        }
+        let narrow = &rune::Tracked::untracked(&self.layout).narrow;
+        if !narrow.is_narrow() || narrow.tabs.is_open() || narrow.more.is_open() {
+            return false;
+        }
+        let sid = match rune::Tracked::untracked(&self.route) {
+            crate::Route::Session { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        narrow.view.shown(sid).starts_with("terminal:")
     }
 
     fn terminal_font(&self) -> (usize, &str) {
@@ -348,6 +371,7 @@ impl App {
     forward_to_feature! {
         pub(crate) fn select_session_terminal(&mut self, sid: &str, id: &str, focus: bool);
         pub(crate) fn live_terminals(&self) -> Option<(Server, bool)>;
+        #[cfg(not(target_arch = "wasm32"))]
         pub(crate) fn terminal_dark(&self) -> bool;
         pub fn terminal_waker(&self) -> Waker;
         pub fn terminal_workspace_key_for_session(&self, session_id: &str) -> String;
@@ -369,6 +393,7 @@ impl App {
         pub fn load_persisted_terminals(&mut self, server_base: &str);
         pub fn queue_terminal_save(&mut self);
         pub fn ensure_terminal_workspace_hydrated(&mut self, ws_key: &str) -> bool;
+        #[cfg(not(target_arch = "wasm32"))]
         pub(crate) fn paste_into_terminal(&mut self, ws: &str, tab: &str, text: String, tx: &mut Tx);
     }
 

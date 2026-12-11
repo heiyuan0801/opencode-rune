@@ -15,8 +15,10 @@ pub mod text_rendering;
 pub use renderer::effective_launch_renderer;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
 pub use renderer::explicit_renderer_arg;
+#[cfg(not(target_arch = "wasm32"))]
+pub use renderer::confirm_renderer_frame;
 pub use renderer::{
-    confirm_renderer_frame, disarm_gpu_probe_on_quit, launch_cpu_first, launch_renderer,
+    disarm_gpu_probe_on_quit, launch_cpu_first, launch_prewarm_effects, launch_renderer,
     renderer_override,
 };
 

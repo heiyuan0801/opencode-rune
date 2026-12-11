@@ -15,7 +15,7 @@ use pulldown_cmark::{Event, Parser, Tag};
 use rune::{Direction, El, Player, PlayerState, Tx, col, el, icon, text};
 
 use crate::media::{
-    ClipFace, ClipSlots, PLAY_ICON, failed_clip_button, inline_play_pill,
+    ClipFace, ClipKind, ClipSlots, PLAY_ICON, failed_clip_button, inline_play_pill,
     parse::{format_reference_defs, has_visible_markdown, md_options, middle_truncate},
 };
 use crate::{TimelineHost, palette::Pal};
@@ -117,7 +117,7 @@ impl Clips {
         lookup: bool,
         size: (f32, f32),
     ) -> El {
-        let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, Clip::new);
+        let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, ClipKind::Video, Clip::new);
         let name = opencode_kit::path::basename(path);
         if let Some(clip) = resolved {
             return self.render_clip::<S>(p, index, path, name, clip).size(size.0, size.1);
@@ -171,6 +171,14 @@ impl Clips {
             })
     }
 
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.slots.any_active(|c| {
+            c.player.is_playing()
+                || c.track.dragging()
+                || matches!(c.overlay.get(), Overlay::Loading | Overlay::Active { .. })
+        })
+    }
+
     pub(crate) fn poll(&self, active: Option<&str>, animate_hide: bool, tx: &mut Tx) -> bool {
         self.slots.poll_slots(active, |c| &c.player, |is_active, c| {
             if is_active {
@@ -203,7 +211,7 @@ impl Clips {
 
     fn view<S: TimelineHost>(&self, s: &S, p: &Pal, session: &str, row_key: &str, embed: &Embed) -> El {
         let Embed { end: at, display_path, href, name } = embed;
-        let (key, resolved) = self.slots.resolve_player(s, session, row_key, *at, href, Clip::new);
+        let (key, resolved) = self.slots.resolve_player(s, session, row_key, *at, href, ClipKind::Video, Clip::new);
         if let Some(clip) = resolved {
             return self.render_clip::<S>(p, *at, href, name, clip);
         }

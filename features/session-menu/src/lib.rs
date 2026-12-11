@@ -269,6 +269,7 @@ fn sidebar_session_lines(
             Some("U"),
             known,
         ),
+        #[cfg(not(target_arch = "wasm32"))]
         action_item("open-new-window", "在新窗口中打开", &ic::SQUARE_ARROW_TOP_RIGHT, Some("W"), known),
     ];
     if let Some(proj_menu) = host.project_menu(&t.server, &t.id) {

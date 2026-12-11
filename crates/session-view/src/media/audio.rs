@@ -10,7 +10,7 @@ use opencode_kit::path::basename;
 use rune::{El, Player, TextStyle, Tx, el, icon, row, text};
 
 use super::{
-    ClipFace, ClipSlots, PAUSE_ICON, PLAY_ICON, failed_clip_button, format_clock,
+    ClipFace, ClipKind, ClipSlots, PAUSE_ICON, PLAY_ICON, failed_clip_button, format_clock,
     inline_play_pill, parse::middle_truncate, toggle_player,
 };
 use crate::TimelineHost;
@@ -64,6 +64,10 @@ impl AudioClips {
         self.slots.pause_prefix(session, key_prefix, |c| &c.player);
     }
 
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.slots.any_active(|c| c.player.is_playing())
+    }
+
     pub(crate) fn poll(&self, active: Option<&str>, tx: &mut Tx) -> bool {
         self.slots.poll_slots(active, |c| &c.player, |is_active, c| {
             if is_active && c.player.is_playing() {
@@ -86,7 +90,7 @@ impl AudioClips {
         folder_hint: Option<&str>,
         lookup: bool,
     ) -> El {
-        let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, |player| AudioClip {
+        let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, ClipKind::Audio, |player| AudioClip {
             player,
             reported: Cell::default(),
         });

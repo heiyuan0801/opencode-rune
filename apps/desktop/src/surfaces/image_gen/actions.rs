@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use opencode_kit::model::Attachment;
-use rune::{ClipboardContent, ClipboardImage, FileDialogOptions, TextEdit, Tx};
+#[cfg(not(target_arch = "wasm32"))]
+use rune::{ClipboardContent, ClipboardImage};
+use rune::{FileDialogOptions, TextEdit, Tx};
 
 use crate::App;
 
@@ -278,7 +280,23 @@ pub fn save_selected_image(s: &mut App, tx: &mut Tx) {
     });
 }
 
+/// Let Rune copy the decoded preview on the web, where the desktop image codecs are absent.
+#[cfg(target_arch = "wasm32")]
+pub fn copy_selected_image(s: &mut App, tx: &mut Tx) {
+    let st = s.kernel.slots.untracked(&IMAGE_GEN);
+    let Some(item) = st.selected_item() else { return };
+    let Some(CachedImageState::Ready { image, .. }) = st.images.get(&item.id) else { return };
+    tx.copy_image_then(image, |s: &mut App, result, tx| {
+        match result {
+            Ok(()) => crate::status_toast::succeed(s, "已复制到剪贴板", ""),
+            Err(err) => crate::status_toast::fail(s, "复制图片失败", err.to_string()),
+        }
+        tx.instant();
+    });
+}
+
 /// Copies the currently selected image to the OS clipboard as PNG.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn copy_selected_image(s: &mut App, tx: &mut Tx) {
     let bytes = {
         let st = s.kernel.slots.untracked(&IMAGE_GEN);
@@ -301,6 +319,7 @@ pub fn copy_selected_image(s: &mut App, tx: &mut Tx) {
     tx.instant();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()

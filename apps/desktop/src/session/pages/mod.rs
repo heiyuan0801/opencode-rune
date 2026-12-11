@@ -10,9 +10,18 @@ use opencode_kit::{client::Server, model::{Message, WireMessagePage}};
 use rune::Waker;
 
 const STILL_TRYING: &str = "WeiLai isn't answering. Still trying.";
+#[cfg(not(target_arch = "wasm32"))]
 const ENTRIES: usize = 6;
+#[cfg(target_arch = "wasm32")]
+const ENTRIES: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
 const MEMORY_BYTES: usize = 16 << 20;
+#[cfg(target_arch = "wasm32")]
+const MEMORY_BYTES: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
 pub const WARM: usize = 2;
+#[cfg(target_arch = "wasm32")]
+pub const WARM: usize = 0;
 const NEAR_TOP: f32 = 200.0;
 
 mod bridge;
@@ -42,6 +51,8 @@ pub struct State {
     histories: Histories,
     /// The session whose timeline stands near its top, told by its scroll viewport.
     near_top: std::rc::Rc<std::cell::RefCell<String>>,
+    /// Reactive signal bumped when `near_top` flips so `loading_older` rebuilds `timeline-area`.
+    near_top_track: std::rc::Rc<rune::Tracked<()>>,
     /// Shared waker slot so `watch_top` closures built before `State::set` still wake the window.
     wake: std::rc::Rc<std::cell::RefCell<Option<Waker>>>,
     /// The calm "still trying" toast (`machines::Stall`).
@@ -80,6 +91,7 @@ impl State {
         self.sync.clear();
         *self.wake.borrow_mut() = pages.wake.clone();
         self.histories.clear();
+        self.clear_near_top(None);
         self.cursor_recovered.clear();
         self.revert_replace.clear();
         self.has_timed.set(false);
@@ -87,7 +99,7 @@ impl State {
         self.pool = Some(pages);
     }
 
-    fn evict_ready_and_bridges(&mut self, keep: impl Fn(&str) -> bool, clean_weak: bool) {
+    fn evict_ready_and_bridges(&mut self, keep: impl Fn(&str) -> bool, clean_weak: bool, sync_drop: bool) {
         let mut dropped = Vec::new();
         if let Some(pool) = &self.pool {
             pool.with_queue_mut((), |q| {
@@ -100,27 +112,37 @@ impl State {
             });
         }
         let dropped_bridges: Vec<_> = self.bridges.extract_if(|id, _| !keep(id)).map(|(_, h)| h).collect();
-        if !dropped.is_empty() || !dropped_bridges.is_empty() { opencode_ui::drop_off_ui((dropped, dropped_bridges)); }
+        if sync_drop { drop((dropped, dropped_bridges)); }
+        else if !dropped.is_empty() || !dropped_bridges.is_empty() { opencode_ui::drop_off_ui((dropped, dropped_bridges)); }
         self.gaps.retain(|id, _| keep(id));
         self.cursor_recovered.retain(|id| keep(id));
         self.revert_replace.retain(|id, _| keep(id));
     }
 
     /// `App::rest`: keeps only pages, histories, gaps, and bridges for sessions `keep` names.
-    pub fn rest(&mut self, keep: &dyn Fn(&str) -> bool) {
+    pub fn rest(&mut self, keep: &dyn Fn(&str) -> bool) { self.rest_inner(keep, false); }
+
+    pub(super) fn rest_inner(&mut self, keep: &dyn Fn(&str) -> bool, sync_drop: bool) {
         self.sync.retain(keep);
         let server = self.server().to_owned();
-        self.evict_ready_and_bridges(keep, true);
+        self.evict_ready_and_bridges(keep, true, sync_drop);
         self.histories.retain(&server, keep);
         self.cold_pack.get_mut().retain(keep);
     }
 
     /// Drops one closed session's prefetched page, history, gap, and bridge immediately.
-    pub fn forget(&mut self, id: &str) {
+    pub fn forget(&mut self, id: &str) { self.forget_inner(id, false); }
+
+    /// `wasm32` tab-hide variant: drops evicted loaded pages and reconnect bridges synchronously.
+    #[cfg(target_arch = "wasm32")]
+    pub fn forget_now(&mut self, id: &str) { self.forget_inner(id, true); }
+
+    fn forget_inner(&mut self, id: &str, sync_drop: bool) {
         self.sync.forget(id);
         let server = self.server().to_owned();
-        self.evict_ready_and_bridges(|k| k != id, false);
+        self.evict_ready_and_bridges(|k| k != id, false, sync_drop);
         self.histories.forget(&server, id);
+        self.clear_near_top(Some(id));
         self.cold_pack.get_mut().forget(id);
     }
 
@@ -175,20 +197,27 @@ impl State {
     /// The server the pool reads (its base URL; empty for a fixture's).
     pub(crate) fn server(&self) -> &str { self.pool.as_ref().map_or("", |p| p.server.as_str()) }
 
+    pub(super) fn clear_near_top(&self, id: Option<&str>) {
+        let mut near = self.near_top.borrow_mut();
+        let hit = match id { Some(id) => *near == id, None => !near.is_empty() };
+        if hit { near.clear(); drop(near); rune::Tracked::touch(self.near_top_track.as_ref()); }
+    }
+
     /// For session `id`'s timeline scroll viewport: standing near its top, the next poll reads
     /// the page before it.
     pub fn watch_top(&self, id: &str) -> impl Fn(rune::ScrollPos) + 'static {
-        let (near, wake, id) = (self.near_top.clone(), self.wake.clone(), id.to_owned());
+        let (near, track, wake, id) = (self.near_top.clone(), self.near_top_track.clone(), self.wake.clone(), id.to_owned());
         move |at| {
-            let is = at.offset[1] < NEAR_TOP;
+            // Require a scrollable viewport off its bottom edge (`max > 0` and `offset + 1 < max`).
+            let is = at.max[1] > 0.0 && at.offset[1] < NEAR_TOP && at.offset[1] + 1.0 < at.max[1];
             let mut n = near.borrow_mut();
-            if is && *n != id {
-                *n = id.clone();
-                drop(n);
-                // The scroll may have stopped on this frame; poll without waiting for another.
+            let flipped = if is && *n != id { *n = id.clone(); true } else if !is && *n == id { n.clear(); true } else { false };
+            drop(n);
+            if flipped {
+                rune::Tracked::touch(track.as_ref());
                 let wake = wake.borrow().clone();
                 if let Some(wake) = wake { wake(); }
-            } else if !is && *n == id { n.clear(); }
+            }
         }
     }
 
@@ -200,8 +229,12 @@ impl State {
     }
     /// The session whose timeline stands near its top; empty when none does.
     pub fn near_top(&self) -> std::cell::Ref<'_, String> { self.near_top.borrow() }
-    /// An older page for `id` has taken longer than the opening hold: show that it's coming.
-    pub fn loading_older(&self, id: &str) -> bool { matches!(self.histories.get(self.server(), id), Some(History::Loading { slow: true, .. })) }
+    /// An older page for `id` has taken longer than the opening hold while scrolled near the top.
+    pub fn loading_older(&self, id: &str) -> bool {
+        rune::Tracked::token(self.near_top_track.as_ref()).record();
+        *self.near_top.borrow() == id
+            && matches!(self.histories.get(self.server(), id), Some(History::Loading { slow: true, .. }))
+    }
     /// Whether a page before `id`'s oldest loaded message is still to read.
     pub fn more_above(&self, id: &str) -> bool {
         self.histories.get(self.server(), id).and_then(History::cursor).is_some()
@@ -656,9 +689,7 @@ impl crate::App {
                 self.step_history(&id, HistoryEvent::Landed { sent, cursor: page.cursor.clone(), oldest, added }, tx);
             }
             // Where the page leaves the reader is reported next frame; read on only from there.
-            let mut near = self.pages.near_top.borrow_mut();
-            if *near == *id { near.clear(); }
-            drop(near);
+            self.pages.clear_near_top(Some(&id));
             self.context_window_landed(&id);
         }
         self.window_read(&page.key.id, &page.stubs, page.history, page.cursor.is_none() || page.stubs.len() < page.asked);

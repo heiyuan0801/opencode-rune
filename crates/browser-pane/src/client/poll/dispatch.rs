@@ -312,18 +312,29 @@ impl BrowserHost {
             }
             EngineMsg::ContextMenu { tab_id, menu } => { self.push_context_menu(tab_id, menu); changed = true; }
             EngineMsg::PageDiagnostic { tab_id, level, event, fields } => { self.push_diagnostic(tab_id, level, event, fields); changed = true; }
-            EngineMsg::ProfileCookies { request_id, cookies } => {
+            EngineMsg::ProfileCookies { request_id, cookies, error } => {
                 self.profile_events.push_back(crate::cookies::ProfileEvent::CookiesListed {
                     request_id,
                     cookies,
+                    error,
                 });
                 changed = true;
             }
-            EngineMsg::ProfileCookiesImported { request_id, imported, failed } => {
+            EngineMsg::ProfileCookiesImported {
+                request_id,
+                imported,
+                failed,
+                skipped_existing,
+                aborted_nonempty,
+                error,
+            } => {
                 self.profile_events.push_back(crate::cookies::ProfileEvent::CookiesImported {
                     request_id,
                     imported,
                     failed,
+                    skipped_existing,
+                    aborted_nonempty,
+                    error,
                 });
                 changed = true;
             }
@@ -383,7 +394,13 @@ impl BrowserHost {
                 changed |= self.set_surface_ime_rect(tab_id, x, y, width, height);
             }
             // The socket reader delivers frames directly to the tab's retained Rune surface.
-            EngineMsg::SharedFrame { .. } | EngineMsg::CpuFrame { .. } | EngineMsg::DmabufPool { .. } | EngineMsg::DmabufFrame { .. } => {
+            EngineMsg::SharedFrame { .. }
+            | EngineMsg::CpuFrame { .. }
+            | EngineMsg::CpuShmRequest { .. }
+            | EngineMsg::CpuShmFrame { .. }
+            | EngineMsg::CpuShmRelease { .. }
+            | EngineMsg::DmabufPool { .. }
+            | EngineMsg::DmabufFrame { .. } => {
                 mutated = false;
             }
             other => {

@@ -133,6 +133,27 @@ impl PanelsHost for App {
         rune::Tracked::untracked(&self.composer).focused
     }
 
+    fn narrow_panel_ime_active(&self) -> bool {
+        if self.fixture_run.stage.is_some()
+            || self
+                .kernel
+                .slots
+                .try_untracked(&crate::settings::SETTINGS_SCREEN)
+                .is_some_and(|screen| screen.is_open())
+        {
+            return false;
+        }
+        let narrow = &rune::Tracked::untracked(&self.layout).narrow;
+        if !narrow.is_narrow() || narrow.tabs.is_open() || narrow.more.is_open() {
+            return false;
+        }
+        let sid = match rune::Tracked::untracked(&self.route) {
+            Route::Session { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        narrow.view.shown(sid) != crate::narrow::CONVERSATION
+    }
+
     fn popup_holds_focus(&self) -> bool {
         self.popup.holds_focus()
     }
@@ -189,7 +210,7 @@ impl PanelsHost for App {
             p.running() && owns_key(&st.tab_state, &p.manifest.id) && p.half.contribs.borrow().panels.iter().any(|c| c.spec.transient == Some(true))
         }));
         let sid_meta = |sid: Option<&str>| sid.and_then(|id| self.session_untracked(id)).map(|i| (i.directory.as_str(), i.project.as_str()));
-        (has_transient, crate::servers::runtime::active(self), panel_sid, active_sid, unlisted, (sid_meta(active_sid), sid_meta(panel_sid)), side_struct, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()).hash(&mut h);
+        (has_transient, crate::servers::runtime::active(self), panel_sid, active_sid, unlisted, (sid_meta(active_sid), sid_meta(panel_sid)), side_struct, Tracked::id(&self.plugins), crate::plugin_host::scope_epoch(crate::plugin_host::SurfaceScope::Panels)).hash(&mut h);
         for (_, p) in plugins.listed() {
             let c = p.half.contribs.borrow();
             if !c.panels.is_empty() || c.menu_items.iter().any(|m| m.spec.menu == opencode_plugin_spec::MenuName::SessionPanel) {
@@ -249,7 +270,8 @@ impl PanelsHost for App {
                         if entry.asked != asked || deps_may_reenter(&entry.reads) { ok = false; break 'plugins; }
                         let cur = stamp_surface_deps(self, plugins, &entry.reads);
                         let synced = cur == entry.read;
-                        all_deps_covered &= synced && entry.reads.iter().all(fast_keys::fast_key_covers_dep);
+                        let browser_cached = fast_key.is_some_and(|fk| fk.browser_dep.is_some());
+                        all_deps_covered &= synced && entry.reads.iter().all(|d| fast_keys::fast_key_covers_dep(d, browser_cached));
                         (panel_id, asked, cur, synced).hash(&mut fast);
                     }
                 }
@@ -476,10 +498,69 @@ impl App {
     }
 
     pub fn poll_panels(&mut self, tx: &mut Tx) -> bool {
+        let side_quiet = |s: &App| {
+            let side = s.kernel.slots.untracked(&SIDE);
+            !side.edge_flight.is_flying()
+                && side.closing.session().is_none()
+                && matches!(side.empty_span, EmptySpan::Outside)
+        };
+        let cached = self
+            .kernel
+            .slots
+            .try_untracked(&fast_keys::PANELS_POLL_CLEAN)
+            .and_then(|c| c.0.get());
+        let has_panel_session = self.panel_session_id().is_some();
+        if has_panel_session
+            && let Some((prev_fk, prev_gen)) = cached
+            && side_quiet(self)
+            && self.kernel.slots.untracked(&SIDE).resolved_gen() == prev_gen
+            && fast_keys::capture_panels_poll_fast_key(self) == prev_fk
+        {
+            return false;
+        }
         struct Guard(PollSurfaces);
         impl Drop for Guard { fn drop(&mut self) { POLL_SURFACES.set(self.0); } }
         let _guard = Guard(POLL_SURFACES.replace(PollSurfaces::Empty));
-        poll_panels(self, tx)
+        let changed = poll_panels(self, tx);
+        let next = if !changed && side_quiet(self) {
+            match self.panel_session_id() {
+                None => None,
+                Some(sid) => {
+                    let after_fk = fast_keys::capture_panels_poll_fast_key(self);
+                    let can_cache = {
+                    let side = self.kernel.slots.untracked(&SIDE);
+                    let (has_all, has_any) = side.sessions.get(sid).map_or((false, false), |st| {
+                        let t = &st.tab_state.tabs;
+                        let all = !t.all.is_empty();
+                        let any = all
+                            || t.active.is_some()
+                            || !t.selected.is_empty()
+                            || !t.panes.is_empty()
+                            || st.tab_state.preview.is_some();
+                        (all, any)
+                    });
+                    if !has_any {
+                        !side_stored_open(self)
+                    } else {
+                        has_all
+                            && self
+                                .kernel
+                                .slots
+                                .try_untracked(&fast_keys::PANEL_TABS_STAMP)
+                                .and_then(|c| c.0.get())
+                                .is_some_and(|c| c.fast_key == after_fk)
+                    }
+                    };
+                    can_cache.then_some((after_fk, self.kernel.slots.untracked(&SIDE).resolved_gen()))
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(slot) = self.kernel.slots.try_untracked(&fast_keys::PANELS_POLL_CLEAN) {
+            slot.0.set(next);
+        }
+        changed
     }
 
     pub(crate) fn poll_plugins(&mut self, tx: &mut Tx) -> bool {
@@ -542,6 +623,7 @@ impl Feature<App> for PanelsFeature {
         builder
             .register_slot(&SIDE)
             .register_slot(&fast_keys::PANEL_TABS_STAMP)
+            .register_slot(&fast_keys::PANELS_POLL_CLEAN)
             .register_slot(&fast_keys::PLUGIN_WATCHED_STAMP)
             .register_slot(&crate::session_cost::COST_BUMPS);
         builder.register_overlay(

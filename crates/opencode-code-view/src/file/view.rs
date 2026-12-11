@@ -146,7 +146,7 @@ impl<S: 'static> CodeViewer<S> {
                 move |s: &S, b| key_get(s).band_key(b),
                 move |s: &S, b| build_inner.band(s, b),
             )
-            .virtual_rows_version((sticky_x, a11y_active));
+            .virtual_rows_version((sticky_x, a11y_active, rune_kit::syntax::web_ready_generation()));
 
         let gutter_w = if wrap { 0.0 } else { inner.look.number_w(st.digits()) };
         let view_get = inner.v.get.clone();
@@ -445,7 +445,7 @@ impl<S: 'static> Inner<S> {
         let notes_version = self.v.notes.as_ref().map_or(0, |notes| notes.version(s, &self.path));
         let commented = self.v.notes.as_ref().is_some_and(|notes| notes.commented(s, &self.path, Side::New, n));
         let selected = st.selection().is_some_and(|sel| sel.contains(n)) || commented;
-        let quiet = self.v.notes.as_ref().is_some_and(|notes| notes.plus_quiet(s));
+        let quiet = self.v.notes.as_ref().is_some_and(|notes| notes.plus_quiet_on(s, &self.path));
         // Find lights rows by what each holds, so a key rebuilds only rows whose matches moved.
         let matches = row_matches_hash(st, n);
         let lid = st.line_id(n);

@@ -191,6 +191,8 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         Page::Appearance => {
             let fields = appearance::Fields::from(host.settings());
             host.settings_pages_mut().fonts = fields;
+            #[cfg(target_arch = "wasm32")]
+            opencode_ui::themes::retry_load();
         }
         Page::Servers => servers::load(host),
         Page::Worktrees => {

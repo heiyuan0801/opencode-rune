@@ -6,29 +6,67 @@
 const BUILD = '__BUILD__';
 // Fetched when the worker installs: what the first frame needs.
 const SHELL = __SHELL__;
-// Kept the first time the page asks for one: fonts, catalogs, the dictionary and sounds.
-const LATER = /^(fonts|i18n|spell|sounds|icons|snippets)\//;
-const CACHE = `rune-v2-${BUILD}`;
+// Kept the first time the page asks for one: fonts, icons, catalogs, dictionaries, sounds,
+// lazy math/syntax/themes/about assets, diagnostic check (`check.js`), and Wasm.
+const LATER = /^(?:(?:fonts|i18n|spell|sounds|icons|snippets)\/|math\/.*\.deflate$|assets\/anomaly-brush\.svg\.body$|themes\.json$|THIRD_PARTY_NOTICES\.md$|check\.js$|highlights\.wasm$|app_bg\.wasm$)/;
 const scope = new URL(self.registration.scope);
+// Percent-encode the scope pathname so `:` can never appear inside it and `/` can never collide
+// with sibling mounts like `/:preview/`.
+const PREFIX = `rune-v2:${encodeURIComponent(scope.pathname)}:`;
+const CACHE = `${PREFIX}${BUILD}`;
+// Pre-scoped legacy caches (`rune-v2-<12-hex-build>`) cleaned up on upgrade so iOS PWAs don't
+// retain stale ~40 MiB caches indefinitely.
+const LEGACY_CACHE = /^rune-v2-[0-9a-f]{12}$/;
 
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
     // `no-cache` revalidates with the server, so what the page just downloaded comes from the
-    // browser's cache (a 304) instead of the network a second time.
-    await Promise.all(SHELL.map(async path => {
+    // browser's cache (a 304) instead of the network a second time. Cache `app_bg.wasm` alongside
+    // `SHELL` under this worker's `BUILD` so an active worker never pairs its cached `app.js`
+    // with a newer build's `app_bg.wasm` from the network while an upgrade waits.
+    await Promise.all([...new Set([...SHELL, 'app_bg.wasm'])].map(async path => {
       const url = new URL(path, scope);
       if (await cache.match(url)) return;
       const response = await fetch(url, { cache: 'no-cache' });
-      if (response.ok) await cache.put(url, response);
+      if (!response.ok) throw new Error(`install fetch failed (${response.status}): ${path}`);
+      await cache.put(url, response);
     }));
-    await self.skipWaiting();
+    // Seed the eager WOFF2 faces for offline opens from the browser's HTTP cache
+    // (`only-if-cached` never touches the network, so it avoids duplicate wire downloads after Frame 1).
+    // Each entry catches independently so a single miss never blocks the others.
+    await Promise.all([
+      'fonts/InterVariable.woff2',
+      'fonts/OpenMono-Regular.woff2',
+      'fonts/OpenMono-Bold.woff2',
+    ].map(async path => {
+      const url = new URL(path, scope);
+      if (await cache.match(url)) return;
+      const cached = await fetch(url, { cache: 'only-if-cached', mode: 'same-origin' }).catch(() => null);
+      if (cached?.ok) await cache.put(url, cached).catch(() => {});
+    }));
+    // Activate immediately only on first install (no active worker controlling open tabs);
+    // upgrades stay waiting until the user approves reload via `SKIP_WAITING` so an active
+    // session never mixes an older Wasm module with newer lazy assets.
+    if (!self.registration.active) {
+      await self.skipWaiting();
+    }
   })());
+});
+
+self.addEventListener('message', event => {
+  if (event.data?.type !== 'SKIP_WAITING') return;
+  const wait = self.skipWaiting();
+  if (typeof event.waitUntil === 'function') event.waitUntil(wait);
 });
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
-    for (const name of await caches.keys()) if (name.startsWith('rune-') && name !== CACHE) await caches.delete(name);
+    for (const name of await caches.keys()) {
+      if ((name.startsWith(PREFIX) && name !== CACHE) || LEGACY_CACHE.test(name)) {
+        await caches.delete(name);
+      }
+    }
     await self.clients.claim();
   })());
 });
@@ -42,17 +80,25 @@ self.addEventListener('fetch', event => {
   // The page itself, whatever its query (`?server=…&session=…`): the folder's index.
   const page = request.mode === 'navigate' && (path === '' || path === 'index.html');
   if (!page && !SHELL.includes(path) && !LATER.test(path)) return;
-  // The module goes to the browser's own fetch while there's a network: Chrome keeps its compiled
-  // code only beside the HTTP cache's copy, so one answered from here compiles again on every open
-  // (11,250 functions, 290-450 ms; from the HTTP cache, about 450 and 45 ms). Offline, it's here.
-  if (path === 'app_bg.wasm' && self.navigator.onLine) return;
-  event.respondWith((async () => {
-    const cache = await caches.open(CACHE);
-    const key = page ? new URL('./', scope) : new URL(path, scope);
+  const key = page ? new URL('./', scope) : new URL(path, scope);
+  const cachePromise = caches.open(CACHE);
+  let writePromise = Promise.resolve();
+  const responsePromise = (async () => {
+    const cache = await cachePromise;
     const kept = await cache.match(key);
     if (kept) return kept;
-    const response = await fetch(page ? key : request);
-    if (response.ok && (page || SHELL.includes(path) || LATER.test(path))) await cache.put(key, response.clone());
+    // Revalidate `app_bg.wasm` on miss so a cache miss never pulls an older HTTP-cache binary.
+    const response = await (path === 'app_bg.wasm'
+      ? fetch(key, { cache: 'no-cache' })
+      : fetch(page ? key : request));
+    if (response.ok) {
+      const copy = response.clone();
+      writePromise = cache.put(key, copy).catch(() => {});
+    }
     return response;
-  })());
+  })();
+  // Register both `respondWith` and `waitUntil` synchronously during dispatch (WebKit throws
+  // `InvalidStateError` if `waitUntil` is invoked after an `await`).
+  event.respondWith(responsePromise);
+  event.waitUntil(responsePromise.then(() => writePromise, () => {}));
 });
