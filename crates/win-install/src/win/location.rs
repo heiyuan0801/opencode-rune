@@ -45,7 +45,7 @@ impl InstallLocation {
                 return Err("Cannot install into the shared Electron directory.".into());
             }
             if owned_by_other_channel(p, &root) {
-                return Err(format!("{} belongs to another OpenCode install.", root.display()));
+                return Err(format!("{} belongs to another WeiLai install.", root.display()));
             }
             return Ok(Some(Self {
                 root: target.to_owned(),
@@ -61,7 +61,7 @@ impl InstallLocation {
                 .as_deref()
                 .is_some_and(|old| !same_path(old, &root) && (inside(old, &root) || inside(&root, old)))
         {
-            return Err("The destination overlaps another OpenCode install.".into());
+            return Err("The destination overlaps another WeiLai install.".into());
         }
         if owned_by_other_channel(p, &root) {
             return Err(format!("{} belongs to another OpenCode install.", root.display()));
@@ -80,7 +80,7 @@ impl InstallLocation {
                 return Err("Cannot install into the shared Electron directory.".into());
             }
             if owned_by_other_channel(p, &root) {
-                return Err(format!("{} belongs to another OpenCode install.", root.display()));
+                return Err(format!("{} belongs to another WeiLai install.", root.display()));
             }
             return Ok(());
         }
@@ -90,7 +90,7 @@ impl InstallLocation {
                 .as_deref()
                 .is_some_and(|old| !same_path(old, &root) && (inside(old, &root) || inside(&root, old)))
         {
-            return Err("The destination overlaps another OpenCode install.".into());
+            return Err("The destination overlaps another WeiLai install.".into());
         }
         if owned_by_other_channel(p, &root) {
             return Err(format!("{} belongs to another OpenCode install.", root.display()));
@@ -147,7 +147,7 @@ fn check_stable_contents(root: &Path) -> Result<(), String> {
             .next()
             .is_some()
     {
-        return Err(format!("{} is not an empty folder or an OpenCode install.", root.display()));
+        return Err(format!("{} is not an empty folder or a WeiLai install.", root.display()));
     }
     Ok(())
 }

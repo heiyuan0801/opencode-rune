@@ -19,23 +19,11 @@ const KEY: &str = "app-menu";
 /// The menu's width (`.desktop-app-menu`).
 const W: f32 = 160.0;
 
-/// Help › Share feedback and Report a bug. Unlike Desktop (`packages/app/src/shell/commands/desktop-menu.ts`),
-/// a dev build sends them to this repo; stable's go to `anomalyco/opencode`, where Desktop's do (its
-/// `template=` names use `_`, but the repo's templates are `feature-request.yml` and `bug-report.yml`).
-const STABLE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
-    Some(channel) => matches!(channel.as_bytes(), b"stable"),
-    None => false,
-};
-pub(crate) const FEEDBACK_URL: &str = if STABLE {
-    "https://github.com/anomalyco/opencode/issues/new?template=feature-request.yml"
-} else {
-    "https://github.com/anomalyco/opencode-rune/issues/new?labels=enhancement"
-};
-pub(crate) const BUG_URL: &str = if STABLE {
-    "https://github.com/anomalyco/opencode/issues/new?template=bug-report.yml"
-} else {
-    "https://github.com/anomalyco/opencode-rune/issues/new?labels=bug"
-};
+/// Help › Documentation, Support, Share feedback and Report a bug links for WeiLai.
+pub(crate) const DOCS_URL: &str = "https://weilai.chat";
+pub(crate) const SUPPORT_URL: &str = "https://github.com/heiyuan0801/opencode-rune/issues";
+pub(crate) const FEEDBACK_URL: &str = "https://github.com/heiyuan0801/opencode-rune/issues/new?labels=enhancement";
+pub(crate) const BUG_URL: &str = "https://github.com/heiyuan0801/opencode-rune/issues/new?labels=bug";
 
 /// What an item does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,8 +134,8 @@ const MENUS: [(&str, opencode_i18n::Key, &[Row]); 6] = [
         it(opencode_i18n::key!("desktop.menu.closeWindow"), Act::CloseWindow, Keys::None),
     ]),
     ("Help", opencode_i18n::key!("desktop.menu.help"), &[
-        it(opencode_i18n::key!("desktop.menu.documentation"), Act::Open("https://opencode.ai/docs"), Keys::None),
-        it(opencode_i18n::key!("desktop.menu.supportForum"), Act::Open("https://discord.com/invite/opencode"), Keys::None),
+        it(opencode_i18n::key!("desktop.menu.documentation"), Act::Open(DOCS_URL), Keys::None),
+        it(opencode_i18n::key!("desktop.menu.supportForum"), Act::Open(SUPPORT_URL), Keys::None),
         it(opencode_i18n::key!("desktop.menu.exportLogs"), Act::ExportLogs, Keys::None),
         it(opencode_i18n::key!("plugin.updater.menu.check"), Act::CheckForUpdates, Keys::None),
         None,

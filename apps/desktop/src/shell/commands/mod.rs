@@ -407,7 +407,7 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
     // Beyond Desktop: the same link as Help & feedback (`settings/general/general.tsx`), from the composer.
     b.add_command(
         CommandEntry::<App>::from_key("feedback", opencode_i18n::key!("rune.command.feedback"), order::FEEDBACK, |_, tx| {
-            crate::open_in::open_external(tx, "https://opencode.ai/desktop-feedback");
+            crate::open_in::open_external(tx, crate::shell::menus::app_menu::FEEDBACK_URL);
         })
         .describe(opencode_i18n::key!("rune.command.feedback.description"))
         .slash("feedback"),

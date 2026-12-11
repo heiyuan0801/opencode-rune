@@ -5,13 +5,14 @@
 // Task dialogs are Win32; each block says what it relies on.
 #![allow(unsafe_code)]
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, S_FALSE, S_OK, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER,
-    TDF_SHOW_MARQUEE_PROGRESS_BAR, TDF_VERIFICATION_FLAG_CHECKED, TDM_ENABLE_BUTTON, TDM_NAVIGATE_PAGE, TDM_SET_PROGRESS_BAR_MARQUEE,
+    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON, TDE_FOOTER, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER,
+    TDF_SHOW_MARQUEE_PROGRESS_BAR, TDF_VERIFICATION_FLAG_CHECKED, TDM_ENABLE_BUTTON, TDM_NAVIGATE_PAGE, TDM_SET_ELEMENT_TEXT, TDM_SET_PROGRESS_BAR_MARQUEE,
     TDN_BUTTON_CLICKED, TDN_CREATED, TDN_NAVIGATED, TDN_TIMER, TDN_VERIFICATION_CLICKED, TD_ERROR_ICON, TaskDialogIndirect,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, SendMessageW};
@@ -24,6 +25,7 @@ use crate::install::{self, Args};
 const INSTALL: i32 = 100;
 const CLOSE_AND_INSTALL: i32 = 101;
 const FINISH: i32 = 102;
+const CHOOSE_FOLDER: i32 = 104;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -89,13 +91,28 @@ fn page(p: &Product, text: Text, buttons: &[(i32, &str)], common: i32, flags: i3
 
 struct Wizard<'a> {
     p: &'a Product,
-    location: &'a InstallLocation,
+    location: InstallLocation,
     args: &'a Args,
     stage: Stage,
     desktop: bool,
     launch: bool,
     result: Arc<Mutex<Option<Result<(), String>>>>,
     pages: Vec<(Stage, Page)>,
+}
+
+fn normalize_picked_folder(p: &Product, picked: PathBuf) -> PathBuf {
+    let folder = p.folder();
+    let already_named = picked
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(&folder));
+    let has_app = picked.join(win_install::EXE).is_file();
+    let is_empty = std::fs::read_dir(&picked).ok().is_some_and(|mut entries| entries.next().is_none());
+    if already_named || has_app || is_empty {
+        picked
+    } else {
+        picked.join(folder)
+    }
 }
 
 impl Wizard<'_> {
@@ -107,6 +124,17 @@ impl Wizard<'_> {
         // SAFETY: the page's config, and everything it points at, lives in `self.pages` for the
         // rest of the dialog.
         unsafe { SendMessageW(hwnd, TDM_NAVIGATE_PAGE as u32, 0, &page.config as *const TASKDIALOGCONFIG as LPARAM) };
+    }
+
+    fn update_location(&self, hwnd: HWND, error: Option<&str>) {
+        let mut text = format!("Installs in {}", self.location.root().display());
+        if let Some(error) = error {
+            text.push('\n');
+            text.push_str(error);
+        }
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: the task dialog copies this text during the synchronous message.
+        unsafe { SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT as u32, TDE_FOOTER as WPARAM, wide.as_ptr() as LPARAM) };
     }
 
     /// Installs on a thread of its own; the page's timer picks up the result.
@@ -145,7 +173,29 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wparam: WPARAM, _: LPAR
             _ => {}
         },
         TDN_BUTTON_CLICKED => match (w.stage, wparam as i32) {
+            (Stage::Welcome, CHOOSE_FOLDER) => {
+                match win_install::choose_install_folder(hwnd, w.location.root()) {
+                    Ok(Some(picked)) => {
+                        let chosen = normalize_picked_folder(w.p, picked);
+                        match InstallLocation::resolve(w.p, Some(&chosen), false) {
+                            Ok(Some(location)) => {
+                                w.location = location;
+                                w.update_location(hwnd, None);
+                            }
+                            Ok(None) => w.update_location(hwnd, Some("Couldn't resolve the selected installation folder.")),
+                            Err(error) => w.update_location(hwnd, Some(&error)),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => w.update_location(hwnd, Some(&error)),
+                }
+                return S_FALSE;
+            }
             (Stage::Welcome, INSTALL) => {
+                if let Err(error) = w.location.revalidate(w.p) {
+                    w.update_location(hwnd, Some(&error));
+                    return S_FALSE;
+                }
                 let next = if w.location.running() { Stage::Running } else { Stage::Installing };
                 w.go(hwnd, next);
                 return S_FALSE;
@@ -200,7 +250,7 @@ pub fn run(p: &Product, location: &InstallLocation, args: &Args) -> i32 {
             footer: &footer,
             verification: "Create a desktop shortcut",
         },
-        &[(INSTALL, "Install")],
+        &[(INSTALL, "Install"), (CHOOSE_FOLDER, "Change folder…")],
         TDCBF_CANCEL_BUTTON,
         TDF_ALLOW_DIALOG_CANCELLATION | TDF_VERIFICATION_FLAG_CHECKED,
         false,
@@ -241,7 +291,7 @@ pub fn run(p: &Product, location: &InstallLocation, args: &Args) -> i32 {
     );
     let mut wizard = Wizard {
         p,
-        location,
+        location: location.clone(),
         args,
         stage: Stage::Welcome,
         desktop: true,
@@ -256,7 +306,7 @@ pub fn run(p: &Product, location: &InstallLocation, args: &Args) -> i32 {
     // SAFETY: the config and the wizard it hands the callback outlive the modal call.
     unsafe { TaskDialogIndirect(&first, std::ptr::null_mut(), std::ptr::null_mut(), &mut verified) };
     match wizard.stage {
-        Stage::Done if wizard.launch => install::launch(root, args),
+        Stage::Done if wizard.launch => install::launch(wizard.location.root(), args),
         Stage::Done => 0,
         Stage::Failed => 1,
         _ => 2,
