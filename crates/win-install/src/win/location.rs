@@ -47,6 +47,7 @@ impl InstallLocation {
             if owned_by_other_channel(p, &root) {
                 return Err(format!("{} belongs to another WeiLai install.", root.display()));
             }
+            check_install_contents(p, &root, false)?;
             return Ok(Some(Self {
                 root: target.to_owned(),
                 electron: None,
@@ -64,9 +65,9 @@ impl InstallLocation {
             return Err("The destination overlaps another WeiLai install.".into());
         }
         if owned_by_other_channel(p, &root) {
-            return Err(format!("{} belongs to another OpenCode install.", root.display()));
+            return Err(format!("{} belongs to another WeiLai install.", root.display()));
         }
-        check_stable_contents(&root)?;
+        check_install_contents(p, &root, true)?;
         Ok(Some(Self { root, electron }))
     }
 
@@ -82,7 +83,7 @@ impl InstallLocation {
             if owned_by_other_channel(p, &root) {
                 return Err(format!("{} belongs to another WeiLai install.", root.display()));
             }
-            return Ok(());
+            return check_install_contents(p, &root, false);
         }
         let electron = self.electron.as_deref().map(checked_path).transpose()?;
         if root.ancestors().any(electron::is_shared)
@@ -93,9 +94,9 @@ impl InstallLocation {
             return Err("The destination overlaps another WeiLai install.".into());
         }
         if owned_by_other_channel(p, &root) {
-            return Err(format!("{} belongs to another OpenCode install.", root.display()));
+            return Err(format!("{} belongs to another WeiLai install.", root.display()));
         }
-        check_stable_contents(&root)
+        check_install_contents(p, &root, true)
     }
 
     pub fn root(&self) -> &Path {
@@ -136,18 +137,27 @@ fn overlaps_path(loc: &Path, actual: Option<&Path>, root: &Path) -> bool {
         || actual.is_some_and(|dir| inside(dir, root) || inside(root, dir))
 }
 
-fn check_stable_contents(root: &Path) -> Result<(), String> {
-    // The swap retires the whole old directory. An explicit /D= must not retire an
-    // unrelated application's files (including a directory containing multiple channels).
+fn is_owned_install(p: &Product, root: &Path, stable: bool) -> bool {
+    if super::receipt::has_receipt(root) {
+        return true;
+    }
+    if installed_root(p).is_some_and(|r| same_path(&r, root)) && root.join(EXE).is_file() {
+        return true;
+    }
+    stable && root.join(electron::EXE).is_file()
+}
+
+fn check_install_contents(p: &Product, root: &Path, stable: bool) -> Result<(), String> {
+    // The swap retires the whole old directory. Refuse replacing any non-empty directory that
+    // is not verifiably owned by this product's setup receipt or registered install entry.
     if root.try_exists().map_err(|e| format!("{}: {e}", root.display()))?
-        && !root.join(EXE).is_file()
-        && !root.join(electron::EXE).is_file()
+        && !is_owned_install(p, root, stable)
         && std::fs::read_dir(root)
             .map_err(|e| format!("{}: {e}", root.display()))?
             .next()
             .is_some()
     {
-        return Err(format!("{} is not an empty folder or a WeiLai install.", root.display()));
+        return Err(format!("{} is not an empty folder or an existing {} install.", root.display(), p.name()));
     }
     Ok(())
 }

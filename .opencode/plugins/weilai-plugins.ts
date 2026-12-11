@@ -300,8 +300,8 @@ export default Plugin.define({
         const { id, enabled, directory } = raw as { id: string; enabled: boolean; directory?: string | null }
         return mutate(directory, () => {
           const item = selectPlugin(id, directory)
-          if (!enabled && item.filename.toLowerCase() === "weilai-plugins.ts") {
-            throw new Error("核心插件管理器不可禁用")
+          if (!enabled && item.core) {
+            throw new Error(item.filename.toLowerCase() === "weilai-plugins.ts" ? "核心插件管理器不可禁用" : "核心插件不可禁用")
           }
           if (item.enabled === enabled) return false
           const target = join(dirname(item.path), item.filename + (enabled ? "" : ".disabled"))

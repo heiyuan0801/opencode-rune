@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto"
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { Integration, Model, Plugin, Provider, Rpc } from "@opencode/plugin"
@@ -143,7 +143,7 @@ function customLimitFor(overrides: Record<string, number>, pid: string, modelID:
   return overrides[pid + ":" + modelID] ?? overrides[modelID]
 }
 
-function normalizeBaseURL(raw: string): { ok: true; url: string } | { ok: false; error: string } {
+function normalizeBaseURL(raw: string, legacy = false): { ok: true; url: string } | { ok: false; error: string } {
   const trimmed = raw.trim().replace(/\/+$/, "")
   if (!trimmed) return { ok: false, error: "请输入接口地址（Base URL）" }
   let parsed: URL
@@ -155,7 +155,13 @@ function normalizeBaseURL(raw: string): { ok: true; url: string } | { ok: false;
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { ok: false, error: "仅支持 http:// 或 https:// 接口地址" }
   }
+  if (!legacy && (parsed.username || parsed.password || trimmed.includes("?") || trimmed.includes("#"))) {
+    return { ok: false, error: "Base URL 不可包含用户名、密码、查询参数或片段，请仅填写接口根地址" }
+  }
   const pathname = parsed.pathname.replace(/\/+$/, "")
+  if (!legacy && /\/(?:chat\/completions|responses|models)$/i.test(pathname)) {
+    return { ok: false, error: "请填写接口根地址（例如 /v1），无需附加 /chat/completions、/responses 或 /models" }
+  }
   const normalized = pathname === "" ? `${parsed.origin}/v1` : `${parsed.origin}${pathname}`
   return { ok: true, url: normalized }
 }
@@ -206,7 +212,7 @@ function parseModelList(raw: unknown): string[] {
 function loadStore(): StoredProvider[] {
   try {
     const raw = JSON.parse(readFileSync(storeFilePath(), "utf8")) as unknown
-    if (!Array.isArray(raw)) return []
+    if (!Array.isArray(raw)) throw new Error("供应商配置格式无效")
     const out: StoredProvider[] = []
     const seen = new Set<string>()
     for (const item of raw) {
@@ -214,16 +220,17 @@ function loadStore(): StoredProvider[] {
       const rec = item as Record<string, unknown>
       const id = typeof rec.id === "string" && rec.id.startsWith(PREFIX) ? rec.id.trim() : ""
       const name = typeof rec.name === "string" ? rec.name.trim() : ""
-      const baseURL = typeof rec.baseURL === "string" ? rec.baseURL.trim() : ""
+      const baseURL = normalizeBaseURL(typeof rec.baseURL === "string" ? rec.baseURL : "", true)
       const apiKey = typeof rec.apiKey === "string" ? rec.apiKey : ""
       const models = parseModelList(rec.models)
-      if (!id || !name || !baseURL || seen.has(id)) continue
+      if (!id || !name || !baseURL.ok || seen.has(id)) continue
       seen.add(id)
-      out.push({ id, name, baseURL, apiKey, models })
+      out.push({ id, name, baseURL: baseURL.url, apiKey, models })
     }
     return out
-  } catch {
-    return []
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
+    throw error
   }
 }
 
@@ -237,6 +244,47 @@ function saveStore(entries: readonly StoredProvider[]) {
   } catch (error) {
     try { rmSync(temp, { force: true }) } catch { /* ignore */ }
     throw error
+  }
+}
+
+function sameEntry(left: StoredProvider, right: StoredProvider): boolean {
+  return left.id === right.id && left.name === right.name && left.baseURL === right.baseURL
+    && left.apiKey === right.apiKey && left.models.length === right.models.length
+    && left.models.every((model, index) => model === right.models[index])
+}
+
+function storeStamp(file: string) {
+  try {
+    const stat = statSync(file)
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing"
+    throw error
+  }
+}
+
+async function storeTransaction<T>(apply: (current: StoredProvider[]) => [StoredProvider[], T]): Promise<T> {
+  const file = storeFilePath()
+  const lock = file + ".lock"
+  mkdirSync(dirname(file), { recursive: true })
+  for (let attempt = 0; ; attempt++) {
+    let fd: number
+    try {
+      fd = openSync(lock, "wx", 0o600)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if (attempt >= 12) throw new Error("供应商配置正在由另一个进程更新，请稍后重试")
+      await new Promise<void>((resolve) => setTimeout(resolve, 75))
+      continue
+    }
+    try {
+      // Synchronous read/merge/write only. Discovery and registry reload run outside the lock.
+      const [next, result] = apply(loadStore())
+      saveStore(next)
+      return result
+    } finally {
+      try { closeSync(fd) } finally { rmSync(lock, { force: true }) }
+    }
   }
 }
 
@@ -284,11 +332,11 @@ function defaultVariants(modelID: string): Model.Info["variants"] {
 
 function buildModelInfo(
   pid: Provider.ID,
-  item: RemoteModel,
+  item: RemoteModel | null | undefined,
   overrides: Record<string, number>,
 ): Model.Info | undefined {
-  const id = typeof item.id === "string" ? item.id.trim() : ""
-  if (!id) return undefined
+  const id = typeof item?.id === "string" ? item.id.trim() : ""
+  if (!item || !id) return undefined
   const base = Model.Info.default(pid, Model.ID.make(id))
   const defaults = defaultLimits(id)
   const custom = customLimitFor(overrides, pid, id)
@@ -317,6 +365,7 @@ async function discoverModels(
     if (entry.apiKey.trim()) headers.Authorization = "Bearer " + entry.apiKey.trim()
     const response = await fetch(entry.baseURL + "/models", {
       headers,
+      redirect: "error",
       signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
     })
     if (response.status === 401 || response.status === 403) {
@@ -384,16 +433,19 @@ function makeProviderInfo(entry: StoredProvider): Provider.Info {
 
 export default Plugin.define({
   id: "custom-openai",
-  init: async (ctx) => {
+  async setup(ctx) {
     const controller = new AbortController()
     const { signal } = controller
 
-    let entries: StoredProvider[] = loadStore()
-    let runtimes = new Map<string, ProviderRuntime>()
+    const file = storeFilePath()
+    let revision: string | undefined
+    let entries: StoredProvider[] = []
+    const runtimes = new Map<string, ProviderRuntime>()
 
     const syncRuntimeEntry = async (entry: StoredProvider) => {
       const overrides = loadCustomLimits()
       const result = await discoverModels(entry, signal, overrides)
+      if (!entries.includes(entry)) return result
       const runtime: ProviderRuntime = {
         entry,
         info: makeProviderInfo(entry),
@@ -405,21 +457,54 @@ export default Plugin.define({
     }
 
     const syncAll = async () => {
-      const overrides = loadCustomLimits()
-      const next = new Map<string, ProviderRuntime>()
-      await Promise.all(
-        entries.map(async (entry) => {
-          const result = await discoverModels(entry, signal, overrides)
-          next.set(entry.id, {
-            entry,
-            info: makeProviderInfo(entry),
-            models: result.models,
-            error: result.error,
-          })
-        }),
-      )
-      runtimes = next
+      await Promise.all(entries.map(syncRuntimeEntry))
       if (!signal.aborted) await ctx.provider.reload()
+    }
+
+    const syncFromDisk = (seed?: ProviderRuntime) => {
+      const stamp = storeStamp(file)
+      if (stamp === revision) return false
+      const previous = new Map(entries.map((entry) => [entry.id, entry]))
+      const changed: StoredProvider[] = []
+      const next = loadStore().map((entry) => {
+        const old = previous.get(entry.id)
+        if (old && sameEntry(old, entry)) return old
+        changed.push(entry)
+        return entry
+      })
+      const active = new Set(next.map((entry) => entry.id))
+      for (const id of runtimes.keys()) {
+        if (!active.has(id)) runtimes.delete(id)
+      }
+      entries = next
+      revision = stamp
+      const discovery = changed.flatMap((entry) => {
+        runtimes.delete(entry.id)
+        if (seed && sameEntry(entry, seed.entry)) {
+          runtimes.set(entry.id, { ...seed, entry })
+          return []
+        }
+        return [syncRuntimeEntry(entry)]
+      })
+      if (discovery.length) {
+        void Promise.all(discovery).then(async () => {
+          if (!signal.aborted) await ctx.provider.reload()
+        }).catch(() => {
+          if (!signal.aborted) console.warn("Custom OpenAI provider discovery failed.")
+        })
+      }
+      return true
+    }
+
+    const sync = async (seed?: ProviderRuntime) => {
+      if (syncFromDisk(seed) && !signal.aborted) await ctx.provider.reload()
+    }
+
+    const diskChanged = () => {
+      if (signal.aborted) return
+      void sync().catch(() => {
+        if (!signal.aborted) console.warn("Custom OpenAI configuration could not be reloaded.")
+      })
     }
 
     const serializeList = () =>
@@ -459,6 +544,12 @@ export default Plugin.define({
     await ctx.session.hook("http.request", async (event) => {
       const pid = event.model.providerID
       if (!pid.startsWith(PREFIX)) return
+      try {
+        await sync()
+      } catch {
+        event.response = new Response("Custom OpenAI configuration unavailable", { status: 503 })
+        return
+      }
       const entry = entries.find((item) => item.id === pid)
       if (!entry) {
         event.response = new Response("Custom OpenAI provider not found", { status: 404 })
@@ -478,8 +569,12 @@ export default Plugin.define({
     })
 
     await ctx.rpc.register(customRPC, {
-      list: async () => ({ providers: serializeList() }),
+      list: async () => {
+        await sync()
+        return { providers: serializeList() }
+      },
       save: async (raw) => {
+        await sync()
         const input = (raw ?? {}) as {
           id?: string | null
           name?: string
@@ -495,12 +590,17 @@ export default Plugin.define({
         if (!normalized.ok) {
           return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: normalized.error }
         }
-        const editId = typeof input.id === "string" && input.id.startsWith(PREFIX) ? input.id.trim() : ""
-        const existing = editId ? entries.find((e) => e.id === editId) : undefined
+        const editId = input.id?.trim() ?? ""
+        const existing = editId ? entries.find((entry) => entry.id === editId) : undefined
+        if (editId && !existing) {
+          return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "供应商已删除或不存在，请重新加载配置" }
+        }
         const id = existing ? existing.id : makeProviderId(name, entries)
         const rawKey = typeof input.apiKey === "string" ? input.apiKey.trim() : ""
-        // When editing an existing provider, leaving apiKey blank preserves the stored key.
-        const apiKey = rawKey || (existing ? existing.apiKey : "")
+        if (!rawKey && existing?.apiKey && new URL(existing.baseURL).origin !== new URL(normalized.url).origin) {
+          return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "接口域名已变更，请填写新地址对应的 API Key；若新地址无需 Key，请新建供应商" }
+        }
+        const apiKey = rawKey || existing?.apiKey || ""
         const models = parseModelList(input.models)
         const candidate: StoredProvider = { id, name, baseURL: normalized.url, apiKey, models }
 
@@ -515,28 +615,28 @@ export default Plugin.define({
           }
         }
 
-        const nextEntries = existing
-          ? entries.map((e) => (e.id === id ? candidate : e))
-          : [...entries, candidate]
         try {
-          saveStore(nextEntries)
-        } catch (err) {
+          const saved = await storeTransaction((latest) => {
+            if (existing && !latest.some((entry) => sameEntry(entry, existing))) {
+              throw new Error("配置已变更，请重新加载后保存")
+            }
+            const saved = existing ? candidate : { ...candidate, id: makeProviderId(name, latest) }
+            const next = existing ? latest.map((entry) => entry.id === existing.id ? saved : entry) : [...latest, saved]
+            return [next, saved]
+          })
+          const info = makeProviderInfo(saved)
+          await sync({
+            entry: saved,
+            info,
+            models: discovery.models.map((model) => ({ ...model, providerID: info.id })),
+          })
+        } catch (error) {
+          diskChanged()
           return {
-            ok: false,
-            providers: serializeList(),
-            modelCount: 0,
-            warning: null,
-            error: `保存配置失败：${err instanceof Error ? err.message : String(err)}`,
+            ok: false, providers: serializeList(), modelCount: 0, warning: null,
+            error: `保存配置失败：${error instanceof Error ? error.message : String(error)}`,
           }
         }
-        entries = nextEntries
-        runtimes.set(id, {
-          entry: candidate,
-          info: makeProviderInfo(candidate),
-          models: discovery.models,
-          error: undefined,
-        })
-        await ctx.provider.reload()
         return {
           ok: true,
           providers: serializeList(),
@@ -547,17 +647,22 @@ export default Plugin.define({
       },
       remove: async (raw) => {
         const id = typeof (raw as { id?: unknown })?.id === "string" ? (raw as { id: string }).id.trim() : ""
-        if (!id || !entries.some((e) => e.id === id)) {
-          return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "未找到该自定义供应商" }
+        try {
+          await sync()
+          await storeTransaction((latest) => {
+            if (!id || !latest.some((entry) => entry.id === id)) throw new Error("未找到该自定义供应商")
+            return [latest.filter((entry) => entry.id !== id), undefined]
+          })
+          await sync()
+        } catch (error) {
+          diskChanged()
+          return { ok: false, providers: serializeList(), modelCount: 0, warning: null,
+            error: error instanceof Error ? error.message : String(error) }
         }
-        const nextEntries = entries.filter((e) => e.id !== id)
-        saveStore(nextEntries)
-        entries = nextEntries
-        runtimes.delete(id)
-        await ctx.provider.reload()
         return { ok: true, providers: serializeList(), modelCount: 0, warning: null, error: null }
       },
       refresh: async (raw) => {
+        await sync()
         const targetId = typeof (raw as { id?: unknown })?.id === "string" ? (raw as { id: string }).id.trim() : ""
         if (targetId) {
           const entry = entries.find((e) => e.id === targetId)
@@ -580,11 +685,11 @@ export default Plugin.define({
       },
     })
 
-    if (entries.length > 0) {
-      void syncAll()
-    }
+    watchFile(file, { interval: 1500, persistent: false }, diskChanged)
+    diskChanged()
 
     return () => {
+      unwatchFile(file, diskChanged)
       controller.abort()
     }
   },

@@ -106,9 +106,10 @@ fn normalize_picked_folder(p: &Product, picked: PathBuf) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case(&folder));
-    let has_app = picked.join(win_install::EXE).is_file();
+    let owned = win_install::has_receipt(&picked)
+        || win_install::installed_root(p).is_some_and(|r| r == picked && picked.join(win_install::EXE).is_file());
     let is_empty = std::fs::read_dir(&picked).ok().is_some_and(|mut entries| entries.next().is_none());
-    if already_named || has_app || is_empty {
+    if already_named || owned || is_empty {
         picked
     } else {
         picked.join(folder)

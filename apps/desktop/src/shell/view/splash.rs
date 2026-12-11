@@ -1,11 +1,11 @@
-//! First-launch startup splash screen and outlined OpenCode wordmark draw animation.
+//! First-launch startup splash screen and outlined WeiLai wordmark draw animation.
 //!
-//! Official Electron references:
+//! Layout, animation timing, and state machine structure:
 //! - `packages/desktop/src/renderer/startup/splash.tsx` (geometry, insets, wordmark placement)
 //! - `packages/desktop/src/renderer/startup/splash.css` (1000 ms ease-out normalized stroke draw)
 //! - `packages/desktop/src/renderer/startup/machine.ts` (`Booting -> Hydrating -> Fading -> Revealed`)
 //! - `packages/desktop/src/renderer/desktop-app.tsx` (300 ms ease-out opacity fade, `pointer-events-none`)
-//! - `packages/ui/src/typography/wordmark/wordmark.tsx` (exact 8-path `720×129` outline geometry)
+//! - Custom 6-path `478×128` geometric WeiLai outline wordmark (`W`, `e`, `i`, `L`, `a`, `i`)
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -36,30 +36,35 @@ const FADE_DURATION_SECS: f32 = 0.3;
 /// Animation tick cadence (~60 Hz, aligned with `crate::AMBIENT_FPS`).
 const DRAW_STEP_INTERVAL: Duration = Duration::from_millis(16);
 
-const WORDMARK_VIEW_W: f32 = 720.0;
-const WORDMARK_VIEW_H: f32 = 129.0;
+const WORDMARK_VIEW_W: f32 = 478.0;
+const WORDMARK_VIEW_H: f32 = 128.0;
 
-/// Exact 8-path `720×129` OpenCode wordmark outline (`packages/ui/src/typography/wordmark/wordmark.tsx`).
-const WORDMARK_PATHS: [&str; 8] = [
-    "M55.3846 36.4286H18.4615V91.7143H55.3846V36.4286ZM73.8462 110.143H0V18H73.8462V110.143Z",
-    "M110.462 91.7143H147.385V36.4286H110.462V91.7143ZM165.846 110.143H110.462V128.571H92V18H165.846V110.143Z",
-    "M258.846 73.2857H203.462V91.7143H258.846V110.143H185V18H258.846V73.2857ZM203.462 54.8571H240.385V36.4286H203.462V54.8571Z",
-    "M332.385 36.4286H295.462V110.143H277V18H332.385V36.4286ZM350.846 110.143H332.385V36.4286H350.846V110.143Z",
-    "M442.846 36.4286H387.462V91.7143H442.846V110.143H369V18H442.846V36.4286Z",
-    "M517.385 36.4286H480.462V91.7143H517.385V36.4286ZM535.846 110.143H462V18H535.846V110.143Z",
-    "M609.385 36.8571H572.462V92.1429H609.385V36.8571ZM627.846 110.571H554V18.4286H609.385V0H627.846V110.571Z",
-    "M664.462 36.4286V54.8571H701.385V36.4286H664.462ZM719.846 73.2857H664.462V91.7143H719.846V110.143H646V18H719.846V73.2857Z",
+/// Geometric 6-path `478×128` WeiLai wordmark outline (`W`, `e`, `i`, `L`, `a`, `i`):
+/// cap height `y = 12..116`, x-height `y = 36..116`, uniform 18 pt stems, 4 pt edge margin.
+const WORDMARK_PATHS: [&str; 6] = [
+    // W (x: 4..128, symmetric around cx = 66)
+    "M4 12 H23 L38 82 L57 32 H75 L94 82 L109 12 H128 L105 116 H87 L66 56 L45 116 H27 Z",
+    // e (x: 146..220, outer + upper counter)
+    "M146 36 H220 V85 H164 V100 H220 V116 H146 Z M164 52 V69 H202 V52 Z",
+    // i (x: 238..256, dot + stem)
+    "M238 12 H256 V27 H238 Z M238 36 H256 V116 H238 Z",
+    // L (x: 278..348)
+    "M278 12 H296 V98 H348 V116 H278 Z",
+    // a (x: 364..438, outer + lower counter)
+    "M364 36 H438 V116 H364 V69 H420 V52 H364 Z M382 84 V100 H420 V84 Z",
+    // i (x: 456..474, dot + stem)
+    "M456 12 H474 V27 H456 Z M456 36 H474 V116 H456 Z",
 ];
 
-fn wordmark_paths() -> &'static [Path; 8] {
-    static PARSED: OnceLock<[Path; 8]> = OnceLock::new();
+fn wordmark_paths() -> &'static [Path; 6] {
+    static PARSED: OnceLock<[Path; 6]> = OnceLock::new();
     PARSED.get_or_init(|| std::array::from_fn(|i| Path::from_svg(WORDMARK_PATHS[i])))
 }
 
 /// Stroke-draw progress sub-phase while [`State::Hydrating`] is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrawPhase {
-    /// Tracing the 8 wordmark paths from `0.0 -> 1.0` over `1000 ms ease-out`.
+    /// Tracing the 6 WeiLai wordmark paths from `0.0 -> 1.0` over `1000 ms ease-out`.
     Drawing,
     /// Full static wordmark outline painted (`1.0`); waiting quietly for onboarding or 30 s timeout.
     Complete,
@@ -357,9 +362,9 @@ fn pad_top(zoom: f32) -> f32 {
     }
 }
 
-/// Builds the 8-path `720×129` outlined OpenCode wordmark trimmed to normalized `progress` (`0..=1`),
-/// matching SVG `pathLength="1"` (`wordmark.tsx:24-56`, `splash.css:1-14`) with a non-scaling `1.0`
-/// stroke (`Shape::view_box` preserves point stroke width).
+/// Builds the 6-path `478×128` outlined WeiLai wordmark trimmed to normalized `progress` (`0..=1`),
+/// matching SVG `pathLength="1"` (`splash.css:1-14`) with a non-scaling `1.0` stroke
+/// (`Shape::view_box` preserves point stroke width).
 fn wordmark_shape(color: Color, progress: f32) -> Shape {
     let paths = wordmark_paths();
     let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
@@ -368,13 +373,13 @@ fn wordmark_shape(color: Color, progress: f32) -> Shape {
         return Shape::new().view_box(WORDMARK_VIEW_W, WORDMARK_VIEW_H);
     }
     if p >= 1.0 {
-        let mut shape = Shape::with_capacity(15).view_box(WORDMARK_VIEW_W, WORDMARK_VIEW_H);
+        let mut shape = Shape::with_capacity(WORDMARK_PATHS.len() * 2).view_box(WORDMARK_VIEW_W, WORDMARK_VIEW_H);
         for path in paths {
             shape = shape.stroke_path_styled(path, 1.0, &style, color);
         }
         return shape;
     }
-    let mut combined = Shape::with_capacity(15).view_box(WORDMARK_VIEW_W, WORDMARK_VIEW_H);
+    let mut combined = Shape::with_capacity(WORDMARK_PATHS.len() * 2).view_box(WORDMARK_VIEW_W, WORDMARK_VIEW_H);
     for path in paths {
         let letter = Shape::new().stroke_path_styled(path, 1.0, &style, color).drawn(p);
         combined.ops.extend(letter.ops);

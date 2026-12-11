@@ -689,9 +689,15 @@ fn sync_bundled_file(path: &PathBuf, content: &str) {
         return;
     }
     if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_ok()
+        && let Err(err) = std::fs::create_dir_all(parent)
     {
-        let _ = std::fs::write(path, content);
+        eprintln!("opencode-rune: failed to create bundled plugin dir {}: {err}", path.display());
+        return;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("opencode-rune: failed to atomically sync bundled plugin {}: {err}", path.display());
     }
 }
 

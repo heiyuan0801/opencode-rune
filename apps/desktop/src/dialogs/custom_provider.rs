@@ -255,78 +255,43 @@ fn step(dialog: &mut CustomProviderDialog, event: Event) -> Vec<Effect> {
         }
         Event::SaveFinished { session, name, result } => {
             let Some(f) = dialog.form_mut() else { return Vec::new() };
-            if f.session != session {
-                return Vec::new();
-            }
+            if f.session != session { return Vec::new(); }
             match result {
                 Ok(ok) => {
                     f.providers = ok.providers;
                     f.reset_form();
                     f.warning = ok.warning.clone();
                     f.phase = Phase::Idle;
-                    let desc = match ok.warning {
-                        Some(w) => w,
-                        None => format!("已加载 {} 个模型，可在模型选择器中直接使用", ok.model_count),
-                    };
-                    vec![
-                        Effect::SyncCatalogs,
-                        Effect::ToastSuccess { title: format!("已保存 {name}"), description: desc },
-                    ]
+                    let desc = ok.warning.unwrap_or_else(|| format!("已加载 {} 个模型，可在模型选择器中直接使用", ok.model_count));
+                    vec![Effect::SyncCatalogs, Effect::ToastSuccess { title: format!("已保存 {name}"), description: desc }]
                 }
-                Err(msg) => {
-                    f.phase = Phase::Failed(msg);
-                    Vec::new()
-                }
+                Err(msg) => { f.phase = Phase::Failed(msg); Vec::new() }
             }
         }
         Event::RefreshFinished { session, result } => {
             let Some(f) = dialog.form_mut() else { return Vec::new() };
-            if f.session != session {
-                return Vec::new();
-            }
+            if f.session != session { return Vec::new(); }
             match result {
                 Ok(ok) => {
                     f.providers = ok.providers;
                     f.warning = ok.warning;
                     f.phase = Phase::Idle;
-                    vec![
-                        Effect::SyncCatalogs,
-                        Effect::ToastSuccess {
-                            title: "模型列表已刷新".into(),
-                            description: format!("共发现 {} 个可用模型", ok.model_count),
-                        },
-                    ]
+                    vec![Effect::SyncCatalogs, Effect::ToastSuccess { title: "模型列表已刷新".into(), description: format!("共发现 {} 个可用模型", ok.model_count) }]
                 }
-                Err(msg) => {
-                    f.phase = Phase::Failed(msg);
-                    Vec::new()
-                }
+                Err(msg) => { f.phase = Phase::Failed(msg); Vec::new() }
             }
         }
         Event::RemoveFinished { session, removed_id, result } => {
             let Some(f) = dialog.form_mut() else { return Vec::new() };
-            if f.session != session {
-                return Vec::new();
-            }
+            if f.session != session { return Vec::new(); }
             match result {
                 Ok(providers) => {
                     f.providers = providers;
-                    if f.editing_id.as_deref() == Some(removed_id.as_str()) {
-                        f.reset_form();
-                    }
+                    if f.editing_id.as_deref() == Some(removed_id.as_str()) { f.reset_form(); }
                     f.phase = Phase::Idle;
-                    vec![
-                        Effect::SyncCatalogs,
-                        Effect::ToastSuccess {
-                            title: "已删除自定义供应商".into(),
-                            description: "模型目录已更新".into(),
-                        },
-                    ]
+                    vec![Effect::SyncCatalogs, Effect::ToastSuccess { title: "已删除自定义供应商".into(), description: "模型目录已更新".into() }]
                 }
-                Err(msg) => {
-                    f.phase = Phase::Failed(msg);
-                    Vec::new()
-                }
+                Err(msg) => { f.phase = Phase::Failed(msg); Vec::new() }
             }
         }
     }
@@ -340,10 +305,14 @@ fn active_dir(s: &App) -> Option<String> {
     (!dir.is_empty()).then(|| dir.to_owned())
 }
 
-fn friendly_rpc_error(raw: &str) -> String {
+fn is_rpc_unavailable(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("not found") && lower.contains("custom-openai") {
-        return "后端尚未加载自定义 OpenAI 插件，请重启 WeiLai 后重试。".into();
+    lower.contains("rpc is unavailable") || (lower.contains("not found") && lower.contains("custom-openai"))
+}
+
+fn friendly_rpc_error(raw: &str) -> String {
+    if is_rpc_unavailable(raw) {
+        return "自定义 OpenAI 插件正在初始化或尚未加载，请点击「重新加载」重试（若持续出现请重启 WeiLai）。".into();
     }
     raw.to_owned()
 }
@@ -369,10 +338,23 @@ fn parse_provider_items(arr: &[Value]) -> Vec<CustomProviderItem> {
 
 fn call_rpc(srv: &Server, dir: Option<&str>, method: &str, body: Value) -> Result<Value, String> {
     let path = format!("/api/rpc/rune.custom-openai/{method}{}", location_query(dir));
-    let v = srv
-        .write("POST", &path, Some(json!({ "input": body })))
-        .map_err(|e| friendly_rpc_error(&e.to_string()))?;
-    Ok(v.get("output").cloned().unwrap_or(v))
+    // Cold workspaces lazy-load plugins on first request; retry briefly when RPC is still initializing.
+    for delay_ms in [0u64, 300, 600, 900, 1200] {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        match srv.write("POST", &path, Some(json!({ "input": body.clone() }))) {
+            Ok(v) => return Ok(v.get("output").cloned().unwrap_or(v)),
+            Err(e) => {
+                let raw = e.to_string();
+                if delay_ms < 1200 && is_rpc_unavailable(&raw) {
+                    continue;
+                }
+                return Err(friendly_rpc_error(&raw));
+            }
+        }
+    }
+    Err(friendly_rpc_error("RPC is unavailable"))
 }
 
 fn rpc_list(srv: &Server, dir: Option<&str>) -> Result<Vec<CustomProviderItem>, String> {
@@ -712,7 +694,20 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         content = content.child(text(warn.clone()).key("custom-provider-warning").font(BODY).color(p.warning).wrap());
     }
     if let Some(msg) = error {
-        content = content.child(text(msg.to_owned()).key("custom-provider-error").role("alert").font(BODY).color(p.danger).wrap());
+        let retry_btn = button("重新加载", ButtonVariant::Ghost)
+            .disabled(busy)
+            .on_press(|s: &mut App, tx: &mut Tx| dispatch(s, Event::Open, tx))
+            .build(k)
+            .key("custom-provider-retry");
+        content = content.child(
+            row()
+                .key("custom-provider-error-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(msg.to_owned()).key("custom-provider-error").role("alert").font(BODY).color(p.danger).wrap().grow(1.0).shrink().min_w(0.0))
+                .child(retry_btn),
+        );
     }
 
     let cancel_btn = button("关闭", ButtonVariant::Ghost)
