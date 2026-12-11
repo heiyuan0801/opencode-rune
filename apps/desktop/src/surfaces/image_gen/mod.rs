@@ -29,6 +29,51 @@ pub static ICON: Icon = Icon {
 /// Upper bounds for decoded + encoded image bytes kept in `State::images`.
 pub(super) const MAX_CACHED_IMAGES: usize = 24;
 pub(super) const MAX_CACHED_BYTES: usize = 48 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const MAX_LOCAL_IMAGE_BYTES: u64 = 64 << 20;
+
+/// Explicit state machine for the left-rail model selector disclosure panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelPickerState {
+    #[default]
+    Expanded,
+    Collapsed,
+}
+
+impl ModelPickerState {
+    pub const fn is_expanded(self) -> bool {
+        matches!(self, Self::Expanded)
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Expanded => Self::Collapsed,
+            Self::Collapsed => Self::Expanded,
+        }
+    }
+}
+
+/// Formats a Unix-millisecond timestamp into local `MM-DD HH:MM` (empty if missing/invalid).
+pub fn format_time(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let t = rune::LocalTime::at(ms);
+    format!("{:02}-{:02} {:02}:{:02}", t.month, t.day, t.hour, t.minute)
+}
+
+/// Formats a byte count into a compact human-readable size (`B` / `KB` / `MB`).
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageModel {
@@ -239,8 +284,12 @@ pub struct State {
     pub phase: GenPhase,
     pub history_op: HistoryOp,
     pub history: Vec<GeneratedImage>,
+    pub storage_dir: Option<String>,
     pub selected_id: Option<String>,
     pub selected_model: Option<String>,
+    pub model_picker: ModelPickerState,
+    pub model_query: TextEdit,
+    pub model_group: Option<String>,
     pub prompt: TextEdit,
     pub size: SizePreset,
     pub count: u8,
@@ -259,8 +308,12 @@ impl Default for State {
             phase: GenPhase::Idle,
             history_op: HistoryOp::Idle,
             history: Vec::new(),
+            storage_dir: None,
             selected_id: None,
             selected_model: None,
+            model_picker: ModelPickerState::Expanded,
+            model_query: TextEdit::new(""),
+            model_group: None,
             prompt: TextEdit::new(""),
             size: SizePreset::Square,
             count: 1,
@@ -297,6 +350,39 @@ impl State {
     pub fn selected_item(&self) -> Option<&GeneratedImage> {
         let id = self.selected_id.as_deref()?;
         self.history.iter().find(|item| item.id == id)
+    }
+
+    /// Best-effort local archive directory: prefers backend `storageDir`, falling back to the
+    /// parent directory of the first history item that carries a local `filePath`.
+    pub fn resolved_storage_dir(&self) -> Option<String> {
+        if let Some(dir) = self.storage_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(dir.to_owned());
+        }
+        self.history
+            .iter()
+            .filter_map(|item| {
+                let p = item.file_path.trim();
+                if p.is_empty() {
+                    return None;
+                }
+                std::path::Path::new(p)
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .next()
+    }
+
+    /// Effective byte size of a history item: prefers metadata `bytes_size`, falling back to
+    /// in-memory loaded bytes when ready.
+    pub fn item_bytes_size(&self, item: &GeneratedImage) -> u64 {
+        if item.bytes_size > 0 {
+            return item.bytes_size;
+        }
+        match self.images.get(&item.id) {
+            Some(CachedImageState::Ready { bytes, .. }) => bytes.len() as u64,
+            _ => 0,
+        }
     }
 
     pub(super) fn evict_image_cache(&mut self) {

@@ -21,9 +21,7 @@ const DELETE_PATH: &str = "/api/rpc/rune.weilai-chat/deleteImageHistory";
 
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(240);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
-const PRELOAD_GALLERY_COUNT: usize = 12;
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_LOCAL_IMAGE_BYTES: u64 = 64 << 20;
+const PRELOAD_GALLERY_COUNT: usize = super::MAX_CACHED_IMAGES;
 
 fn active_dir(s: &App) -> Option<String> {
     let dir = match &*s.route {
@@ -107,6 +105,7 @@ struct ListReply {
     status: String,
     models: Vec<ImageModel>,
     history: Vec<GeneratedImage>,
+    storage_dir: Option<String>,
     message: Option<String>,
 }
 
@@ -123,13 +122,19 @@ fn parse_list_reply(reply: &Value) -> ListReply {
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(parse_image).collect())
         .unwrap_or_default();
+    let storage_dir = out
+        .get("storageDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let message = out
         .get("message")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    ListReply { status, models, history, message }
+    ListReply { status, models, history, storage_dir, message }
 }
 
 struct GenerateReply {
@@ -211,6 +216,9 @@ fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>)
     match res {
         Ok(reply) => {
             st.history = reply.history;
+            if reply.storage_dir.is_some() {
+                st.storage_dir = reply.storage_dir;
+            }
             match reply.status.as_str() {
                 "ready" => {
                     let keep = st
@@ -219,6 +227,14 @@ fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>)
                         .filter(|key| reply.models.iter().any(|m| m.key == *key))
                         .map(str::to_owned);
                     st.selected_model = keep.or_else(|| reply.models.first().map(|m| m.key.clone()));
+                    if let Some(group) = st.model_group.as_deref()
+                        && !reply.models.iter().any(|m| {
+                            let g = if m.group_name.is_empty() { "默认分组" } else { m.group_name.as_str() };
+                            g == group
+                        })
+                    {
+                        st.model_group = None;
+                    }
                     st.catalog = CatalogState::Ready { server, models: reply.models };
                 }
                 "needs_auth" => {
@@ -444,7 +460,7 @@ fn load_image_bytes(
         if let Ok(meta) = std::fs::metadata(file_path)
             && meta.is_file()
             && meta.len() > 0
-            && meta.len() <= MAX_LOCAL_IMAGE_BYTES
+            && meta.len() <= super::MAX_LOCAL_IMAGE_BYTES
             && let Ok(bytes) = std::fs::read(file_path)
             && !bytes.is_empty()
         {

@@ -172,7 +172,8 @@ const modelRPC = Rpc.define({
       output: rpcObject({
         status: { enum: ["ready", "needs_auth", "unavailable"] },
         models: { type: "array", items: imageModelSchema }, history: imageHistorySchema, message: nullableText,
-      }, ["status", "models", "history", "message"]),
+        storageDir: nullableText,
+      }, ["status", "models", "history", "message", "storageDir"]),
     },
     generateImage: {
       input: rpcObject({
@@ -783,7 +784,7 @@ async function groupModels(access: string, signal: AbortSignal) {
   return records
 }
 
-const IMAGE_MODEL = /(?:^|[-_/. :])(?:image|imagen|dall-e|flux|seedream|midjourney|grok-imagine|recraft|ideogram|cogview|wanx|kolors|sdxl|sd3|banana|kontext|mj)(?=$|[-_/. :0-9])|生图|画图|绘图/i
+const IMAGE_MODEL = /(?:^|[-_/. :])(?:image|imagen|dall-e|flux|seedream|midjourney|grok-imagine|recraft|ideogram|cogview|wanx|kolors|sdxl|sd3|banana|kontext|jimeng|pixart|hi[-_ ]?dream|bagel|step[-_ ]?1x|mj)(?=$|[-_/. :0-9])|生图|画图|绘图/i
 const IMAGE_GROUP = /生图|画图|绘图|image/i
 const IMAGE_ID = /^img-[a-zA-Z0-9_-]{4,64}$/
 const IMAGE_SIZES = new Set(["1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792", "auto"])
@@ -1038,8 +1039,12 @@ async function extractImages(payload: unknown, n: number, animation: boolean, si
   return found
 }
 
+function imageStoragePath() {
+  return resolve(configDir(), "weilai-images")
+}
+
 function imageDirectory(create = false) {
-  const path = resolve(configDir(), "weilai-images")
+  const path = imageStoragePath()
   if (create) mkdirSync(path, { recursive: true, mode: 0o700 })
   if (!lstatSync(path).isDirectory()) throw new Error("生图存储必须是本地目录。")
   return path
@@ -1066,7 +1071,7 @@ function imageHistory(directory: string): ImageRecord[] {
   for (const item of raw) {
     const row = fields(item)
     const { id, createdAt, prompt, revisedPrompt, modelID, groupName, size, mime, bytesSize } = row
-    if (typeof id !== "string" || typeof mime !== "string" || typeof createdAt !== "number" || !Number.isFinite(createdAt)
+    if (typeof id !== "string" || typeof mime !== "string" || typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt < 0
       || typeof bytesSize !== "number" || !Number.isSafeInteger(bytesSize) || bytesSize <= 0 || bytesSize > IMAGE_LIMIT
       || typeof prompt !== "string" || (revisedPrompt !== null && typeof revisedPrompt !== "string")
       || typeof modelID !== "string" || typeof groupName !== "string" || typeof size !== "string") continue
@@ -1082,9 +1087,21 @@ function imageHistory(directory: string): ImageRecord[] {
   return [...found.values()].sort((a, b) => b.createdAt - a.createdAt)
 }
 
-function imageHistoryView() {
-  try { return imageHistory(imageDirectory()).slice(0, IMAGE_HISTORY_LIMIT) }
-  catch { return [] }
+function imageArchiveView() {
+  let storageDir: string | null = null
+  let history: ImageRecord[] = []
+  try {
+    const path = imageStoragePath()
+    try {
+      if (!lstatSync(path).isDirectory()) return { storageDir, history }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      return { storageDir: path, history }
+    }
+    storageDir = path
+    history = imageHistory(path).slice(0, IMAGE_HISTORY_LIMIT)
+  } catch { /* An unavailable local archive cannot provide a usable directory. */ }
+  return { storageDir, history }
 }
 
 function atomicImageWrite(file: string, contents: string | Buffer) {
@@ -1554,15 +1571,15 @@ export default Plugin.define({
 
     await ctx.rpc.register(modelRPC, {
       listImageModels: async () => {
-        const history = imageHistoryView()
+        const archive = imageArchiveView()
         try {
           const { status, models } = await imageCatalog()
           const message = status === "needs_auth" ? "请先连接 WeiLai.Chat，再使用在线生图。"
             : status === "unavailable" ? "暂时无法读取生图模型，请重试。"
             : models.length === 0 ? "当前连接没有可用的生图模型。" : null
-          return { status, models, history, message }
+          return { status, models, ...archive, message }
         } catch {
-          return { status: "unavailable", models: [], history, message: "暂时无法读取生图模型，请重试。" }
+          return { status: "unavailable", models: [], ...archive, message: "暂时无法读取生图模型，请重试。" }
         }
       },
       generateImage: async (raw, request) => generateImage(raw, request.signal),
