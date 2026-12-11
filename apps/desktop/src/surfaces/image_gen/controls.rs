@@ -1,12 +1,13 @@
-//! Left Studio control rail for the 「在线生图」 screen: header, auth/empty onboarding,
-//! grouped model selector, multiline prompt + inspiration chips, size/count/quality presets,
-//! native reference image picker, and primary generation CTA.
+//! Left Studio control rail for the 「在线生图」 screen: header, collapsible searchable model
+//! selector with group filter chips, multiline prompt + inspiration chips, size/count/quality
+//! presets, native reference image picker, and primary generation CTA.
 
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::{Pal, kit};
 use opencode_ui::widgets::button;
 use rune::{El, TextStyle, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{ButtonVariant, Loader, TextArea};
+use rune_kit::{ButtonVariant, Loader, TextArea, TextInput};
+use rune_theme_opencode::icons as ic;
 
 use crate::App;
 
@@ -15,6 +16,7 @@ use super::{CatalogState, GenPhase, ICON, IMAGE_GEN, ImageModel, QualityPreset, 
 const TITLE_STYLE: TextStyle = TextStyle::new(15.0, 620.0).lh(20.0);
 const SUBTITLE_STYLE: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
 const SECTION_LABEL: TextStyle = TextStyle::new(12.0, 560.0).lh(16.0);
+const ACTIVE_MODEL_STYLE: TextStyle = TextStyle::new(13.5, 600.0).lh(18.0);
 const GROUP_LABEL: TextStyle = TextStyle::new(11.0, 560.0).lh(15.0);
 const BODY_STYLE: TextStyle = TextStyle::new(12.5, 460.0).lh(17.0);
 const CAPTION_STYLE: TextStyle = TextStyle::new(11.0, 440.0).lh(15.0);
@@ -47,15 +49,8 @@ pub(super) fn panel(p: &Pal, st: &State) -> El {
         .key("image-gen-controls-inner")
         .w_full()
         .gap(16.0)
-        .child(header(p, loading_models, generating));
-
-    if needs_onboarding(&st.catalog) {
-        content = content.child(onboarding_card(p, &st.catalog));
-    } else {
-        content = content.child(model_section(p, models, active_model, loading_models, generating));
-    }
-
-    content = content
+        .child(header(p, loading_models, generating))
+        .child(model_section(p, st, models, active_model, loading_models, generating))
         .child(prompt_section(p, st, generating))
         .child(params_section(p, st, generating));
 
@@ -179,39 +174,51 @@ fn onboarding_card(p: &Pal, catalog: &CatalogState) -> El {
         .child(row().gap(8.0).center_y().child(login_btn).child(retry_btn))
 }
 
+fn group_label_of(m: &ImageModel) -> &str {
+    if m.group_name.trim().is_empty() { "默认分组" } else { m.group_name.as_str() }
+}
+
+fn collect_groups<'a>(models: &'a [ImageModel]) -> Vec<(&'a str, bool, usize)> {
+    let mut groups: Vec<(&'a str, bool, usize)> = Vec::new();
+    for m in models {
+        let gname = group_label_of(m);
+        if let Some(existing) = groups.iter_mut().find(|(name, _, _)| *name == gname) {
+            existing.1 |= m.dedicated;
+            existing.2 += 1;
+        } else {
+            groups.push((gname, m.dedicated, 1));
+        }
+    }
+    groups
+}
+
 fn model_section(
     p: &Pal,
+    st: &State,
     models: &[ImageModel],
     active: Option<&ImageModel>,
     loading: bool,
     disabled: bool,
 ) -> El {
     let mut section = col().key("image-gen-models-section").w_full().gap(8.0);
-
-    let active_summary = active.map(|m| {
-        if m.group_name.is_empty() {
-            m.model_id.clone()
-        } else {
-            format!("{} · {}", m.group_name, m.model_id)
-        }
-    });
-
     let mut head = row()
         .w_full()
         .center_y()
-        .gap(8.0)
-        .child(text("生图模型").font(SECTION_LABEL).color(p.text))
+        .gap(6.0)
+        .child(text("模型选择").font(SECTION_LABEL).color(p.text))
         .child(spacer());
-
-    if let Some(summary) = active_summary {
+    if !models.is_empty() {
         head = head.child(
-            text(summary)
+            text(format!("共 {} 个可用", models.len()))
                 .font(CAPTION_STYLE)
-                .color(p.muted)
-                .truncate(),
+                .color(p.faint),
         );
     }
     section = section.child(head);
+
+    if needs_onboarding(&st.catalog) {
+        return section.child(onboarding_card(p, &st.catalog));
+    }
 
     if loading && models.is_empty() {
         return section.child(
@@ -228,101 +235,290 @@ fn model_section(
         );
     }
 
-    // Group models by `group_name` while preserving backend priority ordering.
-    let mut groups: Vec<(&str, bool, Vec<&ImageModel>)> = Vec::new();
+    let expanded = st.model_picker.is_expanded();
+    section = section.child(active_model_trigger(p, active, models.len(), expanded));
+
+    if !expanded {
+        return section;
+    }
+
+    section.child(model_picker_panel(p, st, models, active, disabled))
+}
+
+fn active_model_trigger(p: &Pal, active: Option<&ImageModel>, total: usize, expanded: bool) -> El {
+    let (name, group, dedicated) = match active {
+        Some(m) => (m.name.as_str(), group_label_of(m), m.dedicated),
+        None => ("请选择生图模型", "", false),
+    };
+
+    let top_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(text("当前生图模型").font(CAPTION_STYLE).color(p.faint))
+        .child(
+            el()
+                .px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(p.layer2)
+                .child(text(format!("{total} 个")).font(BADGE_STYLE).color(p.muted)),
+        )
+        .child(spacer())
+        .child(text(if expanded { "收起" } else { "展开切换" }).font(CAPTION_STYLE).color(p.accent))
+        .child(
+            icon(&ic::CHEVRON_DOWN, 12.0)
+                .color(p.accent)
+                .icon_rotation(if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 }),
+        );
+
+    let mut sub_row = row().w_full().gap(6.0).center_y();
+    if !group.is_empty() {
+        sub_row = sub_row.child(text(group).font(CAPTION_STYLE).color(p.muted).truncate());
+    }
+    if dedicated {
+        sub_row = sub_row.child(recommended_pill(p));
+    }
+
+    col()
+        .key("image-gen-active-model-card")
+        .role("button")
+        .label(format!("当前生图模型：{name}"))
+        .w_full()
+        .padding(10.0)
+        .gap(4.0)
+        .radius(10.0)
+        .focus_inset(p)
+        .fill(p.layer1)
+        .border(1.0, if expanded { p.accent.alpha(0.65) } else { p.border_muted })
+        .hover(p.hover)
+        .press(p.pressed)
+        .on_press(|s: &mut App, tx: &mut Tx| actions::toggle_model_picker(s, tx))
+        .child(top_row)
+        .child(text(name).font(ACTIVE_MODEL_STYLE).color(p.text).truncate())
+        .children((!group.is_empty() || dedicated).then_some(sub_row))
+}
+
+fn model_picker_panel(
+    p: &Pal,
+    st: &State,
+    models: &[ImageModel],
+    active: Option<&ImageModel>,
+    disabled: bool,
+) -> El {
+    let k = kit(p);
+    let mut search = TextInput::new(&st.model_query)
+        .placeholder("搜索模型名、ID 或分组…")
+        .label("搜索生图模型")
+        .leading_icon(&ic::MAGNIFYING_GLASS)
+        .spellcheck(false)
+        .width(None)
+        .height(28.0)
+        .disabled(disabled);
+    if !st.model_query.text.is_empty() {
+        search = search.clear_button().on_action(|s: &mut App, tx: &mut Tx| {
+            let st = s.kernel.slots.get_mut(&IMAGE_GEN);
+            st.model_query.replace_text("");
+            st.model_query.focused = true;
+            st.bump();
+            tx.instant();
+        });
+    }
+    let search_el = search
+        .on_edit(|s: &mut App| &mut s.kernel.slots.get_mut(&IMAGE_GEN).model_query)
+        .build(&k)
+        .key("image-gen-model-search");
+
+    let all_groups = collect_groups(models);
+    let mut group_bar = row().key("image-gen-group-chips").w_full().flex_wrap().gap(5.0);
+    if all_groups.len() > 1 {
+        let all_active = st.model_group.is_none();
+        group_bar = group_bar.child(group_filter_chip(
+            p,
+            "img-grp-all".to_owned(),
+            "全部",
+            false,
+            all_active,
+            disabled,
+            |s, tx| actions::select_model_group(s, None, tx),
+        ));
+        for (idx, (gname, dedicated, _)) in all_groups.iter().enumerate() {
+            let active_grp = st.model_group.as_deref() == Some(*gname);
+            let target = (*gname).to_owned();
+            group_bar = group_bar.child(group_filter_chip(
+                p,
+                format!("img-grp-{idx}"),
+                gname,
+                *dedicated,
+                active_grp,
+                disabled,
+                move |s, tx| actions::select_model_group(s, Some(target.clone()), tx),
+            ));
+        }
+    }
+
+    let query = st.model_query.text.trim().to_ascii_lowercase();
+    let mut grouped: Vec<(&str, bool, Vec<&ImageModel>)> = Vec::new();
     for m in models {
-        let gname = if m.group_name.is_empty() { "默认分组" } else { m.group_name.as_str() };
-        if let Some(existing) = groups.iter_mut().find(|(name, _, _)| *name == gname) {
+        let gname = group_label_of(m);
+        if let Some(sel_g) = st.model_group.as_deref()
+            && gname != sel_g
+        {
+            continue;
+        }
+        if !query.is_empty() {
+            let matched = m.name.to_ascii_lowercase().contains(&query)
+                || m.model_id.to_ascii_lowercase().contains(&query)
+                || gname.to_ascii_lowercase().contains(&query);
+            if !matched {
+                continue;
+            }
+        }
+        if let Some(existing) = grouped.iter_mut().find(|(name, _, _)| *name == gname) {
             existing.1 |= m.dedicated;
             existing.2.push(m);
         } else {
-            groups.push((gname, m.dedicated, vec![m]));
+            grouped.push((gname, m.dedicated, vec![m]));
         }
     }
 
-    let mut list = col().key("image-gen-models-list").w_full().gap(8.0);
-    for (g_idx, (gname, dedicated, items)) in groups.into_iter().enumerate() {
-        let mut ghead = row()
-            .key(format!("img-group-head-{g_idx}"))
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(text(gname).font(GROUP_LABEL).color(p.muted).truncate());
-        if dedicated {
-            ghead = ghead.child(
-                el()
-                    .px(6.0)
-                    .py(1.0)
-                    .radius(4.0)
-                    .fill(p.accent.alpha(0.14))
-                    .child(text("推荐").font(BADGE_STYLE).color(p.accent)),
-            );
-        }
-
-        let mut rows = col().w_full().gap(4.0);
-        for m in items {
-            let selected = active.is_some_and(|cur| cur.key == m.key);
-            let key_owned = m.key.clone();
-            let mut item_row = row()
-                .key(format!("img-model-{}", m.key))
-                .role("button")
-                .label(m.name.clone())
-                .w_full()
-                .px(10.0)
-                .py(7.0)
-                .gap(8.0)
-                .center_y()
-                .radius(7.0)
-                .focus_inset(p)
-                .fill(if selected { p.layer2 } else { p.bg_base })
-                .border(1.0, if selected { p.accent } else { p.border_muted })
-                .child(
-                    el()
-                        .size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(if selected { p.accent } else { p.border }),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(text(m.name.clone()).font(BODY_STYLE).color(p.text).truncate())
-                        .children((m.name != m.model_id).then(|| {
-                            text(m.model_id.clone())
-                                .font(CAPTION_STYLE)
-                                .color(p.faint)
-                                .truncate()
-                        })),
-                );
-            if !disabled {
-                item_row = item_row
-                    .hover(if selected { p.layer2 } else { p.hover })
-                    .press(p.pressed)
-                    .on_press(move |s: &mut App, tx: &mut Tx| {
-                        actions::select_model(s, key_owned.clone(), tx);
-                    });
-            }
-            rows = rows.child(item_row);
-        }
-
-        list = list.child(col().w_full().gap(5.0).child(ghead).child(rows));
-    }
-
-    let vp = col().w_full().max_h(190.0);
-    let scrolled = session_view::scroller::scroller("image-gen-models-scroll")
-        .stable_gutter()
-        .build::<App>(p, vp, list);
-
-    section.child(
+    let body = if grouped.is_empty() {
         col()
+            .key("image-gen-models-empty")
             .w_full()
-            .padding(8.0)
-            .radius(9.0)
-            .fill(p.layer1)
-            .border(1.0, p.border_muted)
-            .child(scrolled),
-    )
+            .py(18.0)
+            .gap(8.0)
+            .center()
+            .child(text("没有匹配的生图模型").font(CAPTION_STYLE).color(p.muted))
+            .child(
+                button("重置筛选", ButtonVariant::Ghost)
+                    .on_press(|s: &mut App, tx: &mut Tx| actions::reset_model_filter(s, tx))
+                    .build(&k)
+                    .key("image-gen-reset-model-filter"),
+            )
+    } else {
+        let mut list = col().key("image-gen-models-list").w_full().gap(8.0);
+        for (g_idx, (gname, dedicated, items)) in grouped.into_iter().enumerate() {
+            let mut ghead = row()
+                .key(format!("img-group-head-{g_idx}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(text(gname).font(GROUP_LABEL).color(p.muted).truncate());
+            if dedicated {
+                ghead = ghead.child(recommended_pill(p));
+            }
+
+            let mut rows = col().w_full().gap(4.0);
+            for m in items {
+                rows = rows.child(model_item_row(p, m, active.is_some_and(|c| c.key == m.key), disabled));
+            }
+            list = list.child(col().w_full().gap(5.0).child(ghead).child(rows));
+        }
+        let vp = col().w_full().max_h(190.0);
+        session_view::scroller::scroller("image-gen-models-scroll")
+            .stable_gutter()
+            .build::<App>(p, vp, list)
+    };
+
+    col()
+        .key("image-gen-model-picker-body")
+        .w_full()
+        .padding(8.0)
+        .gap(8.0)
+        .radius(9.0)
+        .fill(p.layer1)
+        .border(1.0, p.border_muted)
+        .child(search_el)
+        .children((all_groups.len() > 1).then_some(group_bar))
+        .child(body)
+}
+
+fn model_item_row(p: &Pal, m: &ImageModel, selected: bool, disabled: bool) -> El {
+    let key_owned = m.key.clone();
+    let mut item_row = row()
+        .key(format!("img-model-{}", m.key))
+        .role("button")
+        .label(m.name.clone())
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .radius(7.0)
+        .focus_inset(p)
+        .fill(if selected { p.layer2 } else { p.bg_base })
+        .border(1.0, if selected { p.accent } else { p.border_muted })
+        .child(
+            el()
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(if selected { p.accent } else { p.border }),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(m.name.clone()).font(BODY_STYLE).color(p.text).truncate())
+                .children((m.name != m.model_id).then(|| {
+                    text(m.model_id.clone())
+                        .font(CAPTION_STYLE)
+                        .color(p.faint)
+                        .truncate()
+                })),
+        )
+        .children(selected.then(|| icon(&ic::CHECK, 13.0).color(p.accent)));
+    if !disabled {
+        item_row = item_row
+            .hover(if selected { p.layer2 } else { p.hover })
+            .press(p.pressed)
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                actions::select_model(s, key_owned.clone(), tx);
+            });
+    }
+    item_row
+}
+
+fn group_filter_chip(
+    p: &Pal,
+    key: String,
+    label: &str,
+    dedicated: bool,
+    active: bool,
+    disabled: bool,
+    on_pick: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let mut chip = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .px(7.0)
+        .py(3.0)
+        .gap(4.0)
+        .center_y()
+        .radius(6.0)
+        .focus_inset(p)
+        .fill(if active { p.layer2 } else { p.bg_base })
+        .border(1.0, if active { p.accent } else { p.border_muted })
+        .child(text(label).font(CAPTION_STYLE).color(if active { p.text } else { p.muted }))
+        .children(dedicated.then(|| text("推荐").font(BADGE_STYLE).color(p.accent)));
+    if !disabled {
+        chip = chip
+            .hover(if active { p.layer2 } else { p.hover })
+            .press(p.pressed)
+            .on_press(on_pick);
+    }
+    chip
+}
+
+fn recommended_pill(p: &Pal) -> El {
+    el()
+        .px(6.0)
+        .py(1.0)
+        .radius(4.0)
+        .fill(p.accent.alpha(0.14))
+        .child(text("推荐").font(BADGE_STYLE).color(p.accent))
 }
 
 fn prompt_section(p: &Pal, st: &State, disabled: bool) -> El {
@@ -478,7 +674,7 @@ fn reference_section(p: &Pal, st: &State, disabled: bool) -> El {
         .build(&k)
         .key("image-gen-pick-ref");
 
-    let mut actions = row().w_full().gap(8.0).center_y().child(pick_btn);
+    let mut row_el = row().w_full().gap(8.0).center_y().child(pick_btn);
     if let Some(ref_path) = st.reference_path.as_deref() {
         let fname = opencode_kit::path::basename(ref_path);
         let clear_btn = button("清除", ButtonVariant::Ghost)
@@ -486,7 +682,7 @@ fn reference_section(p: &Pal, st: &State, disabled: bool) -> El {
             .on_press(|s: &mut App, tx: &mut Tx| actions::clear_reference_image(s, tx))
             .build(&k)
             .key("image-gen-clear-ref");
-        actions = actions
+        row_el = row_el
             .child(
                 row()
                     .grow(1.0)
@@ -503,7 +699,7 @@ fn reference_section(p: &Pal, st: &State, disabled: bool) -> El {
             )
             .child(clear_btn);
     } else {
-        actions = actions.child(
+        row_el = row_el.child(
             text("未选择，默认文生图")
                 .font(CAPTION_STYLE)
                 .color(p.faint)
@@ -516,7 +712,7 @@ fn reference_section(p: &Pal, st: &State, disabled: bool) -> El {
         .w_full()
         .gap(6.0)
         .child(text("参考图（图生图，选填）").font(SECTION_LABEL).color(p.text))
-        .child(actions)
+        .child(row_el)
 }
 
 fn error_box(p: &Pal, err: &str) -> El {
