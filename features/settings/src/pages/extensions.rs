@@ -37,6 +37,8 @@ pub struct State {
     pub updates: UpdateState,
     /// Servers whose `/api/plugin/{check,update}` answered 404/405/501; cleared on reconnect.
     pub unsupported_update_servers: HashSet<ServerKey>,
+    /// Inline WeiLai plugin creation/import form state.
+    pub installer: super::extensions_plugins::InstallerState,
 }
 
 impl Default for State {
@@ -49,6 +51,7 @@ impl Default for State {
             sources: ConsoleSources::default(),
             updates: UpdateState::default(),
             unsupported_update_servers: HashSet::new(),
+            installer: super::extensions_plugins::InstallerState::default(),
         }
     }
 }
@@ -72,6 +75,7 @@ pub fn load(s: &mut dyn SettingsHost) {
         s.sync_mcp(dir);
     }
     s.sync_catalogs(active_dir.as_deref());
+    s.refresh_weilai_plugins();
     s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::LoadExtensions {
         server: key,
         active_dir,
@@ -251,7 +255,7 @@ fn plugins_header_actions<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
             .key("settings-plugins-check")
             .busy(checking)
     });
-    row().gap(12.0).center_y().child(manage(p)).children(check_btn)
+    row().gap(12.0).center_y().children(check_btn)
 }
 
 /// `.settings-extension-row`: 56 pt tall with its rule. The last row has no rule.
@@ -315,10 +319,10 @@ fn mcps<H: SettingsHost + 'static>(s: &H, p: &Pal) -> Vec<El> {
 
 fn plugins_body<H: SettingsHost + 'static>(s: &H, p: &Pal) -> Vec<El> {
     let st = &s.settings_pages().extensions;
-    let mut out = Vec::new();
+    let mut out = vec![super::extensions_plugins::section::<H>(s, p)];
     match &st.plugins {
         None => {
-            if s.plugin_extensions_section(p).is_none() {
+            if s.plugin_extensions_section(p).is_none() && s.weilai_plugins().plugins.is_empty() {
                 out.push(text(t!("common.loading")).font(BODY).color(p.muted));
             }
         }

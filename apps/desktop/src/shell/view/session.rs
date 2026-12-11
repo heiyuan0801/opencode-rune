@@ -99,6 +99,8 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         )
     });
     let header_target = displayed.unwrap_or(id);
+    let team_ver = crate::team::slot_version(s);
+    let has_team_bar = s.live() && s.team_for_session(id).is_some();
     let header_ctx = with_header.then(|| {
         let t = rune::Tracked::untracked(&s.transcripts).get(header_target).filter(|_| !loading);
         super::header::plugins::context_snapshot(s, header_target, t)
@@ -117,6 +119,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                 s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
                 crate::servers::version(),
                 chrome_target,
+                team_ver,
             ),
             (
                 super::header::plugins::version(s),
@@ -141,7 +144,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         (hover_none, permanent_cpu, speech_listening, session_view::timeline::projection_wanted()),
         (session_surfaces_ver, session_tip_ver, composer_surfaces_ver, pill_tip_ver),
         (s.own_transcript_version(id), shown_stamp, shown_extras, shells_follow_ver, capsule_seen, capsule_stamp, (sessions_lineage, children_stamp, id_children_stamp)),
-        (session_chrome_id, crate::keymap::overrides::version(), s.narrow(), s.layout.narrow.sm()),
+        (session_chrome_id, crate::keymap::overrides::version(), s.narrow(), s.layout.narrow.sm(), team_ver, has_team_bar),
     );
     let composer_hash = composer_dock_hash(s, p, composer_surfaces_ver, pill_tip_ver, Some((id, session_chrome_id)));
     let content_inputs = (timeline_area_inputs, header_page_inputs);
@@ -204,11 +207,12 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                             (has_pills, pill_lift_bits),
                             (loading, opening_err),
                             session_chrome_id,
-                            (sessions_lineage, children_stamp),
+                            (sessions_lineage, children_stamp, has_team_bar),
                         ),
                     );
                     let lane = session_view::jump::lane(has_pills);
-                    let top = if with_header { session_view::style::HEADER_H } else { 0.0 };
+                    let team_h = if has_team_bar { crate::team::bar::BAR_H } else { 0.0 };
+                    let top = if with_header { session_view::style::HEADER_H + team_h } else { 0.0 };
                     let scroll_fade = rune::region_with("timeline-fade", (shown, fade_inputs), || {
                         let t = rune::Tracked::untracked(&s.transcripts).get(shown).filter(|_| !loading);
                         // Keep an inert 48 pt `.sticky_top(0.0)` spacer inside `scroll` so
@@ -217,7 +221,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                         let sticky_spacer = with_header.then(|| {
                             el().key("header-sticky-spacer")
                                 .w_full()
-                                .h(session_view::style::HEADER_H)
+                                .h(session_view::style::HEADER_H + team_h)
                                 .sticky_top(0.0)
                                 .inert()
                                 .a11y_hidden()
@@ -261,6 +265,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
         // `paint_order(1)` so active-family `session.usage.updated` ticks rebuild only
         // `session-header` / `session-header-context` while `timeline-area`, `timeline-fade`, and
         // `composer-dock` reuse their cached subtrees whole.
+        let mut team_bar = crate::team::bar::view(s, p, id).map(|bar| if opening_inert { bar.inert() } else { bar });
         let header_overlay = with_header.then(|| {
             let t = rune::Tracked::untracked(&s.transcripts).get(header_target).filter(|_| !loading);
             // A session its server hasn't listed yet (a launch offline) is named by what its tab saved.
@@ -288,7 +293,8 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
                 .key("session-header-overlay")
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
                 .paint_order(1)
-                .child(bar);
+                .child(bar)
+                .children(team_bar.take());
             if let Some(shown) = displayed {
                 wrap = wrap.scroll_bar_hover(&format!("scroll-{shown}"));
             }
@@ -317,6 +323,7 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, m
             .min_h(0.0)
             .w_full()
             .children(narrow_find)
+            .children(team_bar)
             .child(timeline_stack)
     });
     let mut page = col().key(page_key).transition(rune::Transition::none()).grow(1.0).w_full();

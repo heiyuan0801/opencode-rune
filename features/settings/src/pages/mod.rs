@@ -7,9 +7,12 @@ pub mod appearance;
 pub mod console_link;
 pub mod experimental;
 pub mod extensions;
+pub mod extensions_plugins;
 pub mod general;
 pub mod go_usage;
 pub mod models;
+pub mod models_context;
+pub mod models_orchestrate;
 pub mod notifications;
 pub mod plugin_update;
 pub mod project;
@@ -56,6 +59,8 @@ pub struct State {
     pub secrets: secrets::State,
     /// Active drag-to-toggle paint state on Settings > Models (`opencode#67754`).
     pub models_paint: opencode_ui::model_paint::PaintTracker,
+    /// Inline custom context window editor on Settings > Models.
+    pub context_edit: Option<models_context::ContextEdit>,
 
     /// Whether the OpenCode Console workspace provider list is expanded on Providers.
     pub console_expanded: bool,
@@ -101,6 +106,9 @@ impl State {
     /// Takes focus out of every field on the pages.
     pub fn blur_fields(&mut self) {
         self.search.focused = false;
+        if let Some(edit) = self.context_edit.as_mut() {
+            edit.blur();
+        }
         self.accounts.blur();
         self.find.query.focused = false;
         self.fonts.blur();
@@ -112,6 +120,7 @@ impl State {
         self.project.rename.focused = false;
         self.nav_show_days.focused = false;
         self.secrets.blur();
+        self.extensions.installer.blur();
     }
 }
 
@@ -161,6 +170,7 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         }
         Page::Models => {
             host.sync_catalogs(None);
+            host.refresh_orchestrate_roles();
             if !host.settings().model_roles() {
                 roles::load(host);
             }

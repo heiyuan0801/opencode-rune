@@ -28,7 +28,57 @@ use opencode_kit::model::Model;
 use crate::Settings;
 use crate::jobs::SettingsJob;
 use crate::pages;
-use crate::types::{ReduceMotion, TabLayout, TextRenderer};
+use crate::types::{ReduceMotion, Renderer, RendererOverride, TabLayout, TextRenderer};
+
+/// One configurable role in the multi-model orchestration workflow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrchestrateRole {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub model_key: String,
+    pub default_model_key: String,
+    pub custom: bool,
+}
+
+/// One plugin managed by `rune.weilai-plugins`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedPluginItem {
+    pub id: String,
+    pub filename: String,
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+    pub builtin: bool,
+    pub core: bool,
+    pub enabled: bool,
+    pub path: String,
+    pub size_bytes: u64,
+    pub updated_at: i64,
+}
+
+/// Request payload for `POST /api/rpc/rune.weilai-plugins/installPlugin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallPluginReq {
+    pub name: String,
+    pub scope: String,
+    pub directory: Option<String>,
+    pub code: Option<String>,
+    pub source_path: Option<String>,
+    pub template: Option<String>,
+}
+
+/// Snapshot rendered by the WeiLai plugin manager card in Settings › Extensions › Plugins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WeiLaiPluginsView {
+    pub plugins: Vec<ManagedPluginItem>,
+    pub loading: bool,
+    pub busy_id: Option<String>,
+    pub restart_required: bool,
+    pub global_dir: String,
+    pub project_dir: Option<String>,
+    pub error: Option<String>,
+}
 
 /// Object-safe host boundary for the Settings screen, preferences, search, and all built-in pages.
 pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + opencode_kernel::AppOverlays {
@@ -167,6 +217,30 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn text_rendering_fallback_reason(&self) -> Option<&'static str> {
         None
     }
+    /// Persists Appearance › Renderer. Writes inline rather than delegating to `change_settings`
+    /// because `self` inside a default trait method is `&mut Self` where `Self: ?Sized`.
+    fn set_renderer(&mut self, renderer: Renderer) {
+        let before = self.settings().to_json();
+        self.settings_mut().renderer = renderer;
+        crate::persist_settings_diff(self.persists(), &before, self.settings());
+        self.on_settings_changed();
+    }
+    /// Active rendering backend backing this window (`Cx::renderer_kind`).
+    fn active_renderer(&self) -> rune::RendererKind {
+        rune::RendererKind::Gpu
+    }
+    /// Renderer preference captured when this session launched, for restart detection.
+    fn launch_renderer(&self) -> Renderer {
+        Renderer::default()
+    }
+    /// Active session override from `RUNE_CPU_FIRST` or `--renderer`, if any.
+    fn renderer_override(&self) -> Option<RendererOverride> {
+        None
+    }
+    /// Saves pending state and relaunches the app (`Tx::relaunch`).
+    fn relaunch(&mut self, tx: &mut Tx) {
+        tx.relaunch();
+    }
     fn play_sound(&mut self, _id: &str) {}
     fn developer_section(&self, _p: &Pal) -> Option<El> {
         None
@@ -205,6 +279,22 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         !model.hidden()
     }
     fn set_model_visibility(&mut self, _key: &str, _visible: bool) {}
+    /// Effective context window in tokens for `key` (`provider:id`) and whether user-overridden.
+    fn model_context_limit(&self, _key: &str) -> (u64, bool) {
+        (0, false)
+    }
+    /// Sets (`Some(tokens)`) or resets (`None`) a model's custom context window limit.
+    fn set_model_context_limit(&mut self, _key: &str, _limit: Option<u64>, _tx: &mut Tx) {}
+    /// Configurable roles for multi-model orchestration and their current/default model keys.
+    fn orchestrate_roles(&self) -> Vec<OrchestrateRole> {
+        Vec::new()
+    }
+    /// Sets (`Some(model_key)`) or resets (`None`) the model assigned to an orchestration role.
+    fn set_orchestrate_role(&mut self, role: &str, model_key: Option<String>, tx: &mut Tx) {
+        let _ = (role, model_key, tx);
+    }
+    /// Triggers an asynchronous refresh of multi-model orchestration role configuration.
+    fn refresh_orchestrate_roles(&mut self) {}
 
     // ── MCP & Extensions ──────────────────────────────────────────────────────────────────────
 
@@ -236,6 +326,24 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     }
     fn resolve_plugin_page(&self, page_id: &str) -> (String, Option<String>) {
         (page_id.to_owned(), None)
+    }
+    /// Snapshot of WeiLai-managed local/built-in plugins (`rune.weilai-plugins`).
+    fn weilai_plugins(&self) -> WeiLaiPluginsView {
+        WeiLaiPluginsView::default()
+    }
+    /// Triggers an asynchronous refresh of WeiLai-managed plugins.
+    fn refresh_weilai_plugins(&mut self) {}
+    /// Enables or disables a WeiLai-managed plugin by id.
+    fn toggle_weilai_plugin(&mut self, id: &str, enabled: bool, tx: &mut Tx) {
+        let _ = (id, enabled, tx);
+    }
+    /// Installs or creates a new WeiLai plugin from template, local file, or pasted code.
+    fn install_weilai_plugin(&mut self, req: InstallPluginReq, tx: &mut Tx) {
+        let _ = (req, tx);
+    }
+    /// Deletes a non-builtin WeiLai plugin by id.
+    fn delete_weilai_plugin(&mut self, id: &str, tx: &mut Tx) {
+        let _ = (id, tx);
     }
 
     // ── Shortcuts / commands ──────────────────────────────────────────────────────────────────

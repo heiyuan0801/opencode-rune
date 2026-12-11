@@ -94,14 +94,22 @@ fn speed_mark(p: &Pal, speed: &str, offered: &[Speed]) -> El {
 }
 
 /// Composer trigger for the experimental model preset menu (`ModelPresetControl`).
+fn trigger_model_name(item: Option<&opencode_kit::model::Model>) -> std::borrow::Cow<'_, str> {
+    match item {
+        Some(model) if model.provider().starts_with("weilai-chat-group-") => {
+            format!("{} / {}", model.group.as_ref(), model.name).into()
+        }
+        Some(model) => model.name.as_ref().into(),
+        None => opencode_i18n::t!("dialog.model.select.title").into(),
+    }
+}
+
 pub fn trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
     let open = s.pickers().open() == Some(Kind::Model);
     let cur = current_preset(s);
     let item = current_model(s);
     let pk = s.pickers();
-    let name = item
-        .map(|m| m.name.to_string())
-        .unwrap_or_else(|| opencode_i18n::t!("dialog.model.select.title").to_owned());
+    let name = trigger_model_name(item).into_owned();
     let mut words = row().key("preset-trigger-words").shrink().min_w(0.0).gap(6.0).center_y();
     words = words.child(text(name).key("model-name").font(BUTTON).color(p.muted).shrink().truncate_fade());
     if let Some(variant) = cur.as_ref().and_then(|c| c.variant.as_deref()) {
@@ -152,10 +160,8 @@ pub fn trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
 pub fn trigger_label_w<S: PickerHost>(s: &S, measure: impl Fn(&str) -> f32) -> [f32; 2] {
     let cur = current_preset(s);
     let item = current_model(s);
-    let name = item
-        .map(|m| m.name.as_ref())
-        .unwrap_or_else(|| opencode_i18n::t!("dialog.model.select.title"));
-    let mut w = measure(name);
+    let name = trigger_model_name(item);
+    let mut w = measure(&name);
     if item.is_some() {
         w += 16.0 + 6.0;
     }

@@ -17,9 +17,12 @@ fn draft_has_content_untracked(s: &App, key: &str) -> bool {
         let attach = rune::Tracked::untracked(s.composer_ext.attach.queue_tracked());
         return !rune::Tracked::untracked(&s.composer).text.trim().is_empty()
             || !attach.files.is_empty() || !attach.paths.is_empty() || !attach.context.is_empty()
-            || s.kernel.slots.untracked(&crate::quote::QUOTE).any();
+            || s.kernel.slots.untracked(&crate::quote::QUOTE).any()
+            || r.has_any_draft_blobs(key);
     }
-    r.drafts.contains_key(key) || r.parked.get(key).is_some_and(|p| !p.is_empty())
+    r.drafts.contains_key(key)
+        || r.parked.get(key).is_some_and(|p| !p.is_empty())
+        || r.has_any_draft_blobs(key)
 }
 
 fn draft_text_borrowed<'a>(s: &'a App, r: &'a crate::restore::Restore, id: &str) -> Option<&'a str> {
@@ -28,8 +31,11 @@ fn draft_text_borrowed<'a>(s: &'a App, r: &'a crate::restore::Restore, id: &str)
     {
         return Some(edit.stash.entry.text.as_str()).filter(|t| !t.trim().is_empty());
     }
-    let text = if r.shown.as_deref() == Some(id) { Some(rune::Tracked::untracked(&s.composer).text.as_str()) } else { r.drafts.get(id).map(String::as_str) };
-    text.filter(|t| !t.trim().is_empty())
+    if r.shown.as_deref() == Some(id) {
+        Some(rune::Tracked::untracked(&s.composer).text.as_str()).filter(|t| !t.trim().is_empty())
+    } else {
+        r.draft_first_line(id)
+    }
 }
 
 fn hash_draft_title(raw: Option<&str>, h: &mut std::hash::DefaultHasher) {
@@ -99,6 +105,7 @@ pub(super) fn draft_card(s: &App, p: &Pal, tab: &crate::tabs::Tab) -> El {
     let (open, menu) = (tab.uid(), tab.uid());
     let sub = row().key("sub").w_full().h(16.0).pl(24.0).center_y().child(sub_label(p, name.clone()));
     inbox_card_base(s, p, format!("ib-{}", tab.id), title, project, &name, selected, selected, None, sub)
+        .preserve_focus_on_press(true)
         .on_press(move |s: &mut App, tx: &mut Tx| s.select_tab(&open, tx))
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
             let uid = menu.clone();

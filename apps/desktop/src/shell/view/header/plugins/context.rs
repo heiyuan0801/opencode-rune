@@ -114,8 +114,7 @@ fn context_usage(s: &App, info: &SessionInfo, t: Option<&Transcript>) -> Context
     let catalog = s.composer_ext.pickers.catalog_untracked();
     let percent = match (last, usage_provider_id, usage_model_id) {
         (Some(_), Some(prov), Some(model)) => {
-            with_colon_key(prov, model, |key| catalog.limits.get(key).copied())
-                .filter(|&limit| limit > 0)
+            with_colon_key(prov, model, |key| s.composer_ext.pickers.effective_limit(key))
                 .map(|limit| {
                     ((total as f64 / limit as f64) * 100.0).round().clamp(0.0, 100.0) as u32
                 })

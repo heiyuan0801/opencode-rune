@@ -7,14 +7,16 @@
 //! a model by click or Enter immediately confirms it and closes the dialog.
 
 use opencode_kit::model::Model;
-use opencode_ui::palette::Pal;
+use opencode_ui::palette::{Pal, kit};
 use opencode_ui::popover::{self as pop, LIST};
 use opencode_ui::style::UI;
 use rune::{El, Key, KeyEvent, Span, Transition, Tx, col, el, rich, row, text};
+use rune_kit::ButtonVariant;
 
 use super::connection_groups;
 use crate::catalog::ProviderInfo;
-use crate::dialog::Event;
+use crate::dialog::{Event, ModelFetch, ModelFetchResult, Step};
+use crate::ui;
 use crate::{ConnectHost, Open};
 
 /// search-list-empty height matching DialogSelectModel (120 pt).
@@ -71,6 +73,9 @@ fn highlight_span(label: &str, query: &str) -> Option<std::ops::Range<usize>> {
 }
 
 fn filtered_rows(host: &dyn ConnectHost, id: &str) -> (usize, Vec<ModelRow>) {
+    if matches!(gateway_fetch(host), Some(ModelFetch::Loading(_) | ModelFetch::Finished(ModelFetchResult::NeedsAuth | ModelFetchResult::Unavailable))) {
+        return (0, Vec::new());
+    }
     let groups = connection_groups(host, id);
     let group_count = groups.len();
     let query = host.connect().dialog().map_or("", |o| o.search.text.as_str());
@@ -83,6 +88,25 @@ fn filtered_rows(host: &dyn ConnectHost, id: &str) -> (usize, Vec<ModelRow>) {
         }
     }
     (group_count, rows)
+}
+
+fn gateway_fetch(host: &dyn ConnectHost) -> Option<&ModelFetch> {
+    match &host.connect().dialog()?.dialog.provider.as_ref()?.step {
+        Step::GatewayModels(fetch) => Some(fetch),
+        _ => None,
+    }
+}
+
+pub(super) fn refresh_button<H: ConnectHost + 'static>(p: &Pal, loading: bool) -> El {
+    ui::button(opencode_i18n::t!("provider.connect.console.refresh"), ButtonVariant::Ghost)
+        .disabled(loading)
+        .on_press(|s: &mut H, tx: &mut Tx| {
+            tx.instant();
+            crate::connect_event(s, Event::FetchGatewayModels, tx);
+        })
+        .build(&kit(p))
+        .key("connect-gateway-refresh")
+        .busy(loading)
 }
 
 /// Up / Down / Enter keyboard navigation in the connected models search list.
@@ -144,7 +168,9 @@ pub fn view<H: ConnectHost + 'static>(s: &H, open: &Open, p: &Pal, id: &str, pro
         .on_input_change(|s: &mut H, tx: &mut Tx| clear_active(s, tx))
         .on_input_key(|s: &mut H, ev, tx| crate::key(s, ev, tx));
 
-    let trailing: Vec<El> = remote.into_iter().collect();
+    let fetch = gateway_fetch(s);
+    let refresh = fetch.map(|state| refresh_button::<H>(p, matches!(state, ModelFetch::Loading(_))));
+    let trailing: Vec<El> = remote.into_iter().chain(refresh).collect();
     let mut list = pop::List::new("connect-models-list", LIST).stuck_headers(p);
     let multi = group_count > 1;
     let mut last_group = "";
@@ -179,13 +205,19 @@ pub fn view<H: ConnectHost + 'static>(s: &H, open: &Open, p: &Pal, id: &str, pro
         list.option(item, lit);
     }
     if rows.is_empty() {
+        let message = match fetch {
+            Some(ModelFetch::Loading(_)) => opencode_i18n::t!("common.loading"),
+            Some(ModelFetch::Finished(ModelFetchResult::NeedsAuth)) => opencode_i18n::t!("dialog.provider.needsSignIn"),
+            Some(ModelFetch::Finished(ModelFetchResult::Unavailable)) => opencode_i18n::t!("provider.connect.console.refreshFailed"),
+            _ => opencode_i18n::t!("dialog.model.empty"),
+        };
         list.other(
             el().key("connect-models-empty")
                 .w_full()
                 .h(EMPTY_H)
                 .center()
                 .transition(Transition::none())
-                .child(text(opencode_i18n::t!("dialog.model.empty")).font(UI).color(p.muted)),
+                .child(text(message).font(UI).color(p.muted).wrap().px(12.0)),
             EMPTY_H,
         );
     }

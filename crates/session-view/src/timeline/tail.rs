@@ -122,11 +122,13 @@ pub(super) fn turn_footer_info<'a>(t: &'a Transcript, idx: usize, completed: boo
 }
 
 /// How `RowContent::TurnTail` wraps its row spring: the actions tail spring for normal
-/// status/footer transitions, or the disclosure fold spring while its live thinking body is open
-/// or shutting.
+/// status/footer transitions, `Landing` (`SLIDE` + `0.0` feather) while mounting directly below a
+/// freshly launched prompt so `[gap, u-msg, tail]` link into one sequential growth run, or the
+/// disclosure fold spring while its live thinking body is open or shutting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TailFold {
     Actions,
+    Landing,
     Open,
     Closing,
 }
@@ -376,25 +378,36 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
             None => opencode_i18n::t!("ui.sessionTurn.status.thinking").to_string(),
         },
     });
+    // The turn the prompt in flight opens (`tail-{turn}` names its prompt): its lane waits for
+    // the bubble to land. A steer flying to `Pending` under a running turn leaves that turn be.
+    let landing = fades.is_some_and(|f| row_key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn)));
+    // Directly below a user prompt (`L - LANE_TEXT_TOP = 21 pt`) with no assistant row yet, a
+    // freshly launched turn's tail shares `(SLIDE, 0.0)` with `[gap, u-msg]` so Rune links all
+    // three into one sequential growth run instead of opening `tail` in parallel on frame 1.
     let tail_fold = if thought_open {
         TailFold::Open
     } else if thought_closing {
         TailFold::Closing
+    } else if landing
+        && !has_text
+        && tail_extra >= super::rhythm::L - crate::working::LANE_TEXT_TOP - 0.5
+        && s.smooth_timeline()
+        && !s.reduced_motion()
+    {
+        TailFold::Landing
     } else {
         TailFold::Actions
     };
     let has_retry = retry.is_some();
-    // The turn the prompt in flight opens (`tail-{turn}` names its prompt): its lane waits for
-    // the bubble to land. A steer flying to `Pending` under a running turn leaves that turn be.
-    let landing = fades.is_some_and(|f| row_key.strip_prefix("tail-").is_some_and(|turn| f.launched(turn)));
     let (status_el, working_drawn) = status_row(s, p, session, &tk, words, thought_heading, thought_toggle, tail_fold, working, delay_working_in, hint_lane, landing, fades, retry);
-    // Once the reply has words the turn seals into its settled lane, which lays out taller (the
-    // gap under Copy) than this one; riding that row's growing bottom would lift the retiring
-    // line 9 pt onto Copy's slot. It keeps its own place instead: never above its layout, still
-    // riding down while the row shrinks. (Rune follow-up: leaving nodes shouldn't ride_bottom.)
+    // Once the reply has words and the turn is sealing (`!live`), its settled lane lays out taller
+    // (the gap under Copy) than this one; riding that row's growing bottom would lift the retiring
+    // line 9 pt onto Copy's slot. Keep it gated on `!live` so a live turn whose `tail_extra` grows
+    // (`3 -> 9 pt` when streaming prose mounts) still rides `TurnTail`'s growing bottom instead of
+    // teleporting down on frame 1. (Rune follow-up: leaving nodes shouldn't ride_bottom.)
     // When a live thinking body is open or closing, `status` is the top header above `thought-body`
     // and must never ride `TurnTail`'s bottom edge.
-    let status_el = if has_text && tail_fold == TailFold::Actions { status_el.ride_bottom(f32::MAX) } else { status_el };
+    let status_el = if has_text && !live && matches!(tail_fold, TailFold::Actions | TailFold::Landing) { status_el.ride_bottom(f32::MAX) } else { status_el };
     // Collapse empty tool-only lanes once Working finishes its 90 ms exit.
     let lane_h = if !has_text && !interrupted && !working && !working_drawn && !has_retry {
         0.0
@@ -474,7 +487,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     let items_row = row().key("reply-footer-items").h(COPY).gap(4.0).center_y()
         .frame_motion(INSTANT)
         .child(copy)
-        .children((!items.is_empty()).then(|| meta_row(p, items)));
+        .children((!items.is_empty()).then(|| meta_row(p, items, true)));
     let wrapper = row().key("reply-footer").h(COPY).gap(4.0).center_y()
         .children(sources.as_ref().filter(|_| shown || footer_vis).map(|c| crate::sources_chip::chip(s, p, c)))
         .child(items_row)
@@ -523,7 +536,7 @@ pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Opti
     } else {
         let Some(button) = button else { return col() };
         let copy = button.ml(if sources.is_some() { 4.0 } else { COPY_AT.0 });
-        let items_row = row().key("reply-footer-items").h(COPY).gap(4.0).center_y().frame_motion(INSTANT).child(copy).children((!items.is_empty()).then(|| meta_row(p, items)));
+        let items_row = row().key("reply-footer-items").h(COPY).gap(4.0).center_y().frame_motion(INSTANT).child(copy).children((!items.is_empty()).then(|| meta_row(p, items, keep_copy)));
         let trailing = if keep_copy { items_row } else { crate::style::hover_reveal(items_row) };
         wrapper.children(sources.as_ref().map(|c| crate::sources_chip::chip(s, p, c))).child(trailing)
     };
@@ -563,9 +576,9 @@ fn interrupted_tail(p: &Pal, items: Vec<(String, bool, Option<String>)>, ride: b
     if !items.is_empty() {
         let sep = crate::style::hover_reveal(text("\u{00b7}").key("sep-interrupted").font(META).color(p.faint));
         let meta = if ride {
-            crate::style::hover_reveal(row().key("late-meta").h(COPY).gap(4.0).center_y().ride_trailing().child(meta_row(p, items)).child(sep))
+            crate::style::hover_reveal(row().key("late-meta").h(COPY).gap(4.0).center_y().ride_trailing().child(meta_row(p, items, false)).child(sep))
         } else {
-            row().key("late-meta").h(COPY).gap(4.0).center_y().child(meta_row(p, items)).child(sep)
+            row().key("late-meta").h(COPY).gap(4.0).center_y().child(meta_row(p, items, false)).child(sep)
         };
         end = end.child(meta);
     }
@@ -574,7 +587,7 @@ fn interrupted_tail(p: &Pal, items: Vec<(String, bool, Option<String>)>, ride: b
 }
 
 /// The footer's "Model · 1s", faint, with optional sent-time tooltip on duration (`opencode#67995`).
-fn meta_row(p: &Pal, items: Vec<(String, bool, Option<String>)>) -> El {
+fn meta_row(p: &Pal, items: Vec<(String, bool, Option<String>)>, always_visible: bool) -> El {
     let mut r = row().key("meta").h(COPY).gap(4.0).center_y().a11y_hidden();
     for (k, (label, variant, tooltip)) in items.into_iter().enumerate() {
         if k > 0 && !variant {
@@ -587,7 +600,7 @@ fn meta_row(p: &Pal, items: Vec<(String, bool, Option<String>)>) -> El {
         };
         r = r.child(item);
     }
-    crate::style::hover_reveal(r)
+    if always_visible { r } else { crate::style::hover_reveal(r) }
 }
 
 /// Copy on `button`: it copies reply `id`'s words, as they stand when pressed, and ticks.
@@ -728,7 +741,7 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
     // across the collapsing body on close. Keep `frame_motion(INSTANT)` so it stays locked to `lane`.
     status = match tail_fold {
         TailFold::Open | TailFold::Closing => status.frame_motion(INSTANT),
-        TailFold::Actions => status.ride_bottom(ROW_TOP),
+        TailFold::Actions | TailFold::Landing => status.ride_bottom(ROW_TOP),
     };
     if let Some(toggle) = interactive_toggle {
         status = status

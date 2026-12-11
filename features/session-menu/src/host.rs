@@ -308,6 +308,47 @@ pub trait SessionMenuHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlay
     fn duplicate_session(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
         let _ = (server, id, tx);
     }
+    /// Opens session `id` on `server` in a new desktop window.
+    fn open_session_in_new_window(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let _ = (server, id, tx);
+    }
+    /// Builds the "项目" submenu for session `id` on `server`.
+    fn project_menu(&self, server: &ServerKey, id: &str) -> Option<Menu> {
+        let _ = (server, id);
+        None
+    }
+    /// Executes a picked item from [`Self::project_menu`]; returns `true` if handled.
+    fn run_project_menu(&mut self, server: &ServerKey, id: &str, menu_id: &str, tx: &mut Tx) -> bool {
+        let _ = (server, id, menu_id, tx);
+        false
+    }
+    /// Builds the "分区" submenu for session `id` (optional tab `uid`).
+    fn section_menu(&self, server: &ServerKey, id: &str, uid: Option<&str>) -> Option<Menu> {
+        let _ = (server, id, uid);
+        None
+    }
+    /// Executes a picked item from [`Self::section_menu`]; returns `true` if handled.
+    fn run_section_menu(&mut self, server: &ServerKey, id: &str, uid: Option<&str>, menu_id: &str, tx: &mut Tx) -> bool {
+        let _ = (server, id, uid, menu_id, tx);
+        false
+    }
+    /// Forks the entire session `id` on `server` from its latest settled message.
+    fn fork_session_latest(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let _ = (server, id, tx);
+    }
+    /// Opens the session and launches the turn-picker dialog to fork from a chosen message.
+    fn fork_session_pick(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let _ = (server, id, tx);
+    }
+    /// Shares session `id` on `server` (copies formatted transcript or exports it).
+    fn share_session(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let _ = (server, id, tx);
+    }
+    /// Whether session `id` on `server` is currently archived.
+    fn is_session_archived(&self, server: &ServerKey, id: &str) -> bool {
+        let _ = (server, id);
+        false
+    }
     /// Snapshots the inbox's visible row order before a delete hides or removes sessions
     /// (`packages/app/src/shell/titlebar/inbox.tsx:212-248`, `opencode#66558`).
     fn record_inbox_shown(&mut self) {}

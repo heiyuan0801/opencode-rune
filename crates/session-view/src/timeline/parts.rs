@@ -451,8 +451,22 @@ fn sent_time_tooltip(at_ms: i64, now_ms: i64) -> String {
 struct TurnFooterFacts<'a> {
     narrow: bool,
     model: Option<&'a model::ModelRef>,
-    duration: Option<(i64, i64)>,
+    duration_ms: Option<(i64, i64)>,
     tps: Option<f64>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+}
+
+fn format_short_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
 }
 
 fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFacts<'_> {
@@ -483,12 +497,35 @@ fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFacts<'_> {
         Message::Assistant(a) => a.completed.get(),
         _ => None,
     });
-    let duration = done.zip(started.or(first_step)).map(|(done, since)| {
-        (done, ((done - since).max(0) as f64 / 1000.0).round() as i64)
+    let duration_ms = done.zip(started.or(first_step)).map(|(done, since)| {
+        (done, (done - since).max(0))
     });
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut cache_write_tokens = 0u64;
+    for msg in t.messages.get(from..end).into_iter().flatten() {
+        if let Message::Assistant(a) = msg
+            && let Some(tok) = a.tokens()
+        {
+            input_tokens = input_tokens.saturating_add(tok.input);
+            output_tokens = output_tokens.saturating_add(tok.output);
+            cache_read_tokens = cache_read_tokens.saturating_add(tok.cache_read);
+            cache_write_tokens = cache_write_tokens.saturating_add(tok.cache_write);
+        }
+    }
     let last = t.messages[message..end].iter().rposition(|m| matches!(m, Message::Assistant(_))).map_or(message, |n| message + n);
     let tps = model::turn::tokens_per_second(&t.messages, last);
-    TurnFooterFacts { narrow, model, duration, tps }
+    TurnFooterFacts {
+        narrow,
+        model,
+        duration_ms,
+        tps,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    }
 }
 
 /// Lightweight memo stamp for [`reply_meta`]: avoids formatting duration, tokens/sec, and
@@ -503,12 +540,13 @@ pub(super) fn reply_meta_stamp<S: TimelineHost>(s: &S, t: &Transcript, message: 
     } else {
         false.hash(&mut h);
     }
-    if let Some((done, total)) = facts.duration {
-        (true, total, (done > 0).then(|| (done, s.now_minute_ms()))).hash(&mut h);
+    if let Some((done, ms)) = facts.duration_ms {
+        (true, ms / 100, (done > 0).then(|| (done, s.now_minute_ms()))).hash(&mut h);
     } else {
         false.hash(&mut h);
     }
     facts.tps.map(f64::to_bits).hash(&mut h);
+    (facts.input_tokens, facts.output_tokens, facts.cache_read_tokens, facts.cache_write_tokens).hash(&mut h);
     h.finish()
 }
 
@@ -521,14 +559,31 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
             items.push((variant, true, None));
         }
     }
-    if let Some((done, total)) = facts.duration {
+    if let Some((done, ms)) = facts.duration_ms {
         let tip = (done > 0).then(|| sent_time_tooltip(done, s.now_minute_ms()));
-        let label = if total < 60 {
-            opencode_i18n::t!("ui.message.duration.seconds", count = opencode_i18n::integer(total))
+        let label = if ms < 60_000 {
+            format!("{:.1}s", ms as f64 / 1000.0)
         } else {
+            let total = (ms as f64 / 1000.0).round() as i64;
             opencode_i18n::t!("ui.message.duration.minutesSeconds", minutes = opencode_i18n::integer(total / 60), seconds = opencode_i18n::integer(total % 60))
         };
         items.push((label, false, tip));
+    }
+    if facts.input_tokens > 0 || facts.output_tokens > 0 {
+        items.push((
+            format!("输入 {} / 输出 {}", format_short_tokens(facts.input_tokens), format_short_tokens(facts.output_tokens)),
+            false,
+            None,
+        ));
+    }
+    if facts.cache_read_tokens > 0 || facts.cache_write_tokens > 0 {
+        let cache = match (facts.cache_read_tokens > 0, facts.cache_write_tokens > 0) {
+            (true, true) => format!("缓存 {} / 写 {}", format_short_tokens(facts.cache_read_tokens), format_short_tokens(facts.cache_write_tokens)),
+            (true, false) => format!("缓存 {}", format_short_tokens(facts.cache_read_tokens)),
+            (false, true) => format!("缓存写 {}", format_short_tokens(facts.cache_write_tokens)),
+            (false, false) => String::new(),
+        };
+        items.push((cache, false, None));
     }
     // The turn's tokens per second through its last step (`session-timeline-row.tsx:550-564`), to
     // one decimal ("42.0 tok/s", `message-content.tsx:1204-1213`; the TUI's `toFixed(1)`,

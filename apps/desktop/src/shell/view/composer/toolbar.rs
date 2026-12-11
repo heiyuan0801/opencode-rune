@@ -106,11 +106,17 @@ fn items_inner(
 ) -> Vec<El> {
     let model = &selected.model;
     let effort = if model::is_default_effort(&model.variant) {
-        t!("common.default").into()
+        if opencode_i18n::locale().tag().starts_with("zh") {
+            "思考 · 默认".into()
+        } else {
+            t!("common.default").into()
+        }
+    } else if opencode_i18n::locale().tag().starts_with("zh") {
+        format!("思考 · {}", session_view::pickers::view::effort_display_label(&model.variant))
     } else {
         model::effort_label(&model.variant)
     };
-    let agent = s.picker_show_agent().then(|| model::capitalize(&selected.agent));
+    let agent = s.picker_show_agent().then(|| session_view::pickers::view::agent_display_label(&selected.agent));
     let model_name = s.composer_ext.pickers.model_name(model);
     let provider = s.composer_ext.pickers.provider_label(model);
     let model_w = if presets {
@@ -209,11 +215,17 @@ fn fold_for_mic(
 ) -> narrow::Toolbar {
     let model = &selected.model;
     let effort = if model::is_default_effort(&model.variant) {
-        t!("common.default").into()
+        if opencode_i18n::locale().tag().starts_with("zh") {
+            "思考 · 默认".into()
+        } else {
+            t!("common.default").into()
+        }
+    } else if opencode_i18n::locale().tag().starts_with("zh") {
+        format!("思考 · {}", session_view::pickers::view::effort_display_label(&model.variant))
     } else {
         model::effort_label(&model.variant)
     };
-    let agent = s.picker_show_agent().then(|| model::capitalize(&selected.agent));
+    let agent = s.picker_show_agent().then(|| session_view::pickers::view::agent_display_label(&selected.agent));
     let model_name = s.composer_ext.pickers.model_name(model);
     let provider = s.composer_ext.pickers.provider_label(model);
     let model_w = if presets {

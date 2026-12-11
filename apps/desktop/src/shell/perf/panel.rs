@@ -56,10 +56,7 @@ impl PluginLiveChart {
         let Ok(mut ring) = self.ring.try_borrow_mut() else {
             return;
         };
-        ring.clear();
-        for bar in state.live_ring_bars() {
-            ring.push(bar);
-        }
+        state.copy_live_ring_into(&mut ring);
         self.ceil_ms.set(state.ceil_ms());
         self.last_seq.set(drawn_seq);
         self.drawn_gen.set(self.drawn_gen.get().wrapping_add(1));
@@ -238,7 +235,7 @@ pub fn dep_version(app: &App) -> u64 {
     pub_version(app)
 }
 
-const PANEL_TITLE: &str = "OpenCode Performance";
+const PANEL_TITLE: &str = "WeiLai Performance";
 const PREF_NS: &str = "opencode.global.dat";
 const PREF_KEY: &str = "perf.panel";
 

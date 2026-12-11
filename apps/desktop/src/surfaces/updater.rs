@@ -182,12 +182,12 @@ pub fn check_with_dialog(s: &mut App) {
         let ok_title = msg("dialog.upToDate.title", "No Updates");
         let ok_msg = msg("dialog.upToDate.message", "You're up to date.");
         let installed_title = msg("section.title", "Updates");
-        let installed_tpl = msg("toast.installed.description", "Version {{version}} is installed. It will run the next time you open OpenCode.");
+        let installed_tpl = msg("toast.installed.description", "Version {{version}} is installed. It will run the next time you open WeiLai.");
         let ready_title = msg("dialog.ready.title", "Update Ready");
         let ready_tpl = msg("dialog.ready.message", "Update {{version}} downloaded. Restart now?");
         let avail_title = msg("dialog.available.title", "Update Available");
-        let avail_tpl = msg("dialog.available.message", "OpenCode {{version}} is available to download.");
-        let download_label = msg("action.download", "Download OpenCode");
+        let avail_tpl = msg("dialog.available.message", "WeiLai {{version}} is available to download.");
+        let download_label = msg("action.download", "Download WeiLai");
         let restart_label = msg("dialog.restart", "Restart");
         let later_label = msg("dialog.later", "Later");
         let waker = (*s.waker).clone();
@@ -665,7 +665,7 @@ impl Feature<App> for UpdaterFeature {
             if PENDING_DIALOG_INSTALL.swap(false, std::sync::atomic::Ordering::AcqRel) && !opencode_feature_updater::is_suppressed() {
                 let lang = opencode_i18n::locale().id();
                 let err_title = crate::plugin_host::sources::builtin_message("updater", lang, "dialog.checkFailed.title")
-                    .unwrap_or("Update Error")
+                    .unwrap_or_else(|| opencode_i18n::t!("plugin.updater.dialog.checkFailed.title"))
                     .to_owned();
                 opencode_feature_updater::install_with(s, move |err| {
                     if let Some(err) = err {

@@ -81,7 +81,7 @@ pub fn settled(host: &mut dyn RewindHost, session: &str, attempt: u32, ok: bool)
 const RECENT_FAILURE_MS: i64 = 60_000;
 
 fn recall_step_failure(host: &mut dyn RewindHost, session: &str, ty: &str, assistant_id: &str, created_ms: i64) -> bool {
-    if !matches!(ty, "provider.free-limit" | "provider.go-limit" | "provider.go-access") || assistant_id.is_empty() {
+    if !matches!(ty, "provider.free-limit" | "provider.go-limit" | "provider.go-access" | "provider.go-active") || assistant_id.is_empty() {
         return false;
     }
     let end = host
@@ -106,6 +106,7 @@ fn recall_step_failure(host: &mut dyn RewindHost, session: &str, ty: &str, assis
     if !current.entry.text.is_empty()
         || !current.entry.pills.is_empty()
         || !current.files.is_empty()
+        || !current.dehydrated.is_empty()
         || !current.paths.is_empty()
         || !current.context.is_empty()
         || !current.quotes.is_empty()
@@ -141,9 +142,10 @@ fn recall_step_failure(host: &mut dyn RewindHost, session: &str, ty: &str, assis
     true
 }
 
-/// When `session.step.failed` reports a free allowance, Go usage limit, or Go standing refusal
-/// (`provider.free-limit`, `provider.go-limit`, `provider.go-access`; `region.tsx:258-290`,
-/// `opencode#68522`, `#69590`), puts the failed turn's user prompt back in the composer without
+/// When `session.step.failed` reports a free allowance, Go usage limit, Go standing, or Go-active
+/// free-limit refusal (`provider.free-limit`, `provider.go-limit`, `provider.go-access`,
+/// `provider.go-active`; `region.tsx:258-290`, `opencode#68522`, `#69590`, `#69823`), puts the
+/// failed turn's user prompt back in the composer without
 /// rewinding the session, provided the user has not started typing something else.
 pub fn recall_on_limit(host: &mut dyn RewindHost, session: &str, data: &Value) -> bool {
     let Some(ty) = data["error"]["type"].as_str() else {

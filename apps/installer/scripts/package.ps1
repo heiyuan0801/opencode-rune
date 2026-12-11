@@ -1,4 +1,4 @@
-# Builds OpenCode (Rune)'s Windows artifacts into -Out:
+# Builds WeiLai's Windows artifacts into -Out:
 #
 #   OpenCode-Rune-<version>-windows-<arch>.tar.zst    the install folder (opencode-desktop.exe, opencode-desktop.dll,
 #                                                     i18n/ non-English locales, the toasts' icon, the licences), the updater's windows-<arch>-zst target
@@ -33,7 +33,7 @@
 #
 # Environment, as the macOS build reads it (every artifact of a build gets the same):
 #   OPENCODE_RUNE_VERSION, OPENCODE_RUNE_BUILD_CHANNEL   required; `opencode-desktop --version` must report them
-#   OPENCODE_RUNE_WINDOW_TITLE                           default "OpenCode (Rune)" ("OpenCode" on the stable channel, with its own icons)
+#   OPENCODE_RUNE_WINDOW_TITLE                           default "WeiLai"
 #   OPENCODE_RUNE_BUNDLE_ID                              default "anomaly.opencode-rune"
 #   OPENCODE_RUNE_URL_SCHEME                             default "opencode-rune"
 #

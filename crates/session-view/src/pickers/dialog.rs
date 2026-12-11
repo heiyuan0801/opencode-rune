@@ -14,11 +14,12 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use opencode_kit::model::{effort_label, is_default_effort};
-use rune::{El, Icon, Span, Spring, Transition, Tx, col, el, icon, rich, row, text};
+use rune::{El, Icon, Span, Spring, TextStyle, Transition, Tx, col, el, icon, rich, row, rule, spacer, text};
 use rune_theme_opencode::icons as ic;
 use rustc_hash::FxHasher;
 
-use super::{FAVORITES, FREE, Item, Kind, ModelAction, PickerHost, WorkspaceRole, flyout, hover, workspace};
+use super::host::{VendorEntry, vendor_entries, weilai_groups};
+use super::{FAVORITES, FREE, Item, Kind, ModelAction, ModelVendorFilter, PickerHost, WorkspaceRole, flyout, hover, workspace};
 use crate::palette::{Elevate as _, Pal};
 use crate::popover::{self as pop, LIST};
 use crate::style::UI;
@@ -40,6 +41,17 @@ static STAR_FILLED: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 2.25L9.85 6L13.98 6.6L10.99 9.52L11.69 13.63L8 11.69L4.31 13.63L5.01 9.52L2.02 6.6L6.15 6Z" fill="currentColor" stroke="currentColor" stroke-linejoin="round"/>"#,
 };
+
+static GRID_ALL: Icon = Icon {
+    name: "picker-vendor-all",
+    view: 16.0,
+    body: r#"<rect x="2.2" y="2.2" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9.2" y="2.2" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="2.2" y="9.2" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9.2" y="9.2" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/>"#,
+};
+
+const RAIL_W: f32 = 54.0;
+const RAIL_BADGE_FONT: TextStyle = TextStyle::new(13.0, 650.0).lh(16.0);
+const CHIP_FONT: TextStyle = TextStyle::new(11.5, 480.0).lh(15.0);
+const FOOTER_H: f32 = 38.0;
 
 /// A favorite model's star, where it isn't already under Favorites (a search lists each model
 /// under its provider). Desktop's dialog shows no mark here, so a search can't tell which of a
@@ -80,6 +92,174 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
     out
 }
 
+fn vendor_active(current: &ModelVendorFilter, target: &ModelVendorFilter) -> bool {
+    matches!(
+        (current, target),
+        (ModelVendorFilter::All, ModelVendorFilter::All)
+            | (ModelVendorFilter::WeiLai { .. }, ModelVendorFilter::WeiLai { .. })
+    ) || current == target
+}
+
+fn vendor_rail<S: PickerHost>(s: &S, p: &Pal) -> El {
+    let pk = s.pickers();
+    let entries = vendor_entries(pk);
+    let mut rail = col()
+        .key("picker-vendor-rail")
+        .w(RAIL_W)
+        .h_full()
+        .py(10.0)
+        .px(7.0)
+        .gap(6.0)
+        .items_center()
+        .fill(p.layer1);
+    for entry in entries {
+        rail = rail.child(vendor_rail_button::<S>(p, entry, &pk.vendor_filter));
+    }
+    rail
+}
+
+fn vendor_rail_button<S: PickerHost>(p: &Pal, entry: VendorEntry, active_filter: &ModelVendorFilter) -> El {
+    let active = vendor_active(active_filter, &entry.filter);
+    let fg = if active { p.bg_base } else { p.icon_muted };
+    let glyph = if entry.id == "all" {
+        icon(&GRID_ALL, 17.0).color(fg)
+    } else if entry.id == "weilai-chat" {
+        text("W").font(RAIL_BADGE_FONT).color(if active { p.bg_base } else { p.accent })
+    } else if let Some(ic_mark) = super::mark::icon_for(&entry.id, None, None) {
+        icon(ic_mark, 17.0).color(fg)
+    } else {
+        let ch = entry.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+        text(ch).font(RAIL_BADGE_FONT).color(fg)
+    };
+    let next_filter = entry.filter.clone();
+    let tip = format!("{} ({})", entry.name, entry.count);
+    let mut btn = el()
+        .key(format!("vendor-tab-{}", entry.id))
+        .role("tab")
+        .label(entry.name)
+        .help(tip)
+        .size(38.0, 38.0)
+        .radius(10.0)
+        .center()
+        .child(glyph)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            s.pickers_mut().set_vendor_filter(next_filter.clone());
+        });
+    if active {
+        btn = btn.fill(p.text);
+    } else {
+        btn = btn.hover(p.hover).press(p.pressed);
+    }
+    btn
+}
+
+fn weilai_group_bar<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
+    let pk = s.pickers();
+    let ModelVendorFilter::WeiLai { group: selected_group } = &pk.vendor_filter else {
+        return None;
+    };
+    let groups = weilai_groups(pk);
+    if groups.len() <= 1 {
+        return None;
+    }
+    let total: usize = groups.iter().map(|(_, _, c)| *c).sum();
+    let chip = |key: String, label: String, active: bool, target: Option<String>| {
+        let mut c = row()
+            .key(key)
+            .role("tab")
+            .label(label.clone())
+            .h(24.0)
+            .px(8.0)
+            .center_y()
+            .radius(6.0)
+            .child(text(label).font(CHIP_FONT).color(if active { p.bg_base } else { p.muted }))
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                tx.instant();
+                s.pickers_mut().set_vendor_filter(ModelVendorFilter::WeiLai { group: target.clone() });
+            });
+        if active {
+            c = c.fill(p.text);
+        } else {
+            c = c.fill(p.layer1).hover(p.hover).press(p.pressed);
+        }
+        c
+    };
+    let mut chips = row()
+        .key("picker-weilai-groups")
+        .w_full()
+        .flex_wrap()
+        .px(12.0)
+        .py(8.0)
+        .gap(5.0)
+        .child(chip(
+            "weilai-group-all".to_owned(),
+            format!("全部分组 ({total})"),
+            selected_group.is_none(),
+            None,
+        ));
+    for (id, name, count) in groups {
+        let active = selected_group.as_deref() == Some(id.as_str());
+        chips = chips.child(chip(
+            format!("weilai-group-{id}"),
+            format!("{name} ({count})"),
+            active,
+            Some(id),
+        ));
+    }
+    Some(
+        col()
+            .key("picker-weilai-groups-wrap")
+            .w_full()
+            .child(chips)
+            .child(rule(1.0, p.border_muted)),
+    )
+}
+
+fn footer_bar<S: PickerHost>(s: &S, p: &Pal) -> El {
+    let actions = s.picker_model_actions();
+    let has_connect = actions.contains(&ModelAction::Connect);
+    let has_manage = actions.contains(&ModelAction::Manage);
+    let action_btn = |key: &'static str, glyph: &'static Icon, label: &'static str, action: ModelAction| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .h(26.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .hover(p.hover)
+            .press(p.pressed)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                tx.instant();
+                s.close_picker(false);
+                match action {
+                    ModelAction::Manage => s.pickers_mut().open_manage(),
+                    ModelAction::Connect => s.picker_model_action(action, tx),
+                }
+            })
+            .child(icon(glyph, 14.0).color(p.icon_muted))
+            .child(text(label).font(UI).color(p.muted))
+    };
+    col()
+        .key("picker-footer")
+        .w_full()
+        .child(rule(1.0, p.border_muted))
+        .child(
+            row()
+                .w_full()
+                .h(FOOTER_H)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .children(has_manage.then(|| action_btn("picker-footer-manage", &ic::PLUS, "配置模型", ModelAction::Manage)))
+                .child(spacer())
+                .children(has_connect.then(|| action_btn("picker-footer-connect", &ic::OUTLINE_SLIDERS, "连接供应商", ModelAction::Connect))),
+        )
+}
+
 fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
     let pk = s.pickers();
     let active_desc = flyout::active_option_key(s)
@@ -91,11 +271,22 @@ fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
         .on_input_change(|s: &mut S, _: &mut Tx| s.pickers_mut().query_changed())
         .on_input_key(|s: &mut S, ev, tx| s.picker_key(ev, tx) || s.picker_search_key(ev, tx));
     let trailing: Vec<El> = s.picker_model_actions().into_iter().map(|a| model_action::<S>(p, a)).collect();
+    let group_bar = weilai_group_bar(s, p);
+    let main_pane = col()
+        .key("picker-main-pane")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(pop::search_row(p, "picker-search-row", field, trailing))
+        .children(group_bar)
+        .child(list(s, p));
     col()
         .key("picker-model")
         .role("dialog")
         .label_static(opencode_i18n::t!("dialog.model.select.title"))
         .w_full()
+        .h(SIZE.height(f32::INFINITY))
         .shrink()
         .min_h(0.0)
         .radius(LIST.radius())
@@ -110,11 +301,21 @@ fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
         .child(
             col()
                 .w_full()
+                .h_full()
                 .shrink()
                 .min_h(0.0)
                 .clip_rounded(LIST.radius())
-                .child(pop::search_row(p, "picker-search-row", field, trailing))
-                .child(list(s, p)),
+                .child(
+                    row()
+                        .w_full()
+                        .grow(1.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .child(vendor_rail(s, p))
+                        .child(el().w(1.0).h_full().fill(p.border_muted))
+                        .child(main_pane),
+                )
+                .child(footer_bar(s, p)),
         )
 }
 
@@ -276,6 +477,12 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, inputs: ModelRowInputs)
     if let Some((label, _)) = budget.as_ref() {
         desc_parts.push(label.as_str());
     }
+    let lead_icon = if selected {
+        Some(icon(&ic::CHECK, pop::SLOT).color(p.accent))
+    } else {
+        let (prov, mid) = item.key.split_once(':').unwrap_or((item.group.as_str(), item.label.as_str()));
+        super::mark::icon_for(prov, None, Some(mid)).map(|g| icon(g, 14.0).color(p.icon_muted))
+    };
     let mut r = row()
         .role("option")
         .label(item.label.clone())
@@ -289,7 +496,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, inputs: ModelRowInputs)
         .center_y()
         .radius(LIST.row_radius)
         .on_press(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
-        .child(row().key("check").size(pop::SLOT, pop::SLOT).center().children(selected.then(|| icon(&ic::CHECK, pop::SLOT).color(p.icon))))
+        .child(row().key("check").size(pop::SLOT, pop::SLOT).center().children(lead_icon))
         .child(words)
         .children((!lit).then_some(budget.as_ref()).flatten().map(|(label, reached)|
             text(label.clone()).font(UI).color(if *reached { p.v2.danger.fg } else { p.faint })))

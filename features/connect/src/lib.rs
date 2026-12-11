@@ -28,7 +28,8 @@ use opencode_kit::model::Model;
 use opencode_kit::servers::ServerKey;
 
 pub use catalog::{
-    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, invalidate_catalogs,
+    CatalogRead, Catalogs, ProviderInfo, ProviderModelsRead, SyncAfter, apply_provider_models,
+    fetch_provider_models, integration_of, integrations, invalidate_catalogs,
     on_credential_or_integration_updated, provider_infos, seed_catalogs, sync_catalogs,
 };
 pub use picker_reads::{PickerList, PickerRead, PickerReads, SyncActiveStamp};
@@ -299,6 +300,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
         ServerKey::sidecar()
     }
 
+    /// Optional native WeiLai.Chat sign-in dialog override. Returns true if handled.
+    fn open_weilai_auth(&mut self, _tx: &mut Tx) -> bool {
+        false
+    }
+
     /// Folder for a composer-launched sign-in (the active session's or draft's directory).
     fn active_directory(&self) -> String;
     /// Active composer directory for per-location `/api/agent` reads (`None` off a composer page,
@@ -508,7 +514,7 @@ pub fn preview_step(host: &mut dyn ConnectHost, provider: &str, step: Step) {
             provider: Some(Provider { id: provider.into(), accounts: Accounts::default(), step, closed: false }),
             ..Dialog::default()
         };
-        let in_models = matches!(open.dialog.provider.as_ref().map(|p| &p.step), Some(Step::Models));
+        let in_models = open.dialog.provider.as_ref().is_some_and(|p| p.step.is_models());
         open.search = if in_models { focused("") } else { TextEdit::new("") };
         open.active = None;
     }
@@ -553,7 +559,7 @@ pub fn connect_event(host: &mut dyn ConnectHost, event: Event, tx: &mut Tx) {
     };
     if moved {
         fresh_inputs(host);
-        let in_models = host.connect().dialog().and_then(|o| o.dialog.provider.as_ref()).is_some_and(|p| matches!(p.step, Step::Models));
+        let in_models = host.connect().dialog().and_then(|o| o.dialog.provider.as_ref()).is_some_and(|p| p.step.is_models());
         if in_models {
             tx.focus("connect-models-search", false);
         } else if host.connect().dialog().is_some_and(|o| o.dialog.provider.is_some()) {
@@ -569,7 +575,7 @@ pub fn connect_event(host: &mut dyn ConnectHost, event: Event, tx: &mut Tx) {
 fn fresh_inputs(host: &mut dyn ConnectHost) {
     let Some(open) = host.connect_mut().dialog_mut() else { return };
     let value = steps::field_default(&open.dialog);
-    let in_models = open.dialog.provider.as_ref().is_some_and(|p| matches!(p.step, Step::Models));
+    let in_models = open.dialog.provider.as_ref().is_some_and(|p| p.step.is_models());
     open.field = focused(&value);
     open.entry = focused("");
     if in_models {
@@ -632,7 +638,7 @@ pub fn key(host: &mut dyn ConnectHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Some(open) => (
             open.menu.is_some(),
             open.dialog.provider.is_none(),
-            open.dialog.provider.as_ref().is_some_and(|p| matches!(p.step, Step::Models)),
+            open.dialog.provider.as_ref().is_some_and(|p| p.step.is_models()),
         ),
         None => return false,
     };

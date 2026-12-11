@@ -5,7 +5,7 @@ mod keys;
 mod models;
 mod selection;
 
-use opencode_kit::model::{ModelRef, capitalize, effort_label};
+use opencode_kit::model::ModelRef;
 use rune::{El, KeyEvent, TextEdit, Tx};
 
 use super::hover::ModelHover;
@@ -14,7 +14,7 @@ use crate::composer::ComposerHost;
 use crate::palette::Pal;
 use crate::popover::{self as pop, cycle};
 
-pub(super) use models::{cmp_provider_rank, provider_rank};
+pub(super) use models::{VendorEntry, cmp_provider_rank, is_weilai, provider_rank, vendor_entries, weilai_groups};
 
 /// Host hooks for the agent, model and effort pickers. The provided methods are the pickers'
 /// behaviour; a host overrides only the hooks above them.
@@ -83,6 +83,11 @@ pub trait PickerHost: ComposerHost {
     fn picker_open_unpaid(&mut self, _tx: &mut Tx) -> bool { false }
     /// Whether the experimental model preset menu stands in for the model dialog (`opencode#69456`).
     fn picker_model_presets(&self) -> bool { false }
+    /// Whether the open model overlay renders the preset popover rather than `DialogSelectModel`:
+    /// provider-filtered opens (`opencode#69823`) always use the full searchable dialog.
+    fn picker_uses_presets(&self) -> bool {
+        self.picker_model_presets() && self.pickers().provider_filter.is_none()
+    }
     /// Whether the preset menu is one list (`presets::list`), with no Favorites and All views.
     fn picker_presets_single_list(&self) -> bool { false }
     /// A provider's mark beside its name in the narrow window's model drawer.
@@ -172,13 +177,13 @@ pub trait PickerHost: ComposerHost {
                 || models::model_items(pk, &selection.model.key()),
             ),
             Kind::Agent => PickerItems::from_vec(
-                pk.catalog.agents.iter().map(|a| Item::new(a.clone(), capitalize(a))).collect(),
+                pk.catalog.agents.iter().map(|a| Item::new(a.clone(), super::view::agent_display_label(a))).collect(),
             ),
             Kind::Effort => {
                 let variants = pk.catalog.models.iter().find(|m| m.id() == selection.model.id && m.provider() == selection.model.provider);
                 PickerItems::from_vec(
                     std::iter::once(Item::new("default", opencode_i18n::t!("common.default")))
-                        .chain(variants.into_iter().flat_map(|m| &m.variants).map(|v| Item::new(v.clone(), effort_label(v))))
+                        .chain(variants.into_iter().flat_map(|m| &m.variants).map(|v| Item::new(v.clone(), super::view::effort_display_label(v))))
                         .collect(),
                 )
             }
@@ -304,12 +309,28 @@ pub trait PickerHost: ComposerHost {
     fn open_picker_with(&mut self, kind: Kind, gesture: menu::Gesture, tx: &mut Tx) {
         let opening_model = kind == Kind::Model && self.pickers().open() != Some(Kind::Model);
         let opening_agent = kind == Kind::Agent && self.pickers().open() != Some(Kind::Agent);
+        let has_weilai = opening_model
+            && self
+                .pickers()
+                .catalog
+                .models
+                .iter()
+                .any(|m| !m.is_speed() && self.pickers().visible(m) && is_weilai(m.provider()));
         if opening_model
+            && !has_weilai
             && !self.pickers().has_paid_provider()
             && self.pickers().catalog.models.iter().any(|m| m.free())
             && self.picker_open_unpaid(tx)
         {
             return;
+        }
+        if opening_model {
+            let default_filter = if has_weilai {
+                super::ModelVendorFilter::WeiLai { group: None }
+            } else {
+                super::ModelVendorFilter::All
+            };
+            self.pickers_mut().set_vendor_filter(default_filter);
         }
         if opening_agent {
             self.picker_agent_opening(tx);
@@ -321,8 +342,9 @@ pub trait PickerHost: ComposerHost {
         };
         let use_presets = self.picker_model_presets();
         let pk = self.pickers_mut();
+        let was_filtered = pk.provider_filter.take().is_some();
         let eff = menu::step(&mut pk.menu, menu::Event::Open { kind, gesture, items: &item_keys });
-        if pk.open() != Some(Kind::Model) || use_presets {
+        if was_filtered || pk.open() != Some(Kind::Model) || use_presets {
             pk.clear_items_cache();
         }
         pk.search = TextEdit::new("");
@@ -349,8 +371,38 @@ pub trait PickerHost: ComposerHost {
 
     fn open_picker(&mut self, kind: Kind) { self.open_picker_with(kind, menu::Gesture::Keyboard(menu::EntryFocus::First), &mut Tx::default()); }
 
+    /// Opens `DialogSelectModel` filtered to `provider` (`DialogSelectModel provider="..."`,
+    /// `opencode#69823`), bypassing the unpaid free-model dialog and preset popover.
+    fn open_model_picker_for_provider(&mut self, provider: &str, tx: &mut Tx) {
+        let pk = self.pickers_mut();
+        if pk.open().is_some() {
+            let _ = menu::step(&mut pk.menu, menu::Event::Close(menu::CloseReason::Replaced));
+        }
+        pk.provider_filter = Some(provider.to_owned());
+        pk.clear_items_cache();
+        let eff = menu::step(
+            &mut pk.menu,
+            menu::Event::Open { kind: Kind::Model, gesture: menu::Gesture::Keyboard(menu::EntryFocus::First), items: &[] },
+        );
+        pk.search = TextEdit::new("");
+        pk.search.focused = false;
+        pk.staged.clear();
+        pk.hover = hover::Hover::fresh();
+        pk.header_menu.close();
+        pk.active.clear();
+        self.apply_menu_effect(eff, tx);
+        self.picker_model_opening(tx);
+        if self.pickers().open() == Some(Kind::Model)
+            && let Some(key) = self.picker_active()
+        {
+            self.flyout_event(hover::machine::Event::Highlight { id: &key, option: None }, tx);
+        }
+        tx.instant();
+    }
+
     fn close_picker_with(&mut self, reason: menu::CloseReason, tx: &mut Tx) {
         let pk = self.pickers_mut();
+        pk.provider_filter = None;
         pk.clear_items_cache();
         let eff = menu::step(&mut pk.menu, menu::Event::Close(reason));
         pk.hover = hover::Hover::fresh();

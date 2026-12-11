@@ -29,7 +29,7 @@ pub mod taskbar;
 pub mod tear;
 pub(crate) mod tear_stories;
 
-pub use open::{new_window, open_settings_window};
+pub use open::{new_window, open_session_window, open_settings_window};
 pub use persistence::quit_saved;
 pub use settings_sync::{sync_color_scheme, sync_keep_service_running, sync_settings, sync_zoom};
 
@@ -373,6 +373,19 @@ fn close_settings_window() {
 /// as it did).
 pub fn handle(id: &str) -> Option<WindowHandle> {
     OPEN.with(|o| o.borrow().iter().find(|w| w.id == id && w.life != life::Life::Kept).map(|w| w.handle.clone()))
+}
+
+/// The most recently focused open main window (`Life::Open`): its id, native handle, and app
+/// handle.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focused_main() -> Option<(String, WindowHandle, AppHandle<App>)> {
+    OPEN.with(|o| {
+        o.borrow()
+            .iter()
+            .filter(|w| w.life.saved())
+            .max_by_key(|w| w.focused)
+            .map(|w| (w.id.clone(), w.handle.clone(), w.app.clone()))
+    })
 }
 
 /// Window `s`'s view scale (`device_scale`) before or outside `view`: its live OS window's

@@ -60,7 +60,9 @@ impl App {
         *self.default_dir = seed.default_dir;
         *self.tabs = seed.tabs;
         let r = self.kernel.slots.get_mut(&crate::restore::RESTORE);
-        r.drafts.extend(seed.drafts);
+        for (id, text) in seed.drafts {
+            r.set_draft_text(id, text);
+        }
         r.parked.extend(seed.parked);
         for id in seed.shell {
             self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(id, Mode::Shell);
@@ -91,7 +93,7 @@ impl App {
             return Some(stash.entry.text).filter(|t| !t.trim().is_empty());
         }
         let r = self.kernel.slots.get(&crate::restore::RESTORE);
-        let text = if r.shown.as_deref() == Some(id) { Some(self.composer.text.clone()) } else { r.drafts.get(id).cloned() };
+        let text = if r.shown.as_deref() == Some(id) { Some(self.composer.text.clone()) } else { r.draft_text_owned(id) };
         text.filter(|t| !t.trim().is_empty())
     }
 }
@@ -173,21 +175,50 @@ pub fn open_rest(_s: &App) -> Option<std::time::Duration> {
 /// it ends at once (`rune::fast_exit`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn launch() {
-    rune::run_windows(move |displays: &[Display]| {
-        *DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) = displays.to_vec();
-        let (ids, fresh) = store::launch_ids();
-        OPENED.store(ids.len(), std::sync::atomic::Ordering::Relaxed);
-        // Nothing saved (a new profile): where Desktop's first window opens.
-        let frame = |id: &str| store::load_frame(id).and_then(|f| super::placement::fit(f, displays)).or_else(|| super::placement::first(displays));
-        *REST.lock().unwrap_or_else(|e| e.into_inner()) = ids.iter().skip(1).map(|id| (id.clone(), frame(id))).collect();
-        vec![window(Window::new(ids[0].clone(), fresh), frame(&ids[0])).boxed()]
-    });
+    // Pass the launch `CpuFirst` mode up front so Rune skips its internal macOS Metal prewarm
+    // when saved `Renderer::Cpu` (`CpuFirst::Only`) is active; each window also configures
+    // `.cpu_first(launch_cpu_first())` through `crate::rune_app`.
+    rune::run_windows_with_cpu_first(
+        rune::RunOptions::default(),
+        crate::appearance::launch_cpu_first(),
+        move |displays: &[Display]| {
+            *DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) = displays.to_vec();
+            let (ids, fresh) = store::launch_ids();
+            OPENED.store(ids.len(), std::sync::atomic::Ordering::Relaxed);
+            // Nothing saved (a new profile): where Desktop's first window opens.
+            let frame = |id: &str| store::load_frame(id).and_then(|f| super::placement::fit(f, displays)).or_else(|| super::placement::first(displays));
+            *REST.lock().unwrap_or_else(|e| e.into_inner()) = ids.iter().skip(1).map(|id| (id.clone(), frame(id))).collect();
+            vec![window(Window::new(ids[0].clone(), fresh), frame(&ids[0])).boxed()]
+        },
+    );
 }
 
 /// New Window: another window of this app, on the same server, showing Home (Desktop's
 /// `window.new`, a fresh window id with nothing saved).
 pub fn new_window(s: &App) -> Option<WindowHandle> {
     open(s, Window::new(store::new_id(), false), None, false)
+}
+
+/// Opens a specific session `(server, id)` in a new standalone desktop window.
+pub fn open_session_window(s: &App, server: &opencode_kit::servers::ServerKey, id: &str) -> Option<WindowHandle> {
+    let tab = s
+        .tabs
+        .iter()
+        .find(|t| !t.is_draft() && t.server == *server && t.id == id)
+        .cloned()
+        .unwrap_or_else(|| {
+            let info = (*server == *crate::servers::runtime::active(s)).then(|| s.session(id)).flatten();
+            let title = info.map(|i| i.title.to_string()).unwrap_or_default();
+            let dir = info.map(|i| i.directory.to_string()).unwrap_or_else(|| s.default_dir.to_string());
+            let mut t = Tab::session(id, title, dir);
+            t.server = server.clone();
+            t
+        });
+    let route = tab.route();
+    let seed = Seed::from(s, vec![tab], route);
+    let mut w = Window::new(store::new_id(), false);
+    w.seed = Some(seed);
+    open(s, w, None, false)
 }
 
 /// Opens (or focuses and navigates) the singleton popped-out Settings window
@@ -312,6 +343,7 @@ fn window(mut w: Window, frame: Option<Frame>) -> WindowSpec<App> {
             crate::files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
+            crate::appearance::confirm_renderer_frame();
             if let Some(hz) = display_hz.get() {
                 rt.state.set_display_hz(hz);
                 rt.state.workspace_panes.browser.host.set_display_hz(hz);

@@ -82,25 +82,44 @@ pub(crate) fn purge_free_pages_soft() {
     unsafe { mi_collect(false) }
 }
 
-/// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): Windows
-/// decommits freed `SegmentHeap` / NT-heap LFH & VS caches off the UI thread on quiet active sweeps
-/// via `optimize_windows_heaps_bg` (without `HeapCompact`) and runs full compaction strictly on
-/// all-windows-idle `on_rest`.
+/// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): Windows trims
+/// front-end `SegmentHeap` / NT-heap LFH & VS caches off the UI thread via
+/// `optimize_windows_heaps_bg`, runs gated off-UI backend compaction via `compact_windows_heap_bg`,
+/// and compacts on all-windows-idle `App::on_rest` via `purge_free_pages`.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn purge_free_pages_soft() {}
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 static WIN_HEAP_OPT_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(target_os = "windows")]
+struct WinHeapOpGuard;
+
+#[cfg(target_os = "windows")]
+impl Drop for WinHeapOpGuard {
+    fn drop(&mut self) {
+        WIN_HEAP_OPT_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_acquire_win_heap_op() -> Option<WinHeapOpGuard> {
+    use std::sync::atomic::Ordering;
+    WIN_HEAP_OPT_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| WinHeapOpGuard)
+}
+
 /// Trims front-end LFH/VS allocation caches and decommits already-freed pages across eligible
 /// Windows process heaps via `HeapSetInformation(NULL, HeapOptimizeResources, ...)` without
-/// calling `HeapCompact`, never paging out live allocations. Synchronous; called directly only
-/// inside `purge_free_pages` on all-windows-idle `App::on_rest` and off-UI via
-/// `optimize_windows_heaps_bg`.
-#[cfg(windows)]
+/// calling `HeapCompact`, `EmptyWorkingSet`, or `SetProcessWorkingSetSizeEx`. Synchronous;
+/// called only under `WIN_HEAP_OPT_RUNNING` inside `purge_free_pages`, `optimize_windows_heaps_bg`,
+/// and `compact_windows_heap_bg`.
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-pub(crate) fn optimize_windows_heaps() {
+fn optimize_windows_heaps() {
     // SAFETY: a null handle with `HeapOptimizeResources` is the documented form to trim front-end
     // allocation caches on eligible heaps in the process; `info` is initialized with
     // `HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION` and its exact byte size.
@@ -122,54 +141,82 @@ pub(crate) fn optimize_windows_heaps() {
     }
 }
 
-/// Schedules `optimize_windows_heaps` on a background task worker so active UI frames never block
-/// on internal Windows heap locks. Overlapping requests are skipped while a pass is in flight.
-#[cfg(windows)]
-pub(crate) fn optimize_windows_heaps_bg() {
-    use std::sync::atomic::Ordering;
-    if WIN_HEAP_OPT_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            WIN_HEAP_OPT_RUNNING.store(false, Ordering::Release);
+/// Coalesces and decommits freed backend subsegments on the default Windows process heap via
+/// `HeapCompact(GetProcessHeap(), 0)` (never calling `EmptyWorkingSet` or
+/// `SetProcessWorkingSetSizeEx`).
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn compact_process_heap() {
+    // SAFETY: `GetProcessHeap()` returns the process's default heap handle (checked non-null),
+    // which lives for the entire process lifetime; `HeapCompact` acquires the heap lock before
+    // coalescing and decommitting freed backend subsegments.
+    unsafe {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
         }
-    }
-    if rune::task::spawn("win-heap-opt", move || {
-        let _guard = Guard;
-        optimize_windows_heaps();
-    })
-    .is_err()
-    {
-        WIN_HEAP_OPT_RUNNING.store(false, Ordering::Release);
     }
 }
 
-/// `App::rest`: on Linux, mimalloc collects this thread's heap and purges every free page now; on
-/// Windows, `optimize_windows_heaps` trims front-end allocation caches on eligible process heaps
-/// before `HeapCompact(GetProcessHeap(), 0)` compacts the process heap (coalescing any subsegments
-/// just flushed back to the backend across Rust allocations plus UI Automation, COM, and the D3D
-/// runtime). Omitted on macOS where `libmalloc` / `xzone_malloc` auto-scavenges 16 KiB magazines
-/// without risking `malloc_zone_pressure_relief` stalls across animating sibling windows or Metal
-/// zones. (On Linux/glibc, Rune's own rest trim reclaims C-library arenas off the UI thread via
-/// `App::trim_c_heap_at_rest(true)`.)
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
-pub(crate) fn purge_free_pages() {
-    collect_thread_heap();
-    #[cfg(windows)]
-    {
+/// Schedules `optimize_windows_heaps` on a background task worker so active UI frames never block
+/// on internal Windows heap locks. Overlapping requests are skipped while any Windows heap pass is
+/// in flight.
+#[cfg(target_os = "windows")]
+pub(crate) fn optimize_windows_heaps_bg() {
+    let Some(guard) = try_acquire_win_heap_op() else {
+        return;
+    };
+    drop(rune::task::spawn("win-heap-opt", move || {
+        let _guard = guard;
         optimize_windows_heaps();
-        #[allow(unsafe_code)]
-        // SAFETY: the process heap lives as long as the process and `HeapCompact` takes its lock.
-        unsafe {
-            use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
-            HeapCompact(GetProcessHeap(), 0);
-        }
+    }));
+}
+
+/// Schedules `optimize_windows_heaps` followed by `compact_process_heap` on the
+/// `"win-heap-compact"` background worker under the shared single-flight `WIN_HEAP_OPT_RUNNING`
+/// guard. Invokes `run` with the synchronous compact function so the caller can wrap execution in
+/// an unwind-safe completion guard and sample post-compaction memory off the UI thread. Returns
+/// `false` without running `run` if another Windows heap pass is already in flight or spawning
+/// fails.
+#[cfg(target_os = "windows")]
+pub(crate) fn compact_windows_heap_bg(run: impl FnOnce(fn()) + Send + 'static) -> bool {
+    let Some(guard) = try_acquire_win_heap_op() else {
+        return false;
+    };
+    fn compact_now() {
+        optimize_windows_heaps();
+        compact_process_heap();
     }
+    rune::task::spawn("win-heap-compact", move || {
+        let _guard = guard;
+        run(compact_now);
+    })
+    .is_ok()
+}
+
+/// `App::rest`: on Linux, mimalloc collects this thread's heap and purges every free page now; on
+/// Windows, acquires `WIN_HEAP_OPT_RUNNING` non-blockingly and runs `optimize_windows_heaps`
+/// followed by `compact_process_heap` (skipping without blocking the UI thread if an off-UI
+/// Windows heap pass is already in flight). Omitted on macOS where `libmalloc` / `xzone_malloc`
+/// auto-scavenges 16 KiB magazines without risking `malloc_zone_pressure_relief` stalls across
+/// animating sibling windows or Metal zones. (On Linux/glibc, Rune's own rest trim reclaims
+/// C-library arenas off the UI thread via `App::trim_c_heap_at_rest(true)`.)
+///
+/// Returns `true` when the purge/compaction ran, or `false` on Windows if skipped because a
+/// background heap worker already held `WIN_HEAP_OPT_RUNNING`.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+pub(crate) fn purge_free_pages() -> bool {
+    collect_thread_heap();
+    #[cfg(target_os = "windows")]
+    {
+        let Some(_guard) = try_acquire_win_heap_op() else {
+            return false;
+        };
+        optimize_windows_heaps();
+        compact_process_heap();
+    }
+    true
 }
 
 // A browser's requests speak ureq's API too (ureq-web), so the request code is the same there.
@@ -198,6 +245,7 @@ mod session;
 mod shell;
 mod stories;
 mod surfaces;
+mod team;
 mod tick;
 mod workspace;
 
@@ -347,7 +395,9 @@ pub(crate) const SETTINGS_UNFOCUSED_FPS: f32 = 15.0;
 /// The app as it runs: its history, its storybook (⌘⇧D), its window chrome, and Rune's native
 /// Metal backend (`RUNE_GPU_BACKEND=wgpu` draws with wgpu again, no rebuild).
 pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
-    let app = rune::App::new(spec).color_scheme(appearance::launch_color_scheme());
+    let app = rune::App::new(spec)
+        .color_scheme(appearance::launch_color_scheme())
+        .cpu_first(appearance::launch_cpu_first());
     // Office pages draw their Vello scenes into effect slots, and the new-session Easter egg its
     // pins and lodger; a window without one draws as Rune's default frame does.
     let app = app.compositor(compositor::AppCompositor::default());
@@ -410,6 +460,9 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
         .lazy_pua_fonts(lazy_pua_fonts())
         .on_open_files(diag_viewer::on_open_files)
         .on_active_trim(App::active_trim);
+    // Windows: a later launch's task flag from the Electron app's jump list (`deep_links::task`).
+    #[cfg(windows)]
+    let app = app.on_open_args(deep_links::open_args);
     app
 }
 
@@ -464,6 +517,9 @@ fn quit_last() {
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    // Before anything else starts: an AppImage update's install run ends here with no side effects.
+    #[cfg(target_os = "linux")]
+    launch::exit_after_appimage_install_if_asked();
     // Configure mimalloc on Linux before any `run_native` helper allocates on the main thread so
     // initial small pages commit in 16 KiB steps on demand (no-op on Windows/macOS system heaps).
     commit_pages_on_demand();
@@ -537,11 +593,15 @@ pub fn run_native() {
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`), unless the
     // local server is disabled via CLI/env override or the synchronized boot marker.
     if !headless() && !drive && !servers::local_server_disabled() {
+        servers::sidecar::ensure_weilai_plugin(None);
         servers::sidecar::start();
         launch::head_start();
     }
     launch::last_exit::init_hooks();
     notifications::take_activation(rune::extra_args());
+    // A jump list from before the swap from OpenCode Desktop's Electron app starts the app with a task flag.
+    #[cfg(windows)]
+    deep_links::take_startup(rune::extra_args());
     glyph_masks::start();
     // The first view's theme tokens (OpenCode's kit and the default theme's palette, both
     // appearances from one parse), built while the window is made rather than in its first frame.
@@ -580,7 +640,10 @@ pub fn run_native() {
     }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
-    telemetry::startup("launch.gpu", rune::prewarm_gpu);
+    #[cfg(not(target_os = "macos"))]
+    if appearance::explicit_renderer_arg() != Some(settings::Renderer::Cpu) {
+        telemetry::startup("launch.gpu", rune::prewarm_gpu);
+    }
     // Windows: no GPU before the first frame. Rune paints it on the CPU and makes the window's GPU
     // on a below-normal thread once it's on screen, then hands over. Warming the GPU here put its
     // driver loads beside the launch's: the first frame came 8 ms and the first input 15 ms later
@@ -592,6 +655,14 @@ pub fn run_native() {
     telemetry::startup("launch.icon", launch::apply_app_icon);
     if !headless() {
         launch::defer();
+        // macOS: skip the desktop app's early `prewarm_gpu()` call when `Renderer::Cpu` or
+        // `RUNE_CPU_FIRST=only` is active, after `launch::defer()` so the launch cache isn't
+        // frozen early; `windows::launch()` also passes `launch_cpu_first()` to
+        // `rune::run_windows_with_cpu_first` so Rune skips its internal Metal prewarm too.
+        #[cfg(target_os = "macos")]
+        if appearance::effective_launch_renderer() != settings::Renderer::Cpu {
+            telemetry::startup("launch.gpu", rune::prewarm_gpu);
+        }
         rune::marks::mark("windows.launch");
         // Quitting ends the process right after `quit_last`: no window, GPU device or allocation
         // is torn down (on Windows that was the graphics drivers' detach, hundreds of ms).
@@ -605,6 +676,10 @@ pub fn run_native() {
     // wait for `on_ready`, which only a realtime run calls (after its first frame).
     if harness_writes() && realtime() {
         launch::defer();
+    }
+    #[cfg(target_os = "macos")]
+    if appearance::effective_launch_renderer() != settings::Renderer::Cpu {
+        telemetry::startup("launch.gpu", rune::prewarm_gpu);
     }
     let perf_handle = crate::shell::perf::WindowHandle::new();
     let perf_init = perf_handle.clone();
@@ -642,6 +717,7 @@ pub fn run_native() {
             files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
+            appearance::confirm_renderer_frame();
             if let Some(hz) = display_hz.get() {
                 rt.state.set_display_hz(hz);
                 rt.state.workspace_panes.browser.host.set_display_hz(hz);
@@ -677,64 +753,6 @@ pub fn run_native() {
     launch::trace::finish(1);
 }
 
-/// Narrow host boundary for `apps/web` (`wasm32`): exposes only the bootstrap, poll, lifecycle,
-/// storage, and browser-history hooks the browser entrypoint needs without leaking desktop internals.
 #[cfg(target_arch = "wasm32")]
-pub mod web_api {
-    use rune::{AppHandle, AppSpec, Tx, Waker};
-
-    use crate::{App, Route};
-
-    pub const LATE_FONTS: &[&str] = crate::LATE_FONTS;
-    #[cfg(feature = "web-preview")]
-    pub const PREVIEW_STORY: &str = crate::stories::COMPOSER_STORY_PATH;
-
-    pub fn arg(name: &str) -> Option<String> { crate::arg(name) }
-    pub fn init_features() { crate::init_features(); }
-    pub fn new_app() -> App { App::new() }
-    #[cfg(feature = "web-preview")]
-    pub fn new_preview_app() -> App { App::new_preview() }
-    pub fn launch_families() -> (&'static str, &'static str) { crate::appearance::launch_families() }
-    pub fn spec(init: fn() -> App) -> AppSpec<App> { crate::spec(init) }
-    pub fn rune_app(spec: AppSpec<App>) -> rune::App<App> { crate::rune_app(spec) }
-    pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool { crate::poll(s, now, tx) }
-    pub fn storage_start() { crate::storage::start(); }
-    pub fn storage_presented() { crate::storage::presented(); }
-    pub fn storage_flush(reason: opencode_storage::FlushReason, wait: bool) { crate::storage::flush(reason, wait); }
-    pub fn launch_defer() { crate::launch::defer(); }
-    pub fn launch_start_first_reads() { crate::launch::start_first_reads(); }
-    pub fn launch_inbox_waker(handle: AppHandle<App>) -> Waker { crate::launch::inbox_waker(handle) }
-    pub fn launch_ready(s: &mut App, tx: &mut Tx) -> bool { crate::launch::ready(s, tx) }
-    pub fn view_scale(s: &App) -> f32 { crate::windows::view_scale(s) }
-    pub fn set_window_scale(s: &mut App, scale: f32) { s.window.scale = scale; }
-    pub fn set_inbox_wake(s: &mut App, wake: Waker) { s.launch.inbox_wake = Some(wake); }
-    pub fn terminal_flush() { crate::terminal::persist::flush(); }
-    pub fn nav_index(s: &App) -> usize { s.nav.index() }
-    pub fn navigate(s: &mut App, forward: bool, tx: &mut Tx) -> bool { s.navigate(forward, tx) }
-    pub fn settings_open(s: &App) -> bool { s.settings_open() }
-
-    pub fn attach_perf(app: rune::App<App>, init: impl FnOnce() -> App + 'static) -> rune::App<App> {
-        let perf = crate::shell::perf::WindowHandle::new();
-        let (perf_init, perf_obs) = (perf.clone(), perf.clone());
-        app.init(move || {
-            let mut s = init();
-            crate::shell::perf::install(&mut s, perf_init);
-            s
-        })
-        .on_frame_observation_when(perf.gate(), move |ev| perf_obs.observe(ev))
-    }
-
-    pub fn dismiss_touch_keyboard(s: &mut App) -> bool {
-        let changed = s.composer.focused || s.kernel.slots.get(&crate::suggestions::SUGGEST).search.focused;
-        s.composer.focused = false;
-        s.kernel.slots.get_mut(&crate::suggestions::SUGGEST).search.focused = false;
-        changed
-    }
-
-    pub fn active_session_id(s: &App) -> Option<&str> {
-        match &*s.route {
-            Route::Session { id, .. } => Some(id.as_str()),
-            _ => None,
-        }
-    }
-}
+#[path = "shell/web_api.rs"]
+pub mod web_api;

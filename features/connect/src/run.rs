@@ -6,13 +6,13 @@
 use std::time::Duration;
 
 use opencode_kit::client::Server;
-use opencode_kit::integration::{AttemptStatus, Method, MethodKind};
+use opencode_kit::integration::{AttemptStatus, Method, MethodKind, location_query};
 use rune::Tx;
 use rune::machine::Attempt;
 use serde_json::Value;
 
 use crate::catalog::{self, CatalogRead, SyncAfter};
-use crate::dialog::{CLAUDE, CLAUDE_CHECK_TIMEOUT_S, CONSOLE, Effect, Event, Snapshot};
+use crate::dialog::{CLAUDE, CLAUDE_CHECK_TIMEOUT_S, CONSOLE, Effect, Event, ModelFetchResult, Snapshot};
 use crate::machine::{Catalog, Effect as SignIn, Event as Answer, Outcome, Signin};
 use crate::picker_reads::{self, PickerList, PickerRead};
 use crate::ConnectHost;
@@ -81,6 +81,7 @@ pub struct SubmitEntryRequest {
 /// Off-thread server work executed by [`execute_request`].
 #[derive(Clone, Debug)]
 pub enum ConnectRequest {
+    RefreshGatewayModels { dir: Option<String>, session: u32, attempt: u32 },
     SyncCatalogs {
         dir: Option<String>,
         after: SyncAfter,
@@ -214,6 +215,17 @@ fn spawn_server(host: &mut dyn ConnectHost, request: ConnectRequest) {
 /// Executes a [`ConnectRequest`] off the UI thread against the live [`Server`].
 pub fn execute_request(srv: &Server, request: ConnectRequest) -> ConnectReply {
     match request {
+        ConnectRequest::RefreshGatewayModels { dir, session, attempt } => {
+            let path = format!("/api/rpc/rune.weilai-chat/refresh{}", location_query(dir.as_deref()));
+            let response = srv.write("POST", &path, Some(serde_json::json!({ "input": {} })));
+            let read = catalog::fetch_read(srv, dir.as_deref());
+            let result = match response.as_ref().ok().and_then(|reply| reply["output"]["status"].as_str()) {
+                Some("ready") => ModelFetchResult::Ready,
+                Some("needs_auth") => ModelFetchResult::NeedsAuth,
+                _ => ModelFetchResult::Unavailable,
+            };
+            ConnectReply::CatalogsSynced { dir, read, after: SyncAfter::GatewayModels { session, attempt, result } }
+        }
         ConnectRequest::SyncCatalogs { dir, after } => {
             let read = catalog::fetch_read(srv, dir.as_deref());
             ConnectReply::CatalogsSynced { dir, read, after }
@@ -301,6 +313,14 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
             let ok = catalog::apply_read(host, dir.as_deref(), read, tx);
             match after {
                 SyncAfter::None => {}
+                SyncAfter::GatewayModels { session, attempt, result } => {
+                    let result = if result == ModelFetchResult::Ready && !ok {
+                        ModelFetchResult::Unavailable
+                    } else {
+                        result
+                    };
+                    crate::connect_event(host, Event::GatewayModelsFetched { session, attempt, result }, tx);
+                }
                 SyncAfter::AccountSettled { session, attempt } => {
                     if dir.is_none() && ok {
                         picker_reads::invalidate_non_default(host);
@@ -369,6 +389,10 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
 
 pub(crate) fn run_effect(host: &mut dyn ConnectHost, effect: Effect, scope: Option<&str>, tx: &mut Tx) {
     match effect {
+        Effect::FetchGatewayModels { session, attempt } => {
+            let dir = crate::connect_dir(host).map(str::to_owned);
+            spawn_server(host, ConnectRequest::RefreshGatewayModels { dir, session, attempt });
+        }
         Effect::Connect { session, provider, effect } => run_sign_in(host, session, provider, *effect, tx),
         Effect::AccountActivate { session, attempt, provider, account } => {
             run_account_op(host, session, attempt, &provider, account, false);

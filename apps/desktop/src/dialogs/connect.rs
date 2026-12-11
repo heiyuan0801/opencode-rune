@@ -19,6 +19,45 @@ pub(crate) fn catalogs_estimated_bytes(app: &App) -> usize {
     app.kernel.slots.try_untracked(&CATALOGS).map_or(0, Catalogs::estimated_bytes)
 }
 
+fn is_weilai_provider(provider: &str) -> bool {
+    provider == "weilai-chat" || provider.starts_with("weilai-chat-group-")
+}
+
+fn is_chat_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    !lower.contains("image") && !lower.contains("embedding") && !lower.contains("whisper") && !lower.contains("tts") && !lower.contains("dall-e")
+}
+
+fn preferred_weilai_model(models: &[opencode_kit::model::Model]) -> Option<opencode_kit::model::Model> {
+    let candidates: Vec<&opencode_kit::model::Model> = models
+        .iter()
+        .filter(|m| is_weilai_provider(m.provider()) && is_chat_model(m.id()))
+        .collect();
+    if candidates.is_empty() {
+        return models.iter().find(|m| is_weilai_provider(m.provider())).cloned();
+    }
+    candidates
+        .iter()
+        .find(|m| {
+            let id = m.id().to_ascii_lowercase();
+            id.contains("claude") || id.contains("gpt-5") || id.contains("gpt-6") || id.contains("gemini")
+        })
+        .or_else(|| candidates.first())
+        .copied()
+        .cloned()
+}
+
+fn ensure_weilai_default_model(s: &mut App) {
+    let current = s.selection().model;
+    let needs_default = current.id.is_empty() || current.provider == "opencode-go" || current.provider == "opencode";
+    if !needs_default {
+        return;
+    }
+    let Some(m) = preferred_weilai_model(&s.composer_ext.pickers.catalog.models) else { return };
+    let scope = crate::pickers::PickerHost::picker_scope(s);
+    pick_model(s, scope, m.key.as_ref(), m.provider().to_owned(), m.id().to_owned(), String::new());
+}
+
 fn pick_model(s: &mut App, scope: String, key: &str, provider: String, id: String, variant: String) {
     let mut selection = s.selection();
     selection.model = opencode_kit::model::ModelRef { id, provider, variant };
@@ -37,6 +76,11 @@ impl ConnectHost for App {
     crate::kernel::delegate_app_host_methods!(window_id, can_write, models);
 
     fn server_key(&self) -> opencode_kit::servers::ServerKey { crate::servers::runtime::active(self).clone() }
+
+    fn open_weilai_auth(&mut self, tx: &mut Tx) -> bool {
+        App::open_weilai_auth(self, tx);
+        true
+    }
 
     fn active_directory(&self) -> String {
         match &*self.route {
@@ -121,7 +165,10 @@ impl ConnectHost for App {
         self.composer_ext.pickers.load_config(list);
         crate::plugin_host::services::app_meta::update_from_config(list);
     }
-    fn load_models(&mut self, list: &Value) { self.composer_ext.pickers.load_models(list); }
+    fn load_models(&mut self, list: &Value) {
+        self.composer_ext.pickers.load_models(list);
+        ensure_weilai_default_model(self);
+    }
     fn load_agents(&mut self, list: &Value) { self.composer_ext.pickers.load_agents(list); }
 
     fn try_apply_cached_picker_list(&mut self, list: PickerList, content_id: u64) -> bool {
@@ -141,13 +188,19 @@ impl ConnectHost for App {
                 self.composer_ext.pickers.apply_cached_config(content_id, value);
                 crate::plugin_host::services::app_meta::update_from_config(value);
             }
-            PickerList::Models => self.composer_ext.pickers.apply_cached_models(content_id, value),
+            PickerList::Models => {
+                self.composer_ext.pickers.apply_cached_models(content_id, value);
+                ensure_weilai_default_model(self);
+            }
             PickerList::Agents => self.composer_ext.pickers.apply_cached_agents(content_id, value),
             PickerList::Integrations => {}
         }
     }
 
-    fn finish_picker_batch(&mut self) { self.composer_ext.pickers.sync_model_groups(); }
+    fn finish_picker_batch(&mut self) {
+        self.composer_ext.pickers.sync_model_groups();
+        ensure_weilai_default_model(self);
+    }
     fn reveal_models(&mut self, keys: &[String]) { self.composer_ext.pickers.prefs.set_visibility(keys.iter().map(String::as_str), true); }
 
     fn apply_connected_model(&mut self, key: &str, variant: Option<&str>, scope: Option<&str>, tx: &mut Tx) {
@@ -189,7 +242,13 @@ impl ConnectHost for App {
 impl App {
     /// Opens the dialog on its list, or on `provider`'s sign-in. From Settings it signs in at the
     /// server's default location; from the composer, in the composer's folder.
-    pub fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx) { open(self, provider, from_settings, tx); }
+    pub fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx) {
+        if provider == Some("weilai-chat") {
+            self.open_weilai_auth(tx);
+            return;
+        }
+        open(self, provider, from_settings, tx);
+    }
     /// Opens `provider` at its accounts step when it has accounts (`DialogConnectProvider` `accounts: true`, `opencode#66848`).
     pub fn open_connect_accounts(&mut self, provider: &str, from_settings: bool, tx: &mut Tx) { open_accounts(self, provider, from_settings, tx); }
     /// Switches a provider's active credential from outside the Connect dialog (`opencode#66848`).

@@ -8,6 +8,7 @@ use opencode_i18n::t;
 
 mod toolbar;
 pub(super) mod touch;
+mod usage_strip;
 
 // ---------------------------------------------------------------------------------------------
 // Composer and status bar
@@ -135,7 +136,7 @@ pub(super) fn composer_dock_hash(
         crate::speech::listening(s),
         composer_surfaces_ver,
         (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
-        (session_chrome, is_child, (!is_child).then(|| selected_model_badge(s)), crate::go_limit::dock_stamp(s), pending_requests_stamp(s)),
+        (session_chrome, is_child, (!is_child).then(|| selected_model_badge(s)), crate::go_limit::dock_stamp(s), pending_requests_stamp(s), usage_strip::stamp(s)),
         (rune::Tracked::id(&s.composer), rune::Tracked::version(&s.composer), composer_launch_token(s)),
     );
     let mut h = std::hash::DefaultHasher::new();
@@ -201,6 +202,7 @@ pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash)
             .children(queue)
             .children(go_tray)
             .child(body)
+            .children((!missing).then(|| usage_strip::view(s, p)).flatten())
     })
 }
 

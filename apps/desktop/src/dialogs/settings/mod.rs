@@ -5,6 +5,7 @@ pub use opencode_feature_settings::*;
 mod feature;
 mod updater_fallback;
 mod stories;
+mod weilai_plugins;
 
 pub use feature::SettingsFeature;
 
@@ -123,6 +124,75 @@ fn trace_about_wordmark(now: f64, letters: &str) {
 
 pub(crate) static SETTINGS_SCREEN: opencode_kernel::Slot<SettingsScreen> = opencode_kernel::Slot::new();
 pub(crate) static SETTINGS_PAGES: opencode_kernel::Slot<pages::State> = opencode_kernel::Slot::new();
+static ORCHESTRATE_ROLES: opencode_kernel::Slot<pages::models_orchestrate::OrchestrateState> = opencode_kernel::Slot::new();
+
+impl App {
+    fn dispatch_orchestrate(&mut self, ev: pages::models_orchestrate::OrchestrateEvent) -> pages::models_orchestrate::OrchestrateEffect {
+        let mut state = self.kernel.slots.try_get(&ORCHESTRATE_ROLES).cloned().unwrap_or_default();
+        let (changed, effect) = pages::models_orchestrate::step(&mut state, ev);
+        if changed {
+            self.kernel.slots.insert(&ORCHESTRATE_ROLES, state);
+        }
+        effect
+    }
+
+    fn run_orchestrate_effect(&self, server: String, effect: pages::models_orchestrate::OrchestrateEffect) {
+        use pages::models_orchestrate::{OrchestrateEffect, OrchestrateEvent, parse_roles};
+        match effect {
+            OrchestrateEffect::None => {}
+            OrchestrateEffect::FetchConfig => {
+                self.job(move |srv| {
+                    let res = srv
+                        .write("POST", "/api/rpc/rune.weilai-chat/getOrchestrateConfig", Some(serde_json::json!({ "input": {} })))
+                        .ok()
+                        .and_then(|v| parse_roles(&v));
+                    Box::new(move |s: &mut App, tx: &mut Tx| {
+                        let ev = match res {
+                            Some(roles) => OrchestrateEvent::ConfigLoaded { server, roles },
+                            None => OrchestrateEvent::ConfigFailed { server },
+                        };
+                        let _ = s.dispatch_orchestrate(ev);
+                        tx.instant();
+                    }) as Apply
+                });
+            }
+            OrchestrateEffect::SaveRole { role, model_key } => {
+                self.job(move |srv| {
+                    let res = srv
+                        .write(
+                            "POST",
+                            "/api/rpc/rune.weilai-chat/setOrchestrateRole",
+                            Some(serde_json::json!({ "input": { "role": role, "modelKey": model_key } })),
+                        )
+                        .ok()
+                        .and_then(|v| {
+                            let ok = v.get("output").and_then(|o| o.get("ok")).and_then(serde_json::Value::as_bool).unwrap_or(true);
+                            ok.then(|| parse_roles(&v)).flatten()
+                        });
+                    Box::new(move |s: &mut App, tx: &mut Tx| {
+                        match res {
+                            Some(roles) => {
+                                let _ = s.dispatch_orchestrate(OrchestrateEvent::RoleSaved { server, roles });
+                                s.sync_catalogs(None);
+                            }
+                            None => {
+                                let next = s.dispatch_orchestrate(OrchestrateEvent::SaveFailed { server: server.clone() });
+                                s.run_orchestrate_effect(server, next);
+                            }
+                        }
+                        tx.instant();
+                    }) as Apply
+                });
+            }
+        }
+    }
+
+    fn ensure_orchestrate_roles_loaded(&mut self) {
+        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
+        let effect = self.dispatch_orchestrate(pages::models_orchestrate::OrchestrateEvent::EnsureLoaded { server: server.clone() });
+        self.run_orchestrate_effect(server, effect);
+    }
+}
 
 impl SettingsHost for App {
     crate::kernel::impl_app_field_methods!(settings => get: settings, mut: settings_mut -> Settings);
@@ -147,6 +217,8 @@ impl SettingsHost for App {
         fn set_terminal_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx);
         fn set_reduce_motion(&mut self, mode: ReduceMotion);
         fn set_text_renderer(&mut self, renderer: TextRenderer);
+        fn set_renderer(&mut self, renderer: Renderer);
+        fn active_renderer(&self) -> rune::RendererKind;
         fn integrations(&self, dir: Option<&str>) -> Option<&[std::sync::Arc<Integration>]>;
         fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx);
         fn sync_mcp(&mut self, dir: &str);
@@ -219,6 +291,33 @@ impl SettingsHost for App {
         }
     }
 
+    fn launch_renderer(&self) -> Renderer {
+        crate::appearance::launch_renderer()
+    }
+
+    fn renderer_override(&self) -> Option<RendererOverride> {
+        crate::appearance::renderer_override()
+    }
+
+    fn relaunch(&mut self, tx: &mut Tx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.persists() {
+                crate::status_toast::say(
+                    self,
+                    opencode_i18n::t!("rune.renderer.restartUnavailable.title"),
+                    opencode_i18n::t!("rune.renderer.restartUnavailable.description"),
+                );
+                return;
+            }
+            crate::storage::flush(opencode_storage::FlushReason::Close, true);
+            crate::background_notice::mark_relaunch();
+            tx.relaunch();
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = tx;
+    }
+
     fn play_sound(&mut self, id: &str) {
         crate::sounds::play(id);
     }
@@ -256,6 +355,60 @@ impl SettingsHost for App {
 
     fn set_model_visibility(&mut self, key: &str, visible: bool) {
         self.composer_ext.pickers.prefs.set_visibility([key], visible);
+    }
+
+    fn model_context_limit(&self, key: &str) -> (u64, bool) {
+        let custom = self.composer_ext.pickers.prefs.context_limit(key);
+        let effective = custom
+            .or_else(|| self.composer_ext.pickers.catalog_untracked().limits.get(key).copied())
+            .unwrap_or(0);
+        (effective, custom.is_some())
+    }
+
+    fn set_model_context_limit(&mut self, key: &str, limit: Option<u64>, tx: &mut Tx) {
+        self.composer_ext.pickers.prefs.set_context_limit(key, limit);
+        tx.instant();
+        if key.starts_with("weilai-chat") {
+            let key_owned = key.to_owned();
+            self.job(move |srv| {
+                let _ = srv.write(
+                    "POST",
+                    "/api/rpc/rune.weilai-chat/setContextLimit",
+                    Some(serde_json::json!({ "input": { "key": key_owned, "context": limit } })),
+                );
+                Box::new(|s: &mut App, _: &mut Tx| {
+                    s.sync_catalogs(None);
+                }) as crate::jobs::Apply
+            });
+        }
+    }
+
+    fn orchestrate_roles(&self) -> Vec<host::OrchestrateRole> {
+        let state = self.kernel.slots.try_get(&ORCHESTRATE_ROLES);
+        if let Some(srv) = self.live_server_ref()
+            && state.and_then(pages::models_orchestrate::OrchestrateState::server) != Some(srv.base.as_str())
+        {
+            self.later(Box::new(|s: &mut App, _: &mut Tx| s.ensure_orchestrate_roles_loaded()));
+        }
+        state.map_or_else(Vec::new, |s| s.roles().to_vec())
+    }
+
+    fn set_orchestrate_role(&mut self, role: &str, model_key: Option<String>, tx: &mut Tx) {
+        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
+        let model_key = model_key.filter(|k| !k.is_empty());
+        let effect = self.dispatch_orchestrate(pages::models_orchestrate::OrchestrateEvent::OptimisticSet {
+            server: server.clone(),
+            role: role.to_owned(),
+            model_key,
+        });
+        tx.instant();
+        self.run_orchestrate_effect(server, effect);
+    }
+
+    fn refresh_orchestrate_roles(&mut self) {
+        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
+        let effect = self.dispatch_orchestrate(pages::models_orchestrate::OrchestrateEvent::Refresh { server: server.clone() });
+        self.run_orchestrate_effect(server, effect);
     }
 
     fn mcp_row_trailing(&self, p: &Pal, dir: &str, server: &McpServer) -> El {
@@ -316,6 +469,26 @@ impl SettingsHost for App {
             crate::plugin_host::settings_page_key(self, page_id),
             crate::plugin_host::settings_page_title(self, page_id),
         )
+    }
+
+    fn weilai_plugins(&self) -> host::WeiLaiPluginsView {
+        weilai_plugins::view(self)
+    }
+
+    fn refresh_weilai_plugins(&mut self) {
+        weilai_plugins::refresh(self);
+    }
+
+    fn toggle_weilai_plugin(&mut self, id: &str, enabled: bool, tx: &mut Tx) {
+        weilai_plugins::toggle(self, id, enabled, tx);
+    }
+
+    fn install_weilai_plugin(&mut self, req: host::InstallPluginReq, tx: &mut Tx) {
+        weilai_plugins::install(self, req, tx);
+    }
+
+    fn delete_weilai_plugin(&mut self, id: &str, tx: &mut Tx) {
+        weilai_plugins::delete(self, id, tx);
     }
 
     fn commands_catalog(&self) -> Vec<CommandItem> {

@@ -2,7 +2,7 @@
 
 use opencode_kit::integration::MethodKind;
 
-use super::{CONSOLE, ClaudePhase, Dialog, Effect, Event, Provider, ReturnTo, Snapshot, Step, Transition, with_step, wrap};
+use super::{CONSOLE, WEILAI, ClaudePhase, Dialog, Effect, Event, ModelFetch, Provider, ReturnTo, Snapshot, Step, Transition, with_step, wrap};
 use crate::machine::{self as conn, Effect as ConnEffect, State as Conn};
 
 pub(super) fn models(d: &Dialog, p: &Provider, e: Event) -> Transition {
@@ -13,6 +13,12 @@ pub(super) fn models(d: &Dialog, p: &Provider, e: Event) -> Transition {
         }
         _ => (d.clone(), vec![]),
     }
+}
+
+pub(super) fn fetch_gateway_models(d: &Dialog, p: &Provider) -> Transition {
+    let attempt = d.attempt + 1;
+    let next = with_step(d, p, Step::GatewayModels(ModelFetch::Loading(attempt)));
+    (Dialog { attempt, ..next }, vec![Effect::FetchGatewayModels { session: d.session, attempt }])
 }
 
 /// Applies a sign-in transition to the step; a sign-in that completes moves the dialog on.
@@ -33,6 +39,10 @@ pub(super) fn connect_transition(d: &Dialog, p: &Provider, step: &Step, (next, e
         return (moved, out);
     }
     let notify = [out, vec![Effect::Connected(p.id.clone())]].concat();
+    if p.id == WEILAI {
+        let (dialog, effects) = fetch_gateway_models(&moved, p);
+        return (dialog, [notify, effects].concat());
+    }
     let back = if matches!(step, Step::Accounts { .. }) { ReturnTo::Picker } else { step.back() };
     if let Step::Claude { phase, .. } = step {
         // Each connect saves a new account, so the ones this check replaces go.

@@ -720,6 +720,7 @@ fn open_menu(
             menu = match line {
                 crate::session_menu::Line::Extra(i) => menu.item(i),
                 crate::session_menu::Line::Sub { id, title, menu: sub } => menu.submenu(id, title, sub),
+                crate::session_menu::Line::SubIcon { id, title, glyph, menu: sub } => menu.submenu_icon(id, title, glyph.0, sub),
                 crate::session_menu::Line::Sep => menu.separator(),
                 crate::session_menu::Line::Item(i) => menu.item(Item::new(i.id, i.title).enabled(i.enabled).danger(i.danger)),
             };

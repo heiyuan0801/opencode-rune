@@ -206,15 +206,15 @@ jobs:
       - name: Install NASM for the x86 video decoder
         if: matrix.arch == 'x64'
         run: brew install nasm
-      - name: Build OpenCode (Rune).app
+      - name: Build WeiLai.app
         run: |
           apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
           mkdir -p "$RUNNER_TEMP/app" "$RUNNER_TEMP/macos"
           apps/desktop/scripts/build-app.sh "$RUNNER_TEMP/app"
           if [ "${{ matrix.arch }}" = arm64 ]; then
-            OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$RUNNER_TEMP/app/OpenCode (Rune).app"
+            OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$RUNNER_TEMP/app/WeiLai.app"
           fi
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/app/OpenCode (Rune).app" "$RUNNER_TEMP/macos/OpenCode-Rune.app.zip"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/app/WeiLai.app" "$RUNNER_TEMP/macos/OpenCode-Rune.app.zip"
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -679,20 +679,20 @@ jobs:
           fi
           mkdir -p "$check/zst"
           zstd -dc "$tar_zst" | /usr/bin/tar -xf - -C "$check/zst"
-          apps/desktop/scripts/validate-app.sh "$check/dmg/OpenCode (Rune).app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
-          apps/desktop/scripts/validate-app.sh "$check/update/OpenCode (Rune).app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
-          apps/desktop/scripts/validate-app.sh "$check/zst/OpenCode (Rune).app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
-          xcrun stapler validate "$check/update/OpenCode (Rune).app"
-          xcrun stapler validate "$check/zst/OpenCode (Rune).app"
-          codesign --verify --deep --strict -R="$(cat apps/desktop/update-requirement.txt)" "$check/update/OpenCode (Rune).app"
-          codesign --verify --deep --strict -R="$(cat apps/desktop/update-requirement.txt)" "$check/zst/OpenCode (Rune).app"
-          spctl --assess --type execute --verbose=2 "$check/dmg/OpenCode (Rune).app"
-          spctl --assess --type execute --verbose=2 "$check/zst/OpenCode (Rune).app"
-          diff -qr "$check/dmg/OpenCode (Rune).app" "$check/update/OpenCode (Rune).app"
-          diff -qr "$check/dmg/OpenCode (Rune).app" "$check/zst/OpenCode (Rune).app"
-          OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$check/dmg/OpenCode (Rune).app"
+          apps/desktop/scripts/validate-app.sh "$check/dmg/WeiLai.app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
+          apps/desktop/scripts/validate-app.sh "$check/update/WeiLai.app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
+          apps/desktop/scripts/validate-app.sh "$check/zst/WeiLai.app" "$OPENCODE_RUNE_VERSION" "$OPENCODE_RUNE_BUILD_CHANNEL"
+          xcrun stapler validate "$check/update/WeiLai.app"
+          xcrun stapler validate "$check/zst/WeiLai.app"
+          codesign --verify --deep --strict -R="$(cat apps/desktop/update-requirement.txt)" "$check/update/WeiLai.app"
+          codesign --verify --deep --strict -R="$(cat apps/desktop/update-requirement.txt)" "$check/zst/WeiLai.app"
+          spctl --assess --type execute --verbose=2 "$check/dmg/WeiLai.app"
+          spctl --assess --type execute --verbose=2 "$check/zst/WeiLai.app"
+          diff -qr "$check/dmg/WeiLai.app" "$check/update/WeiLai.app"
+          diff -qr "$check/dmg/WeiLai.app" "$check/zst/WeiLai.app"
+          OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$check/dmg/WeiLai.app"
           hdiutil detach -quiet "$check/dmg" || hdiutil detach -force -quiet "$check/dmg"
-          codesign -dv "$check/zst/OpenCode (Rune).app" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer)' >> "$GITHUB_STEP_SUMMARY"
+          codesign -dv "$check/zst/WeiLai.app" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer)' >> "$GITHUB_STEP_SUMMARY"
 
   # The publisher every signed file carries must be the one the updater checks, read from the app.
   verify-windows:

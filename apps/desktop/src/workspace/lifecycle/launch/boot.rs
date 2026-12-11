@@ -64,6 +64,16 @@ pub fn warm_gpu_if_asked() {
     std::process::exit(code);
 }
 
+/// Linux: Electron's `AppImageUpdater` runs the new AppImage with `APPIMAGE_EXIT_AFTER_INSTALL`
+/// set after it installs an update, and expects it to integrate itself and exit at once. Nothing
+/// else of the app starts: no display, no instance claim, no server.
+#[cfg(target_os = "linux")]
+pub fn exit_after_appimage_install_if_asked() {
+    if std::env::var_os("APPIMAGE_EXIT_AFTER_INSTALL").is_some_and(|v| v == "true" || v == "1") {
+        std::process::exit(0);
+    }
+}
+
 /// Windows: the app does not keep its own install folder as its working folder.
 ///
 /// A process holds its working folder open, and so does every child that inherits it (the
@@ -131,13 +141,13 @@ pub fn unwind_check_if_asked() {
     std::process::exit(if caught && alone && dropped == 34 { 0 } else { 1 });
 }
 
-/// Window title (`"OpenCode (Rune)"` on `main`, `"OpenCode"` on stable, `"OpenCode (Rune) · <branch>"` on PR builds).
+/// The app window title, optionally overridden by the build.
 pub fn window_title() -> &'static str {
     // Stable and beta builds name themselves after their channel (`win_install::default_name`).
     #[cfg(not(target_arch = "wasm32"))]
     let fallback = win_install::default_name(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"));
     #[cfg(target_arch = "wasm32")]
-    let fallback = if matches!(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"), Some("stable")) { "OpenCode" } else { "OpenCode (Rune)" };
+    let fallback = "WeiLai";
     option_env!("OPENCODE_RUNE_WINDOW_TITLE").unwrap_or(fallback)
 }
 
@@ -509,7 +519,7 @@ pub(super) fn spawn_probe_waking(s: &App, beta_tabs: bool, fallback_fixture: boo
             if fallback {
                 Ready::default()
             } else {
-                let msg = start_err.unwrap_or_else(|| format!("No OpenCode server responded at {}", actual.base));
+                let msg = start_err.unwrap_or_else(|| format!("No WeiLai server responded at {}", actual.base));
                 Ready { server: Some(actual), first: Some(Err(msg)), ..Default::default() }
             }
         } else {

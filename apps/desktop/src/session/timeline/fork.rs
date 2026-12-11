@@ -114,6 +114,16 @@ impl App {
         fork_from(self, session, message_id, tx)
     }
 
+    pub fn fork_full(&mut self, session: &str, tx: &mut Tx) -> bool {
+        self.unpack_all_cold(session);
+        opencode_feature_history::fork::fork_target(
+            self,
+            session,
+            opencode_feature_history::fork::machine::Target::Full,
+            tx,
+        )
+    }
+
     pub fn open_fork_dialog(&mut self, tx: &mut Tx) -> bool {
         if let Some(id) = self.active_session_id().map(str::to_owned) {
             self.unpack_all_cold(&id);

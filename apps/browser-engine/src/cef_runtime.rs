@@ -378,14 +378,15 @@ wrap_app! {
             // The rest: services the full Chrome runtime brings that official's Electron does not
             // contain at all (READER-7's non-extension audit, `notes/review-rd274.md`), so ours is
             // off as theirs is: Safe Browsing lookups (N1), FedCM's delegation and multi-IdP
-            // extras (N2), password manager and account storage (N3), the Privacy Sandbox APIs and
-            // fenced frames (N6a), payments (N7), Translate and on-device language/model services
-            // (N11). FedCM itself stays: with its content setting blocked
-            // (`permissions::CHROME_SERVICE_SETTINGS`) a page gets `NetworkError` before any
-            // identity-provider fetch, as on official, where Electron has no FedCM delegate. The
-            // built-in AI APIs (`LanguageModel`, `Summarizer`, `Writer`, `Rewriter`, `Proofreader`):
-            // a page saw the first two; official has none.
-            const DISABLED_NET_FEATURES: [&str; 35] = [
+            // extras (N2), password manager and account storage (N3), the ad Privacy Sandbox APIs
+            // and fenced frames (N6a), payments (N7), Translate and on-device language/model
+            // services (N11). `PrivateStateTokens` stays enabled so anti-bot attestation
+            // (Cloudflare Turnstile / Privacy Pass) works in the in-app browser (#2430). FedCM
+            // itself stays: with its content setting blocked (`permissions::CHROME_SERVICE_SETTINGS`)
+            // a page gets `NetworkError` before any identity-provider fetch, as on official, where
+            // Electron has no FedCM delegate. The built-in AI APIs (`LanguageModel`, `Summarizer`,
+            // `Writer`, `Rewriter`, `Proofreader`): a page saw the first two; official has none.
+            const DISABLED_NET_FEATURES: [&str; 34] = [
                 "MediaRouter",
                 "DialMediaRouteProvider",
                 "CastMediaRouteProvider",
@@ -403,7 +404,6 @@ wrap_app! {
                 "AdInterestGroupAPI",
                 "ConversionMeasurement",
                 "SharedStorageAPI",
-                "PrivateStateTokens",
                 "WebPayments",
                 "ServiceWorkerPaymentApps",
                 "TranslationAPI",
@@ -433,6 +433,20 @@ wrap_app! {
                 if !features.contains(&feat) {
                     features.push(feat);
                 }
+            }
+            // CEF on Linux compiles out `ChromeMainDelegate::{PreSandboxStartup,ZygoteForked}`'s
+            // Crashpad + `SetFirstChanceExceptionHandler(v8::TryHandleWebAssemblyTrapPosix)` wiring
+            // (`patch/patches/chrome_runtime.patch`), while `ChromeContentRendererClientCef` still
+            // inherits `ContentRendererClient::SetUpWebAssemblyTrapHandler()`, which passes
+            // `use_v8_signal_handler = false` to `v8::V8::EnableWebAssemblyTrapHandler`. V8 then
+            // emits trap-based Wasm bounds checks without any `SIGSEGV` handler installed, so any
+            // out-of-bounds Wasm linear memory access (such as Rune's Wasm warm-up workers) kills
+            // `opencode-browser-engine-helper` with `SIGSEGV` instead of throwing a catchable trap
+            // (#3590). Disabling `WebAssemblyTrapHandler` on Linux falls back to V8's spec-compliant
+            // software bounds checks (Windows and macOS install V8's own trap handler directly).
+            #[cfg(target_os = "linux")]
+            if !features.contains(&"WebAssemblyTrapHandler") {
+                features.push("WebAssemblyTrapHandler");
             }
             let merged = features.join(",");
             cmd.append_switch_with_value(Some(&"disable-features".into()), Some(&merged.as_str().into()));

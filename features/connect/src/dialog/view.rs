@@ -17,7 +17,7 @@ pub enum Frame {
 pub fn frame(d: &Dialog) -> Frame {
     match d.provider.as_ref().map(|p| &p.step) {
         None => Frame::Picker,
-        Some(Step::Models) => Frame::Models,
+        Some(Step::Models | Step::GatewayModels(_)) => Frame::Models,
         Some(Step::Accounts { .. }) => Frame::Accounts,
         Some(_) => Frame::Provider,
     }
@@ -42,7 +42,7 @@ pub enum Body {
 pub fn body(d: &Dialog) -> Body {
     let Some(p) = &d.provider else { return Body::Picker };
     match &p.step {
-        Step::Models => Body::Models,
+        Step::Models | Step::GatewayModels(_) => Body::Models,
         Step::Accounts { action, connect } => {
             let busy = matches!(action, AccountAction::Activating { .. } | AccountAction::Removing { .. });
             let identity = p.accounts.identity.as_deref().filter(|id| !id.is_empty()).map(str::to_owned);

@@ -11,7 +11,7 @@ mod view;
 
 use self::accounts::account;
 use self::claude::claude;
-use self::connect::{connect_transition, models};
+use self::connect::{connect_transition, fetch_gateway_models, models};
 use crate::machine::{self as conn, Effect as ConnEffect, Event as ConnEvent, State as Conn};
 
 pub use self::claude::claude_checking;
@@ -20,6 +20,7 @@ pub use self::view::{Body, Frame, body, frame};
 /// The OpenCode Console account is the `opencode` integration.
 pub const CONSOLE: &str = "opencode";
 pub const CLAUDE: &str = "claude-agent";
+pub const WEILAI: &str = "weilai-chat";
 /// `claude` gets 30 s to start and 30 more to read each model's context size.
 pub const CLAUDE_CHECK_TIMEOUT_S: f64 = 65.0;
 
@@ -50,6 +51,19 @@ pub enum ClaudePhase {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ModelFetch {
+    Loading(u32),
+    Finished(ModelFetchResult),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelFetchResult {
+    Ready,
+    NeedsAuth,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Accounts { action: AccountAction, connect: Conn },
     Connect { back: ReturnTo, copied: Option<(String, bool)>, connect: Conn },
@@ -57,13 +71,18 @@ pub enum Step {
     /// A Console workspace with no models yet; `pending` when its providers hadn't loaded.
     NoModels { back: ReturnTo, pending: bool, connect: Conn },
     Models,
+    GatewayModels(ModelFetch),
 }
 
 impl Step {
+    pub fn is_models(&self) -> bool {
+        matches!(self, Self::Models | Self::GatewayModels(_))
+    }
+
     pub fn connect(&self) -> Option<&Conn> {
         match self {
             Self::Accounts { connect, .. } | Self::Connect { connect, .. } | Self::Claude { connect, .. } | Self::NoModels { connect, .. } => Some(connect),
-            Self::Models => None,
+            Self::Models | Self::GatewayModels(_) => None,
         }
     }
 
@@ -73,7 +92,7 @@ impl Step {
             Self::Connect { back, copied, .. } => Self::Connect { back, copied, connect: c },
             Self::Claude { back, phase, .. } => Self::Claude { back, phase, connect: c },
             Self::NoModels { back, pending, .. } => Self::NoModels { back, pending, connect: c },
-            Self::Models => Self::Models,
+            Self::Models | Self::GatewayModels(_) => self.clone(),
         }
     }
 
@@ -140,6 +159,8 @@ pub enum Event {
     ClaudeConfirmed { session: u32, check: u32, problem: bool, has_models: bool },
     LinkCopied { session: u32, attempt_id: String, copied: bool },
     ModelConfirmed(String),
+    FetchGatewayModels,
+    GatewayModelsFetched { session: u32, attempt: u32, result: ModelFetchResult },
     Navigate(BackTarget),
     Disposed,
 }
@@ -168,6 +189,7 @@ pub enum Effect {
     ClaudeReplace(Vec<String>),
     ClaudeTimer { session: u32, check: u32 },
     ClaudeConfirm { session: u32, check: u32 },
+    FetchGatewayModels { session: u32, attempt: u32 },
     /// Shows every model the connection offers in the model list.
     Reveal(String),
     Connected(String),
@@ -221,6 +243,19 @@ pub fn transition(d: &Dialog, event: Event) -> Transition {
         Event::Navigate(target) if Some(target) == back_target(d) => back(d, p),
         Event::Navigate(_) => same(vec![]),
         Event::AccountsSynced(accounts) => synced(d, p, accounts),
+        Event::FetchGatewayModels
+            if p.id == WEILAI && matches!(p.step,
+                Step::Accounts { action: AccountAction::Idle, .. }
+                | Step::GatewayModels(ModelFetch::Finished(_))) =>
+        {
+            fetch_gateway_models(d, p)
+        }
+        Event::GatewayModelsFetched { session, attempt, result }
+            if session == d.session && p.step == Step::GatewayModels(ModelFetch::Loading(attempt)) =>
+        {
+            let effects = (result == ModelFetchResult::Ready).then(|| Effect::Reveal(p.id.clone()));
+            (with_step(d, p, Step::GatewayModels(ModelFetch::Finished(result))), effects.into_iter().collect())
+        }
         Event::Input(e) => match p.step.connect() {
             Some(c) => connect_transition(d, p, &p.step, conn::transition(c, e), None),
             None => same(vec![]),
@@ -242,7 +277,8 @@ pub fn transition(d: &Dialog, event: Event) -> Transition {
         e => match &p.step {
             Step::Accounts { action, connect } => account(d, p, action, connect, e),
             Step::Claude { back, phase, connect } => claude(d, p, *back, phase, connect, e),
-            Step::Models => models(d, p, e),
+            Step::Models | Step::GatewayModels(ModelFetch::Finished(ModelFetchResult::Ready)) => models(d, p, e),
+            Step::GatewayModels(_) => same(vec![]),
             Step::Connect { back, connect, .. } => match e {
                 Event::LinkCopied { session, attempt_id, copied }
                     if session == d.session && conn::authorization(connect).is_some_and(|a| a.attempt == attempt_id) =>
@@ -293,7 +329,7 @@ pub fn back_target(d: &Dialog) -> Option<BackTarget> {
     let p = d.provider.as_ref()?;
     let picker = (!d.standalone).then_some(BackTarget::Picker);
     match &p.step {
-        Step::Models => None,
+        Step::Models | Step::GatewayModels(_) => None,
         Step::Accounts { .. } => picker,
         Step::NoModels { .. } => Some(BackTarget::Methods),
         Step::Claude { back, .. } => {

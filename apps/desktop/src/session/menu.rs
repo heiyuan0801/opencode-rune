@@ -135,7 +135,7 @@ impl SessionMenuHost for App {
     }
 
     fn open_popup(&mut self, menu: Menu, anchor: PopupAnchor, tx: &mut Tx, on_pick: MenuPick) {
-        crate::popup::open(self, menu, anchor, tx, move |s: &mut App, picked, tx| on_pick(s, picked, tx));
+        crate::popup::open_drawn(self, menu, anchor, tx, move |s: &mut App, picked, tx| on_pick(s, picked, tx));
     }
 
     fn popup_surface(&self, p: &Pal, menu: &Menu, active: Option<usize>) -> El {
@@ -245,12 +245,17 @@ impl SessionMenuHost for App {
 
     fn toggle_session_pin(&mut self, server: &ServerKey, id: &str) {
         let key = crate::view::sidebar::state::key(server.as_str(), id);
-        let recent = &mut self.project_state.recent;
-        if recent.pins.contains(&key) {
-            recent.unpin(&key);
-        } else {
-            recent.pin(key);
-        }
+        let now_pinned = {
+            let recent = &mut self.project_state.recent;
+            if recent.pins.contains(&key) {
+                recent.unpin(&key);
+                false
+            } else {
+                recent.pin(key);
+                true
+            }
+        };
+        crate::session::menu_actions::reorder_pinned_tab(self, server, id, now_pinned);
     }
 
     fn archive_session(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
@@ -259,6 +264,43 @@ impl SessionMenuHost for App {
 
     fn unarchive_session(&mut self, server: &ServerKey, id: &str) {
         crate::servers::runtime::with_server(self, server, |s| App::unarchive_session(s, id));
+    }
+
+    fn open_session_in_new_window(&mut self, server: &ServerKey, id: &str, _tx: &mut Tx) {
+        crate::session::menu_actions::open_in_new_window(self, server, id);
+    }
+
+    fn project_menu(&self, server: &ServerKey, id: &str) -> Option<Menu> {
+        crate::session::menu_actions::project_menu(self, server, id)
+    }
+
+    fn run_project_menu(&mut self, server: &ServerKey, id: &str, menu_id: &str, tx: &mut Tx) -> bool {
+        let _ = id;
+        crate::session::menu_actions::run_project_menu(self, server, menu_id, tx)
+    }
+
+    fn section_menu(&self, server: &ServerKey, id: &str, uid: Option<&str>) -> Option<Menu> {
+        crate::session::menu_actions::section_menu(self, server, id, uid)
+    }
+
+    fn run_section_menu(&mut self, server: &ServerKey, id: &str, uid: Option<&str>, menu_id: &str, tx: &mut Tx) -> bool {
+        crate::session::menu_actions::run_section_menu(self, server, id, uid, menu_id, tx)
+    }
+
+    fn fork_session_latest(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        crate::session::menu_actions::fork_latest(self, server, id, tx);
+    }
+
+    fn fork_session_pick(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        crate::session::menu_actions::fork_pick(self, server, id, tx);
+    }
+
+    fn share_session(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        crate::session::menu_actions::share_session(self, server, id, tx);
+    }
+
+    fn is_session_archived(&self, server: &ServerKey, id: &str) -> bool {
+        crate::session::menu_actions::is_archived(self, server, id)
     }
 
     fn on_sessions_hidden(&mut self, server: &ServerKey, ids: &[String]) {

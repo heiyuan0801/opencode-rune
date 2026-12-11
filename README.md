@@ -1,17 +1,11 @@
 <p align="center">
-  <a href="https://opencode.ai">
-    <picture>
-      <source srcset="https://opencode.ai/brand/files/opencode-wordmark-transparent-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset="https://opencode.ai/brand/files/opencode-wordmark-transparent-light.svg" media="(prefers-color-scheme: light)">
-      <img src="https://opencode.ai/brand/files/opencode-wordmark-transparent-light.svg" alt="OpenCode" height="44">
-    </picture>
-  </a>
+  <img src="apps/desktop/assets/icon/art-512.png" alt="WeiLai" width="96">
 </p>
 
-<h3 align="center">OpenCode (Rune)</h3>
+<h3 align="center">WeiLai</h3>
 
 <p align="center">
-  OpenCode Desktop, rewritten from scratch in Rust on <a href="https://github.com/anomalyco/rune">Rune</a>.<br>
+  A desktop client based on OpenCode (Rune), built in Rust on <a href="https://github.com/anomalyco/rune">Rune</a>.<br>
   10–100× faster and lighter. Native on macOS, Windows, and Linux — and the same app in the browser over WebGPU.
 </p>
 
@@ -29,7 +23,7 @@
   </picture>
 </p>
 
-## Try the `dev` build
+## Try the upstream `dev` build
 
 No Electron, no DOM, no Chromium at startup. Download the latest `dev` build:
 
@@ -80,10 +74,24 @@ To scaffold a new Psychoscript JS plugin (`plugins/<id>/`) or decoupled Rust fea
 | Target | Command |
 | --- | --- |
 | **Standalone `session-view` playground** (no server) | `cargo run -p session-view --example read_only` |
-| **Local macOS `.app`** (`~/Applications/OpenCode (Rune).app`) | `apps/desktop/scripts/dev.sh` (or `--release`) |
+| **Local macOS `.app`** (`~/Applications/WeiLai.app`) | `apps/desktop/scripts/dev.sh` (or `--release`) |
 | **Browser `wasm32`/WebGPU** (`apps/web`) | `pwsh scripts/web.ps1` |
 
 > **Release builds:** `--profile release` is what ships — fat LTO, one codegen unit, plus the PGO profiles in `apps/desktop/pgo/` via `pwsh apps/desktop/scripts/release.ps1` (Windows x64) and `apps/desktop/scripts/build-app.sh` (Apple Silicon macOS). A plain `cargo build --release` omits the PGO profile and takes 25–60 minutes and ~10 GB RAM for one `rustc`. Use `--profile release-quick` or `--profile release-thin` for fast optimized iteration ([docs/fast-builds.md](docs/fast-builds.md)).
+
+### Install WeiLai on Windows
+
+Run the Windows setup. Select **Change folder…** to choose or create an installation folder, then select **Install**. **Create a desktop shortcut** is selected by default and adds a `WeiLai` shortcut pointing to the installed app. A fresh install uses `%LOCALAPPDATA%\Programs\WeiLai` by default for the dev build.
+
+### Connect WeiLai.Chat
+
+The [WeiLai.Chat server plugin](.opencode/plugins/weilai-chat.ts) loads in this workspace with OpenCode v2.5.1. In Rune, select **Connect provider → WeiLai.Chat → Sign in to WeiLai.Chat** while connected to the local OpenCode server. The browser opens a temporary local sign-in page for your account email, password and optional two-step code. The login exchanges those details over HTTPS with WeiLai.Chat. OpenCode saves the account tokens as a provider credential. For accounts using third-party sign-in, the **WeiLai.Chat API Key** option lets you sign in on the website and paste a gateway key instead.
+
+After account sign-in, WeiLai lists the models of the groups that have an active, individually assigned API key. Manage keys on [WeiLai.Chat](https://weilai.chat/keys), then choose **Refresh models** in the connection dialog. Select a group and model in the bottom picker. The chosen group determines which key the server sends to WeiLai.Chat.
+
+Select **orchestrate** in the agent picker to delegate frontend development, backend development, code research, and independent review through OpenCode's built-in subagents. In **Settings → Models → Multi-model orchestration**, choose a model for each role or restore automatic selection. Automatic selection uses the available coding models from the connected WeiLai.Chat groups or API key and supports accounts with a single model.
+
+To use the provider across projects, copy `weilai-chat.ts` into the `plugins/` folder of the OpenCode config directory reported by `opencode debug paths`, on the machine running the OpenCode server. Model requests use OpenAI-compatible chat completions at `https://weilai.chat/v1`.
 
 ## Architecture
 

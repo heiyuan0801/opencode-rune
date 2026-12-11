@@ -496,6 +496,12 @@ impl Menu {
         self
     }
 
+    /// Maximum height before the menu scrolls vertically.
+    pub fn max_height(mut self, h: f32) -> Menu {
+        self.max_h = h;
+        self
+    }
+
     /// As wide as its widest row (`menu-v2`'s `w-max`), its entries added, and at least its
     /// [`Menu::min_width`].
     pub fn hug(mut self) -> Menu {
