@@ -25,6 +25,8 @@ fn legacy(name: &str, digest: &str) -> bool {
             "e6fa509aeb288deb97eb1bd696bdf8beefa82857c7196c165392dc48ff03903c",
         ],
         "weilai-chat.ts" => &[
+            // The initial Codex catalog hotfix (584fe41d7) predates its bundled receipt.
+            "c8e442e5692a3b4189defe646b9365815f35d9b420828aaa09c01d55e5463f62",
             "3f9281f6da4974ac5867edd7b780aa09a8c6ddfb385dc7c0e707135ba4a9e9c1",
             "9db36ad316d34dddf370897e7a68b927ef20feec92527bafcf41b445b49319d0",
             "3ab63037886f3055044296c68706c0f60611432b60327b932e8e69c72e769906",

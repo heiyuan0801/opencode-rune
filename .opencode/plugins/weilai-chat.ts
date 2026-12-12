@@ -550,16 +550,28 @@ async function accountRequest<T>(path: string, signal: AbortSignal, options: Req
     redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
   })
-  const body = await response.json().catch(() => undefined) as { code?: number; data?: T } | undefined
+  const body = await response.json().catch(() => undefined) as { code?: number; reason?: string; data?: T } | undefined
   // Never forward a response body that could echo a password, OTP or token.
   if (!response.ok || !body || body.code !== 0 || body.data == null) {
     const status = response.ok ? body?.code : response.status
     const unauthorized = status === 401 || status === 403
     if (status === 429) throw new AccountError(false, "请求过于频繁，请稍后重试")
+    if (path === "/auth/login") {
+      switch (body?.reason) {
+        case "TURNSTILE_VERIFICATION_FAILED":
+        case "TENCENT_CAPTCHA_VERIFICATION_FAILED":
+        case "ALIYUN_CAPTCHA_VERIFICATION_FAILED":
+          throw new AccountError(false, "网站要求人机验证，请改用 API Key 登录或联系站点管理员")
+        case "INVALID_CREDENTIALS":
+          throw new AccountError(true, "邮箱或密码错误，请检查后重试")
+        case "INVALID_EMAIL":
+          throw new AccountError(false, "请检查邮箱格式")
+      }
+      if (unauthorized) throw new AccountError(true, "登录未获授权，请检查邮箱、密码和账号状态")
+    }
     if (path === "/auth/login/2fa" && (unauthorized || status === 400)) {
       throw new AccountError(true, "两步验证码无效或已过期，请输入新的 6 位动态验证码")
     }
-    if (path === "/auth/login" && unauthorized) throw new AccountError(true, "登录未获授权，请检查邮箱、密码和账号状态")
     throw new AccountError(unauthorized, response.ok ? "WeiLai.Chat 返回了无效响应" : `WeiLai.Chat 请求失败 (HTTP ${response.status})`)
   }
   return body.data
@@ -706,7 +718,8 @@ function accountPost(signal: AbortSignal, path: string, data: Record<string, str
   })
 }
 
-async function directLogin(signal: AbortSignal, email: string, password: string, totp: string) {
+async function emailCredential(signal: AbortSignal, email: string, password: string, totp: string) {
+  if (!/^[^@\s]+@[^@\s]+$/.test(email)) throw new AccountError(false, "请检查邮箱格式")
   let result = await accountPost(signal, "/auth/login", { email, password })
   if (result.requires_2fa) {
     if (!result.temp_token || !/^\d{6}$/.test(totp)) {
@@ -714,12 +727,29 @@ async function directLogin(signal: AbortSignal, email: string, password: string,
     }
     result = await accountPost(signal, "/auth/login/2fa", { temp_token: result.temp_token, totp_code: totp })
   }
-  const cred = credentials(result, email)
+  return credentials(result, email)
+}
+
+function loginFailure(error: unknown) {
+  // AccountError messages are local constants. Never return a raw response, fetch error or form answer.
+  if (error instanceof AccountError) return error.message
+  if (error instanceof Error && error.name === "TimeoutError") return "连接 WeiLai.Chat 超时，请重试"
+  return "无法连接到 WeiLai.Chat，请检查网络后重试"
+}
+
+async function directLogin(signal: AbortSignal, email: string, password: string, totp: string) {
+  const callback = emailCredential(signal, email, password, totp).catch((error) => {
+    throw new Error(loginFailure(error))
+  })
+  // Older desktops start their short polling window as soon as authorize returns.
+  // Settle first, but report login failures via the attempt (packages/core/src/integration.ts).
+  // Throwing from authorize turns all provider errors into the same local HTTP 400.
+  await callback.catch(() => {})
   return {
     mode: "auto" as const,
     url: origin,
-    instructions: "已登录 WeiLai.Chat",
-    callback: Promise.resolve(cred),
+    instructions: "请返回 WeiLai 查看登录结果",
+    callback,
   }
 }
 
@@ -764,17 +794,14 @@ async function browserLogin(signal: AbortSignal) {
       const email = fields.get("email")?.trim() ?? ""
       const password = fields.get("password") ?? ""
       const totp = fields.get("totp") ?? ""
-      let result = await accountPost(signal, "/auth/login", { email, password })
-      if (result.requires_2fa) {
-        if (!result.temp_token || !/^\d{6}$/.test(totp)) return send(400, "<p>请输入当前两步验证码。</p>" + form)
-        result = await accountPost(signal, "/auth/login/2fa", { temp_token: result.temp_token, totp_code: totp })
-      }
+      const credential = await emailCredential(signal, email, password, totp)
       if (signal.aborted || Date.now() >= expiresAt) return send(410, "<p>登录已过期，请返回应用重试。</p>")
-      session.resolve(credentials(result, email))
+      session.resolve(credential)
       send(200, "<h1>登录成功</h1><p>返回 WeiLai 选择分组和模型。</p>")
       server.close()
-    } catch {
-      send(401, "<p>登录失败。请检查邮箱、密码和验证码。第三方账号可在网站登录后使用 API Key 连接。</p>" + form)
+    } catch (error) {
+      const message = loginFailure(error).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+      send(error instanceof AccountError && error.unauthorized ? 401 : 400, "<p>" + message + "</p>" + form)
     } finally {
       submitting = false
     }

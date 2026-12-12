@@ -323,16 +323,24 @@ pub(crate) fn active_account(s: &App) -> Option<AccountInfo> {
 
 fn friendly_error(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
+    if raw.contains("人机验证") || lower.contains("turnstile_verification_failed") || lower.contains("captcha_verification_failed") {
+        return "网站要求人机验证，请改用 API Key 登录或联系站点管理员".into();
+    }
+    if raw.contains("邮箱格式") || lower.contains("invalid_email") {
+        return "请检查邮箱格式".into();
+    }
     if raw.contains("两步验证") || lower.contains("2fa") || lower.contains("totp") {
         return "请填写当前有效的 6 位两步验证码".into();
     }
     if raw.contains("过于频繁") || lower.contains("429") {
         return "请求过于频繁，请稍后重试".into();
     }
-    if lower.contains("invalid email or password") || lower.contains("invalid credentials") {
+    if raw.contains("邮箱或密码错误") || lower.contains("invalid email or password") || lower.contains("invalid credentials")
+        || lower.contains("invalid_credentials") {
         return "邮箱或密码错误，请检查后重试".into();
     }
-    if lower.contains("connection refused") || lower.contains("failed to connect") || lower.contains("timed out") || lower.contains("timeout") {
+    if raw.contains("超时") || raw.contains("无法连接") || lower.contains("connection refused")
+        || lower.contains("failed to connect") || lower.contains("timed out") || lower.contains("timeout") {
         return "无法连接到 WeiLai.Chat 或本地服务，请检查网络后重试".into();
     }
     if lower.contains("not found") && lower.contains("weilai-chat") {
@@ -374,15 +382,21 @@ fn refresh_weilai(srv: &Server, dir: Option<&str>, prefix: &str) -> Result<Catal
 fn run_password_login(srv: &Server, dir: Option<&str>, email: &str, password: &str, totp: &str) -> Result<Catalog, String> {
     let answer = json!({ "email": email, "password": password, "totp": totp });
     let auth = srv.oauth_connect(PROVIDER_ID, dir, ACCOUNT_METHOD, Some(&answer)).map_err(|e| friendly_error(&e))?;
-    for _ in 0..40 {
+    // Only a completed attempt means the credential was saved. Follow the
+    // terminal status like packages/app/src/providers/connect/controller.ts.
+    for _ in 0..50 {
         match srv.oauth_status(PROVIDER_ID, &auth.attempt, dir) {
             Ok(AttemptStatus::Complete) => return refresh_weilai(srv, dir, "账号已登录，"),
             Ok(AttemptStatus::Failed(msg)) => return Err(friendly_error(&msg)),
             Ok(AttemptStatus::Expired) => return Err("登录已过期，请重试".into()),
-            Ok(AttemptStatus::Pending(_)) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(friendly_error(&e)),
+            Ok(AttemptStatus::Pending(_)) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                drop(srv.oauth_cancel(PROVIDER_ID, &auth.attempt, dir));
+                return Err(friendly_error(&e));
+            }
         }
     }
+    drop(srv.oauth_cancel(PROVIDER_ID, &auth.attempt, dir));
     Err("等待登录确认超时，请重试".into())
 }
 
