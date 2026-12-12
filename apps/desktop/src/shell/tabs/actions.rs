@@ -610,14 +610,14 @@ impl App {
         self.tabs.iter().map(Tab::summary).collect()
     }
 
-    /// The tab the open page belongs to, if any (its `Tab::uid`): a draft's, or the root
-    /// session's on the page's server.
+    /// An explicitly open child tab owns its page even after its parent loads. A child
+    /// without a tab still belongs to its root on the same server.
     pub(crate) fn current_tab(&self) -> Option<String> {
         match &*self.route {
             Route::Draft(id) => self.tabs.iter().find(|t| t.id == *id).map(Tab::uid),
             Route::Session { id, server } => {
-                let root = self.root_of(id);
-                self.tabs.iter().find(|t| t.id == root && !t.is_draft() && t.server == *server).map(Tab::uid)
+                let tab = |sid: &str| self.tabs.iter().find(|t| !t.is_draft() && t.is(server, sid));
+                tab(id).or_else(|| tab(self.root_of(id))).map(Tab::uid)
             }
             Route::Home | Route::Automations | Route::ImageGen => None,
         }
@@ -705,6 +705,13 @@ impl App {
         let Route::Session { id, server } = &*self.route else { return self.current_tab() };
         if self.settings_open() || matches!(surface, NavSurface::Narrow | NavSurface::TabGroups | NavSurface::Sections | NavSurface::PlainTabs) {
             return self.current_tab();
+        }
+        // These layouts include pins even when no matching tab exists. Prefer an open
+        // tab for stepping, then fall through to the family key for a pin-only route.
+        if matches!(surface, NavSurface::ConsolidatedTabs | NavSurface::ConsolidatedSections | NavSurface::NewNavTabs)
+            && let Some(uid) = self.current_tab()
+        {
+            return Some(uid);
         }
         let target = match surface {
             NavSurface::Customize => {

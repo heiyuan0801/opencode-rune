@@ -455,15 +455,18 @@ pub(crate) fn try_open_project_dir(host: &mut dyn ProjectsHost, raw_dir: &str, s
     if dir.is_empty() {
         return false;
     }
-    host.set_draft_dir(dir.clone());
+    // Project registration may run from Home, Settings or startup while an unrelated
+    // draft is visible. Only an explicit location pick may retarget that draft.
     if host.is_live() && !host.is_stage() {
-        if host.write_server(Write::OpenProject { directory: dir, start_session }) {
+        if host.write_server(Write::OpenProject { directory: dir.clone(), start_session }) {
+            host.set_default_dir(dir);
             host.set_status("Opening project…".into());
             return true;
         }
         return false;
     }
     tx.instant();
+    host.set_default_dir(dir.clone());
     let id = ensure_local_project(host, &dir, None);
     let resolved = host.project(&id).map_or_else(|| dir.clone(), |p| p.directory.clone());
     touch_project(host, &id);
@@ -503,8 +506,9 @@ pub fn apply_project_opened(
     } else {
         ensure_local_project(host, if root == "/" { &dir } else { &root }, Some(&location.project_id))
     };
-    if !dir.is_empty() {
-        host.set_draft_dir(dir.clone());
+    // A later pick may have won while the server was resolving this directory.
+    if !dir.is_empty() && path::same(path::trim(host.default_dir()), path::trim(requested)) {
+        host.set_default_dir(dir.clone());
     }
     let resolved = host
         .project(&project_id)
