@@ -1,8 +1,10 @@
-import { randomBytes } from "node:crypto"
+// WeiLai bundled: weilai-plugins.ts
+import { createHash, randomBytes } from "node:crypto"
 import {
   closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync,
   readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs"
+import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { Plugin, Rpc } from "@opencode/plugin"
@@ -10,11 +12,32 @@ import { Plugin, Rpc } from "@opencode/plugin"
 type Scope = "global" | "project"
 type Template = "tool" | "hook" | "rpc"
 const builtins = new Map([
-  ["weilai-chat.ts", { name: "WeiLai.Chat", description: "账号连接与模型发现", core: true }],
-  ["custom-openai.ts", { name: "自定义 OpenAI 兼容", description: "自定义地址、Key 与模型", core: true }],
-  ["weilai-team.ts", { name: "多 Worker 协作", description: "多 Worker 协作与回报", core: false }],
-  ["weilai-plugins.ts", { name: "插件管理", description: "插件安装与启停管理", core: true }],
+  ["weilai-chat.ts", { id: "rune.provider.weilai-chat", rpc: "modelRPC", name: "WeiLai.Chat", description: "账号连接与模型发现", core: true }],
+  ["custom-openai.ts", { id: "custom-openai", rpc: "customRPC", name: "自定义 OpenAI 兼容", description: "自定义地址、Key 与模型", core: true }],
+  ["weilai-team.ts", { id: "rune.weilai-team", rpc: "teamRPC", name: "多 Worker 协作", description: "多 Worker 协作与回报", core: false }],
+  ["weilai-plugins.ts", { id: "rune.weilai-plugins", rpc: "pluginRPC", name: "插件管理", description: "插件安装与启停管理", core: true }],
 ])
+
+const previous: Record<string, string[]> = {
+  "custom-openai.ts": [
+    "fa5b2e81a3e8d71e20695ce87398cb1b255e98f3a7db06c1ebf936b92852f42d",
+    "e6fa509aeb288deb97eb1bd696bdf8beefa82857c7196c165392dc48ff03903c"
+  ],
+  "weilai-chat.ts": [
+    "3f9281f6da4974ac5867edd7b780aa09a8c6ddfb385dc7c0e707135ba4a9e9c1",
+    "9db36ad316d34dddf370897e7a68b927ef20feec92527bafcf41b445b49319d0",
+    "3ab63037886f3055044296c68706c0f60611432b60327b932e8e69c72e769906",
+    "4edd17cc78539d2134affe7396a4411ad5b20be9004b921dee9ce171b3ad02a2"
+  ],
+  "weilai-plugins.ts": [
+    "1c54ae1da9a90c95db8a77e0c19c7aeb980d22cc615013fa5975027e6e24ad71",
+    "00d2b7a85dafc1331d3c521b9aeb9af1d152f656453e67b59506fdf0ea08ed45",
+    "26306af364c52783ca4a2498bf2aa44874c4b0eef3ba8944ca692ad5b7fdec13"
+  ],
+  "weilai-team.ts": [
+    "2034591983b03aae453f03f68bf42cb48e671e14bc30f3b3e66acbee2889fec5"
+  ]
+}
 
 const string = { type: "string" } as const
 const nullableString = { type: ["string", "null"] } as const
@@ -70,6 +93,45 @@ function pluginFilename(name: string) {
   return /^[a-z0-9_][a-z0-9_.-]*\.(?:js|ts)$/i.test(name) && !name.includes("..") && !name.endsWith(".d.ts")
 }
 
+function bundledName(filename: string) {
+  const name = filename.toLowerCase()
+  return name === "rune.weilai-plugins.ts" ? "weilai-plugins.ts" : name
+}
+
+function sourceInfo(path: string, filename: string, scope: Scope) {
+  const name = bundledName(filename)
+  const builtin = builtins.get(name)
+  if (!builtin || lstatSync(path).size > 2 * 1024 * 1024) return
+  const source = readRegularFile(path, 2 * 1024 * 1024).replaceAll("\r\n", "\n")
+  const digest = createHash("sha256").update(source).digest("hex")
+  if (previous[name]?.includes(digest)) return builtin
+  if (scope === "global") {
+    // bundled.rs records the installed filename (including the manager alias), without .disabled.
+    const receipts = join(configDir(), ".weilai-bundled")
+    if (lstatSync(receipts, { throwIfNoEntry: false })?.isDirectory()
+      && lstatSync(join(receipts, filename + "." + digest), { throwIfNoEntry: false })?.isFile()) return builtin
+  }
+  // Project sources and manually copied plugins have no install receipt. A user
+  // can keep the banner while replacing the actual plugin and its RPC.
+  if (source.startsWith("// WeiLai bundled: " + name + "\n")
+    && source.includes('Plugin.define({\n  id: "' + builtin.id + '",')
+    && source.includes("\n    await ctx.rpc.register(" + builtin.rpc + ",")) return builtin
+}
+
+// The server scans both {global,project}/plugins (packages/core/src/config/plugin/source.ts).
+// Only the global copy owns this RPC when both managed entries exist. User files never count.
+function globalManagerLoaded() {
+  for (const name of ["weilai-plugins.ts", "rune.weilai-plugins.ts"]) {
+    try {
+      const global = join(configDir(), "plugins", name)
+      if (exists(global) && sourceInfo(global, name, "global")) {
+        return realpathSync(global) !== realpathSync(fileURLToPath(import.meta.url))
+      }
+    } catch { /* An unavailable user entry must not hide the other manager alias. */ }
+  }
+  return false
+}
+
 function installFilename(name: string) {
   const base = name.trim()
   if (!base) throw new Error("请输入插件文件名")
@@ -79,7 +141,7 @@ function installFilename(name: string) {
   if (!pluginFilename(filename) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(filename)) {
     throw new Error("插件文件名无效")
   }
-  if (builtins.has(filename.toLowerCase())) throw new Error("该文件名由内置插件保留")
+  if (builtins.has(bundledName(filename))) throw new Error("该文件名由内置插件保留")
   return filename
 }
 
@@ -167,7 +229,7 @@ function scan(directory?: string | null) {
       try {
         const stat = lstatSync(path)
         if (!stat.isFile()) continue
-        const builtin = builtins.get(filename.toLowerCase())
+        const builtin = sourceInfo(path, filename, scope)
         const header = readRegularFile(path, 4096, true)
         const name = /(?:^\s*\/\/\s*Name:|@name\s+)([^\r\n*]+)/im.exec(header)?.[1]?.trim()
         const description = /(?:^\s*\/\/\s*Description:|@description\s+)([^\r\n*]+)/im.exec(header)?.[1]?.trim()
@@ -175,7 +237,9 @@ function scan(directory?: string | null) {
           id: scope + ":" + filename, filename, scope, enabled, path,
           builtin: builtin !== undefined, core: builtin?.core ?? false,
           name: name || builtin?.name || filename.replace(/\.(?:js|ts)$/i, ""),
-          description: description || builtin?.description || "",
+          description: !builtin && builtins.has(bundledName(filename))
+            ? ["与内置插件同名，已保留用户文件", description].filter(Boolean).join(" · ")
+            : description || builtin?.description || "",
           sizeBytes: stat.size, updatedAt: stat.mtimeMs,
         })
       } catch { /* A file may disappear or become unavailable while scanning. */ }
@@ -282,7 +346,10 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "插件操作失败"
 }
 
-export default Plugin.define({
+export default globalManagerLoaded() ? Plugin.define({
+  id: "rune.weilai-plugins.project",
+  async setup() {},
+}) : Plugin.define({
   id: "rune.weilai-plugins",
   async setup(ctx) {
     const mutate = (directory: string | null | undefined, operation: () => boolean) => {
@@ -301,7 +368,7 @@ export default Plugin.define({
         return mutate(directory, () => {
           const item = selectPlugin(id, directory)
           if (!enabled && item.core) {
-            throw new Error(item.filename.toLowerCase() === "weilai-plugins.ts" ? "核心插件管理器不可禁用" : "核心插件不可禁用")
+            throw new Error(bundledName(item.filename) === "weilai-plugins.ts" ? "核心插件管理器不可禁用" : "核心插件不可禁用")
           }
           if (item.enabled === enabled) return false
           const target = join(dirname(item.path), item.filename + (enabled ? "" : ".disabled"))

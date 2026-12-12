@@ -2,6 +2,8 @@
 
 pub use opencode_feature_inbox::queue::*;
 
+mod scope;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod story;
 
@@ -18,11 +20,45 @@ use rune::{KeyEvent, TextEdit, Tx};
 
 use crate::{App, Route, Source};
 
-pub(crate) static QUEUE_OPS: Slot<HashMap<String, machine::Queue>> = Slot::new();
-static QUEUE_DRAG: Slot<drag::Drag> = Slot::new();
-static QUEUE_RUNS: Slot<run::Runs> = Slot::new();
+pub(crate) static QUEUE_OPS: Slot<scope::Scoped<HashMap<String, machine::Queue>>> = Slot::new();
+static QUEUE_DRAG: Slot<scope::Scoped<drag::Drag>> = Slot::new();
+static QUEUE_RUNS: Slot<scope::Scoped<run::Runs>> = Slot::new();
+
+fn park(s: &mut App, key: String, draft: machine::Draft) {
+    let mode = if draft.shell {
+        session_view::composer::mode::Mode::Shell
+    } else {
+        session_view::composer::mode::Mode::Normal
+    };
+    s.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(key.clone(), mode);
+    let parked = crate::restore::Parked::from_parts(
+        draft.entry.pills,
+        Some(draft.caret.min(draft.entry.text.len())),
+        draft.files,
+        draft.paths,
+        draft.context,
+        draft.quotes,
+    );
+    s.park_draft(key, draft.entry.text, parked);
+}
 
 impl QueueHost for App {
+    fn mark_queue_editor(&mut self, session: &str, shown: bool) {
+        scope::mark(self, session, shown);
+    }
+
+    fn queue_origin(&self, session: &str) -> QueueOrigin {
+        scope::origin(self, session)
+    }
+
+    fn preserve_queue_copy(&mut self, origin: QueueOrigin, draft: machine::Draft) {
+        scope::recover(self, origin, draft);
+    }
+
+    fn allow_queue_change(&mut self, session: &str, id: &str, edit: Option<bool>) -> bool {
+        self.review_queue(session, id, edit)
+    }
+
     fn inboxes(&self) -> &HashMap<String, Inbox> {
         &self.inboxes
     }
@@ -40,27 +76,27 @@ impl QueueHost for App {
     }
 
     fn queue_ops(&self) -> &HashMap<String, machine::Queue> {
-        self.kernel.slots.get(&QUEUE_OPS)
+        self.kernel.slots.get::<scope::Scoped<_>>(&QUEUE_OPS)
     }
 
     fn queue_ops_mut(&mut self) -> &mut HashMap<String, machine::Queue> {
-        self.kernel.slots.get_mut(&QUEUE_OPS)
+        self.kernel.slots.get_mut::<scope::Scoped<_>>(&QUEUE_OPS)
     }
 
     fn queue_drag(&self) -> &drag::Drag {
-        self.kernel.slots.get(&QUEUE_DRAG)
+        self.kernel.slots.get::<scope::Scoped<_>>(&QUEUE_DRAG)
     }
 
     fn queue_drag_mut(&mut self) -> &mut drag::Drag {
-        self.kernel.slots.get_mut(&QUEUE_DRAG)
+        self.kernel.slots.get_mut::<scope::Scoped<_>>(&QUEUE_DRAG)
     }
 
     fn queue_runs(&self) -> &run::Runs {
-        self.kernel.slots.get(&QUEUE_RUNS)
+        self.kernel.slots.get::<scope::Scoped<_>>(&QUEUE_RUNS)
     }
 
     fn queue_runs_mut(&mut self) -> &mut run::Runs {
-        self.kernel.slots.get_mut(&QUEUE_RUNS)
+        self.kernel.slots.get_mut::<scope::Scoped<_>>(&QUEUE_RUNS)
     }
 
     fn is_fixture(&self) -> bool {
@@ -179,26 +215,15 @@ impl QueueHost for App {
     }
 
     fn composer_holds_session(&self, session: &str) -> bool {
-        crate::restore::composer_holds(self, session)
+        scope::visible(self) && crate::restore::composer_holds(self, session)
     }
 
     fn set_parked_draft(&mut self, session: &str, draft: machine::Draft) {
-        if let Some(key) = crate::restore::draft_key(&Route::here(session.into())) {
-            let mode = if draft.shell {
-                session_view::composer::mode::Mode::Shell
-            } else {
-                session_view::composer::mode::Mode::Normal
-            };
-            self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(key.clone(), mode);
-            let parked = crate::restore::Parked::from_parts(
-                draft.entry.pills,
-                Some(draft.caret.min(draft.entry.text.len())),
-                draft.files,
-                draft.paths,
-                draft.context,
-                draft.quotes,
-            );
-            self.park_draft(key, draft.entry.text, parked);
+        if scope::needs_tab(self, session) {
+            let origin = scope::origin(self, session);
+            scope::recover(self, origin, draft);
+        } else {
+            park(self, session.to_owned(), draft);
         }
     }
 
@@ -212,6 +237,23 @@ impl QueueHost for App {
             parked.files.extend(files.into_iter().map(crate::restore::ParkedFile::loaded));
             parked.paths.extend(paths);
         }
+    }
+
+    fn merge_parked_edit(&mut self, session: &str, draft: machine::Draft) {
+        if scope::needs_tab(self, session) {
+            let origin = scope::origin(self, session);
+            return scope::recover(self, origin, draft);
+        }
+        let saved = self.capture_draft(session);
+        let mut current = machine::Draft {
+            entry: saved.entry, caret: saved.caret, files: saved.files, paths: saved.paths,
+            context: saved.context, quotes: saved.quotes, shell: false,
+        };
+        current.append_edit(draft);
+        self.apply_draft(session, crate::rewind::SavedDraft {
+            entry: current.entry, caret: current.caret, files: current.files, paths: current.paths,
+            context: current.context, quotes: current.quotes, dehydrated: saved.dehydrated,
+        });
     }
 
     fn edit_wire(&self) -> EditWire {
@@ -269,8 +311,11 @@ impl QueueHost for App {
     fn spawn_queue_job(&mut self, job: QueueJob) {
         match job {
             QueueJob::DeferFailed { session, attempt, now } => {
+                let key = crate::servers::runtime::active(self).clone();
                 self.later(Box::new(move |app: &mut App, _| {
-                    apply_reply(app, QueueReply::DeferredFailed { session, attempt, now });
+                    crate::servers::runtime::with_server(app, &key, |app| {
+                        apply_reply(app, QueueReply::DeferredFailed { session, attempt, now });
+                    });
                 }));
             }
             QueueJob::Restore(task) => {
@@ -348,6 +393,9 @@ impl App {
     }
 
     pub(crate) fn unwithdraw(&mut self, session: &str, removed: Removed) {
+        if removed.origin.server != *crate::servers::runtime::active(self) || !scope::visible(self) {
+            return scope::recover(self, removed.origin.clone(), removed.into_draft());
+        }
         unwithdraw(self, session, removed);
     }
 
@@ -364,7 +412,7 @@ impl App {
     }
 
     pub(crate) fn queue_timers(&mut self, tx: &mut Tx) -> bool {
-        poll_timers(self, tx)
+        scope::check_editor(self) | poll_timers(self, tx)
     }
 
     pub fn apply_inbox(&mut self, ty: &str, data: &serde_json::Value, sid: &str) -> bool {
@@ -396,7 +444,7 @@ impl App {
     }
 
     pub(crate) fn park_queue_edit(&mut self, session: &str) {
-        park_edit(self, session);
+        scope::park_editor(self, session);
     }
 
     pub(crate) fn resume_queue_edit(&mut self, session: &str) {
@@ -460,8 +508,10 @@ impl Feature<App> for InboxFeature {
     }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
+        super::admission::register(builder);
         builder
             .register_slot(&QUEUE_OPS)
+            .register_slot(&scope::EDITOR)
             .register_slot(&QUEUE_DRAG)
             .register_slot(&QUEUE_RUNS);
         builder.register_escape_layer(

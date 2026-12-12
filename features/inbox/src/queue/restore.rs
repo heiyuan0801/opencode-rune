@@ -4,7 +4,9 @@
 //! the composer instead, and says so.
 
 use opencode_kit::client::{Prompt, Server, message_id};
+use opencode_kit::client::rewrite::RestoreStatus;
 use opencode_kit::model::{self, Attachment, Delivery, InboxItem};
+use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::WireError;
 use serde_json::Value;
 
@@ -12,9 +14,16 @@ use super::QueueHost;
 use super::machine::Effect;
 use super::run::{QueueJob, QueueReply};
 
+#[derive(Clone, Debug)]
+pub struct QueueOrigin {
+    pub server: ServerKey,
+    pub directory: String,
+}
+
 /// A prompt taken out of the queue, kept for as long as its toast offers it back.
 #[derive(Clone, Debug)]
 pub struct Removed {
+    pub origin: QueueOrigin,
     pub text: String,
     pub files: Vec<Attachment>,
     pub delivery: Delivery,
@@ -22,6 +31,15 @@ pub struct Removed {
     pub payload: Option<Value>,
     /// Its place among the queued prompts.
     pub at: usize,
+}
+
+impl Removed {
+    pub fn into_draft(self) -> super::edit::Draft {
+        let metadata = self.payload.as_ref().and_then(|p| p.get("metadata"));
+        let paths = metadata.and_then(opencode_kit::mention::path_attachments).unwrap_or_default();
+        let quotes = metadata.and_then(opencode_kit::quote::parse_metadata).map(|(_, comments)| comments).unwrap_or_default();
+        super::edit::Draft::returned(self.text, self.files, paths, quotes)
+    }
 }
 
 /// Off-thread re-admission of a [`Removed`] prompt, run with [`execute_restore`].
@@ -33,6 +51,9 @@ pub struct RestoreTask {
 
 /// Undo on a removed prompt's toast.
 pub fn unwithdraw(host: &mut dyn QueueHost, session: &str, removed: Removed) {
+    if host.queue_origin(session).server != removed.origin.server {
+        return host.preserve_queue_copy(removed.origin.clone(), removed.into_draft());
+    }
     // With no turn running a queued prompt would go now, which isn't what was removed.
     if !host.queue_can_wait(session) {
         return to_composer(host, session, removed, opencode_i18n::t!("rune.queue.restoredToComposer"), "");
@@ -77,11 +98,25 @@ pub fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
 
 /// The restore's answer: the queue as the server lists it now, or, refused, the words back in
 /// the composer with why.
-pub(super) fn apply_restored(host: &mut dyn QueueHost, session: &str, id: &str, result: Result<(), Option<WireError>>, listed: Option<Vec<Value>>, removed: Removed) {
+pub(super) fn apply_restored(host: &mut dyn QueueHost, session: &str, id: &str, result: Result<RestoreStatus, Option<WireError>>, listed: Option<Vec<Value>>, removed: Removed) {
+    let confirmed = super::confirmed_replacement(host, session, id, listed.as_deref());
     if let Some(items) = listed {
         super::inbox_listed(host, session, &items);
     }
-    let Err(why) = result else { return };
+    let why = match result {
+        Ok(RestoreStatus::Restored) => return,
+        Ok(RestoreStatus::CheckOrder) => {
+            host.toast_say("消息已接收，队列位置待核对".into(), "请刷新队列并核对顺序和重复项，勿再次发送。".into());
+            return;
+        }
+        _ if confirmed => return,
+        Ok(RestoreStatus::CheckDelivery) => {
+            host.preserve_queue_copy(removed.origin.clone(), removed.into_draft());
+            host.toast_say("无法确认恢复结果".into(), "请先检查原会话和队列，再决定是否使用保留的草稿。".into());
+            return;
+        }
+        Err(why) => why,
+    };
     if let Some(inbox) = host.inboxes_mut().get_mut(session) {
         inbox.remove(id);
     }
@@ -111,7 +146,7 @@ fn put_back(host: &mut dyn QueueHost, session: &str, item: InboxItem, at: usize)
 /// The words and files go back into `session`'s composer (its saved draft when another page
 /// shows), with a toast titled `title` when there is one.
 fn to_composer(host: &mut dyn QueueHost, session: &str, removed: Removed, title: &str, description: &str) {
-    let _ = super::edit::apply_draft_effect(host, session, Effect::Merge { text: removed.text, files: removed.files, paths: Vec::new() });
+    let _ = super::edit::apply_draft_effect(host, session, Effect::MergeEdit(Box::new(removed.into_draft())));
     if !title.is_empty() {
         host.toast_say(title.into(), description.into());
     }

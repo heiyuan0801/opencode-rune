@@ -34,26 +34,6 @@ const VARIANT_CHOICES: [(Option<&str>, &str); 4] = [
     (Some("high"), "高"),
 ];
 
-const NON_CHAT_MARKERS: [&str; 20] = [
-    "image", "dall-e", "dalle", "imagen", "flux", "midjourney", "ideogram", "recraft",
-    "seedream", "nano-banana", "whisper", "tts", "audio", "video", "sora", "veo-",
-    "kling", "embed", "moderation", "rerank",
-];
-
-fn is_chat_model(m: &Model) -> bool {
-    if m.is_speed() {
-        return false;
-    }
-    let check = |s: &str| {
-        if s.contains("生图") || s.contains("画图") || s.contains("绘图") {
-            return true;
-        }
-        let lower = s.to_ascii_lowercase();
-        NON_CHAT_MARKERS.iter().any(|k| lower.contains(k))
-    };
-    !check(m.group.as_str()) && !check(m.id()) && !check(&m.name)
-}
-
 pub(crate) fn close(s: &mut App, tx: &mut Tx) {
     s.close_create_worker_modal(tx);
 }
@@ -86,15 +66,17 @@ fn apply_preset(s: &mut App, role_name: &str, default_label: &str, tx: &mut Tx) 
     tx.instant();
 }
 
-fn build_model_menu(s: &App, current: Option<&str>) -> Menu {
+pub(super) fn build_model_menu(s: &App, current: Option<&str>, allow_default: bool) -> Menu {
     let mut menu = Menu::new("选择 Worker 模型")
         .align(Align::Start)
         .gap(4.0)
-        .rows_before_scroll(12.0)
-        .item(Item::new(DEFAULT_MODEL_ID, "跟随角色默认").checked(current.is_none()));
+        .rows_before_scroll(12.0);
+    if allow_default {
+        menu = menu.item(Item::new(DEFAULT_MODEL_ID, "跟随角色默认").checked(current.is_none()));
+    }
 
     let mut grouped: Vec<(String, Vec<&Model>)> = Vec::new();
-    for m in s.models().iter().filter(|m| is_chat_model(m)) {
+    for m in s.models().iter().filter(|m| m.chat_candidate()) {
         let group = if m.group.is_empty() { m.provider().to_owned() } else { m.group.to_string() };
         if let Some((_, items)) = grouped.iter_mut().find(|(g, _)| *g == group) {
             items.push(m);
@@ -102,7 +84,7 @@ fn build_model_menu(s: &App, current: Option<&str>) -> Menu {
             grouped.push((group, vec![m]));
         }
     }
-    if !grouped.is_empty() {
+    if allow_default && !grouped.is_empty() {
         menu = menu.separator();
     }
     for (group, items) in grouped {
@@ -115,7 +97,7 @@ fn build_model_menu(s: &App, current: Option<&str>) -> Menu {
     menu
 }
 
-fn model_display(s: &App, model_key: Option<&str>) -> (Option<String>, String) {
+pub(super) fn model_display(s: &App, model_key: Option<&str>) -> (Option<String>, String) {
     let Some(key) = model_key.filter(|k| !k.is_empty()) else {
         return (None, "跟随角色默认".to_owned());
     };
@@ -231,7 +213,7 @@ fn form_content(s: &App, p: &Pal, d: &CreateWorkerDraft) -> El {
         .press(p.pressed)
         .focus_inset(p)
         .menu_button(MODEL_ANCHOR, move |s: &mut App, tx: &mut Tx| {
-            let menu = build_model_menu(s, current_model.as_deref());
+            let menu = build_model_menu(s, current_model.as_deref(), true);
             popup::open_drawn(s, menu, MODEL_ANCHOR, tx, |s: &mut App, picked, tx| {
                 let Some(val) = picked else { return };
                 if let Some(draft) = s.kernel.slots.get_mut(&TEAM_SLOT).modal.draft_mut() {

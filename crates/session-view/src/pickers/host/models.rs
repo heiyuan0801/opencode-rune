@@ -17,7 +17,7 @@ pub(crate) struct VendorEntry {
     pub count: usize,
 }
 
-fn vendor_key(provider: &str) -> String {
+pub(super) fn vendor_key(provider: &str) -> String {
     if is_weilai(provider) {
         "weilai-chat".to_owned()
     } else if provider == "opencode-go" {

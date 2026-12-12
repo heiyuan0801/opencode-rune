@@ -62,8 +62,8 @@ fn chip(p: &Pal, f: &ContextFile) -> El {
     el().key(format!("context-{}:{}-{}", f.path, f.start, f.end)).hover_group().child(card).child(remove)
 }
 
-/// The cards as the next prompt's files, leaving the composer without them.
-pub fn take(s: &mut App) -> Vec<opencode_kit::client::FileInput> {
+/// Read the cards without clearing them until the outbox owns the prompt.
+pub fn inputs(s: &App) -> Vec<opencode_kit::client::FileInput> {
     let directory = s.composer_directory();
-    std::mem::take(&mut s.composer_ext.attach.context).iter().map(|f| crate::mentions::context_input(&directory, &f.path, f.start, f.end)).collect()
+    s.composer_ext.attach.context.iter().map(|f| crate::mentions::context_input(&directory, &f.path, f.start, f.end)).collect()
 }

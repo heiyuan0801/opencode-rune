@@ -66,6 +66,7 @@ fn worker_pill(s: &App, p: &Pal, w: &TeamWorkerView, active: bool) -> El {
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_session_by_id(&sid, tx))
         .child(status_dot(p, w.status))
         .child(text(w.label.clone()).font(PILL_LABEL).color(if active { p.text } else { p.muted }).shrink().truncate());
+    if let Some(note) = w.queue.help() { pill = pill.help(note); }
     if !meta.is_empty() {
         pill = pill.child(text(meta).font(PILL_META).color(p.faint).shrink().truncate());
     }
@@ -138,7 +139,22 @@ pub(crate) fn view(s: &App, p: &Pal, session_id: &str) -> Option<El> {
 
     let mut actions = row().key("team-bar-actions").gap(4.0).center_y();
     if let Some(w) = viewing_worker {
-        if w.status == WorkerStatus::Busy {
+        if !w.status.is_archived() && (w.status != WorkerStatus::Idle || w.queued_count > 0) {
+            let wid = w.id.clone();
+            let label = match w.status {
+                WorkerStatus::Stopping => "停止中",
+                WorkerStatus::Review => "待核对",
+                WorkerStatus::Paused => "已暂停",
+                _ => "队列",
+            };
+            actions = actions.child(action_pill(
+                p, "team-bar-queue", &ic::MENU, label, p.accent, p.accent.alpha(0.10),
+                move |s: &mut App, tx: &mut Tx| super::queue::open(s, &wid, false, tx),
+            ));
+        }
+        if matches!(w.status, WorkerStatus::Busy | WorkerStatus::Queued)
+            || (w.status == WorkerStatus::Review && w.queue.phase != "legacy")
+        {
             let wid = w.id.clone();
             actions = actions.child(action_pill(
                 p,
@@ -147,9 +163,9 @@ pub(crate) fn view(s: &App, p: &Pal, session_id: &str) -> Option<El> {
                 "中断",
                 p.danger,
                 p.danger.alpha(0.12),
-                move |s: &mut App, tx: &mut Tx| s.interrupt_worker(wid.clone(), None, tx),
+                move |s: &mut App, tx: &mut Tx| super::queue::open(s, &wid, true, tx),
             ));
-        } else if !w.status.is_archived() {
+        } else if w.status == WorkerStatus::Idle && w.queued_count == 0 {
             let wid = w.id.clone();
             let lead_sid = team.lead_session_id.clone();
             actions = actions.child(action_pill(

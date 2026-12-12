@@ -40,7 +40,9 @@ const TAG_STYLE: TextStyle = TextStyle::new(11.0, 520.0).lh(14.0);
 pub enum LoginMode { #[default] Password, ApiKey }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Phase { #[default] Idle, Submitting, Refreshing, SigningOut, Failed(String) }
+pub enum Phase { #[default] Idle, Submitting, Refreshing, SigningOut, Incomplete(String), Failed(String) }
+
+pub enum Catalog { Ready(String), Incomplete(String) }
 
 impl Phase {
     fn busy(&self) -> bool { matches!(self, Self::Submitting | Self::Refreshing | Self::SigningOut) }
@@ -48,6 +50,7 @@ impl Phase {
 
 pub struct FormState {
     pub session: u32,
+    endpoint: Option<(String, String)>,
     pub mode: LoginMode,
     pub email: TextEdit,
     pub password: TextEdit,
@@ -58,14 +61,22 @@ pub struct FormState {
 }
 
 impl FormState {
-    fn new(session: u32, mode: LoginMode) -> Self {
+    fn new(session: u32, endpoint: Option<(String, String)>) -> Self {
         let mut s = Self {
-            session, mode,
+            session, endpoint, mode: LoginMode::Password,
             email: TextEdit::new(""), password: TextEdit::new(""), totp: TextEdit::new(""), api_key: TextEdit::new(""),
             show_totp: false, phase: Phase::Idle,
         };
         s.focus_active_field();
         s
+    }
+
+    fn matches(&self, s: &App) -> bool {
+        match (&self.endpoint, s.live_server_ref()) {
+            (Some((scope, base)), Some(srv)) => scope == srv.project_scope() && base == &srv.base,
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     fn focus_active_field(&mut self) {
@@ -75,11 +86,15 @@ impl FormState {
         self.api_key.focused = self.mode == LoginMode::ApiKey;
     }
 
-    fn reset_after_sign_out(&mut self) {
+    fn forget_secrets(&mut self) {
         self.password = TextEdit::new("");
         self.totp = TextEdit::new("");
         self.api_key = TextEdit::new("");
         self.show_totp = false;
+    }
+
+    fn reset_after_sign_out(&mut self) {
+        self.forget_secrets();
         self.mode = LoginMode::Password;
         self.phase = Phase::Idle;
         self.focus_active_field();
@@ -101,16 +116,17 @@ impl WeiLaiAuth {
 pub(crate) static WEILAI_AUTH: Slot<WeiLaiAuth> = Slot::new();
 
 pub enum Event {
-    Open,
+    Open(Option<(String, String)>),
+    ServerChanged,
+    Offline,
     Close,
     SwitchMode(LoginMode),
     ToggleTotp,
     Submit,
     Refresh,
     SignOut(String),
-    PasswordFinished { session: u32, result: Result<(), String> },
-    ApiKeyFinished { session: u32, result: Result<(), String> },
-    RefreshFinished { session: u32, result: Result<(), String> },
+    LoginFinished { session: u32, result: Result<Catalog, String> },
+    RefreshFinished { session: u32, result: Result<Catalog, String> },
     SignOutFinished { session: u32, result: Result<(), String> },
 }
 
@@ -127,11 +143,19 @@ enum Effect {
 
 fn step(auth: &mut WeiLaiAuth, event: Event) -> Vec<Effect> {
     match event {
-        Event::Open => {
+        Event::Open(endpoint) => {
             if auth.is_open() { return vec![]; }
             auth.seq = auth.seq.wrapping_add(1);
-            auth.state = State::Open(Box::new(FormState::new(auth.seq, LoginMode::Password)));
+            auth.state = State::Open(Box::new(FormState::new(auth.seq, endpoint)));
             vec![Effect::Opened]
+        }
+        Event::ServerChanged => {
+            auth.state = State::Closed;
+            vec![Effect::Closed]
+        }
+        Event::Offline => {
+            if let Some(f) = auth.form_mut() { f.phase = Phase::Failed("服务尚未连接，请连接后重试".into()); }
+            vec![]
         }
         Event::Close => {
             if auth.form().is_some_and(|f| f.phase.busy()) || !auth.is_open() { return vec![]; }
@@ -152,6 +176,8 @@ fn step(auth: &mut WeiLaiAuth, event: Event) -> Vec<Effect> {
                 f.email.focused = false;
                 f.password.focused = false;
                 f.totp.focused = true;
+            } else {
+                f.totp = TextEdit::new("");
             }
             vec![]
         }
@@ -188,52 +214,45 @@ fn step(auth: &mut WeiLaiAuth, event: Event) -> Vec<Effect> {
             f.phase = Phase::SigningOut;
             vec![Effect::RunSignOut { session: f.session, credential_id }]
         }
-        Event::PasswordFinished { session, result } => {
+        Event::LoginFinished { session, result } => {
             let Some(f) = auth.form_mut().filter(|f| f.session == session) else { return vec![] };
             match result {
-                Ok(()) => {
-                    let label = f.email.text.trim().to_owned();
+                Ok(Catalog::Ready(description)) => {
                     auth.state = State::Closed;
                     vec![Effect::Closed, Effect::SyncCatalogs, Effect::ToastSuccess {
                         title: "已登录 WeiLai.Chat".into(),
-                        description: format!("账号 {label} 的分组与模型已同步"),
+                        description,
                     }]
                 }
+                Ok(Catalog::Incomplete(msg)) => {
+                    f.forget_secrets();
+                    f.phase = Phase::Incomplete(msg);
+                    vec![Effect::SyncCatalogs]
+                }
                 Err(msg) => {
-                    if msg.contains("两步验证") || msg.to_ascii_lowercase().contains("2fa") || msg.to_ascii_lowercase().contains("totp") {
+                    if f.mode == LoginMode::Password && msg.contains("两步验证") {
                         f.show_totp = true;
                         f.email.focused = false;
                         f.password.focused = false;
+                        f.totp = TextEdit::new("");
                         f.totp.focused = true;
                     }
                     f.phase = Phase::Failed(msg);
-                    vec![]
+                    vec![Effect::SyncCatalogs]
                 }
-            }
-        }
-        Event::ApiKeyFinished { session, result } => {
-            let Some(f) = auth.form_mut().filter(|f| f.session == session) else { return vec![] };
-            match result {
-                Ok(()) => {
-                    auth.state = State::Closed;
-                    vec![Effect::Closed, Effect::SyncCatalogs, Effect::ToastSuccess {
-                        title: "已登录 WeiLai.Chat".into(),
-                        description: "API Key 验证成功，模型列表已更新".into(),
-                    }]
-                }
-                Err(msg) => { f.phase = Phase::Failed(msg); vec![Effect::SyncCatalogs] }
             }
         }
         Event::RefreshFinished { session, result } => {
             let Some(f) = auth.form_mut().filter(|f| f.session == session) else { return vec![] };
             match result {
-                Ok(()) => {
+                Ok(Catalog::Ready(description)) => {
                     f.phase = Phase::Idle;
                     vec![Effect::SyncCatalogs, Effect::ToastSuccess {
                         title: "已刷新 WeiLai.Chat 模型".into(),
-                        description: "分组与可用模型已同步到底部选择器".into(),
+                        description,
                     }]
                 }
+                Ok(Catalog::Incomplete(msg)) => { f.phase = Phase::Incomplete(msg); vec![Effect::SyncCatalogs] }
                 Err(msg) => { f.phase = Phase::Failed(msg); vec![Effect::SyncCatalogs] }
             }
         }
@@ -304,30 +323,60 @@ pub(crate) fn active_account(s: &App) -> Option<AccountInfo> {
 
 fn friendly_error(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
+    if raw.contains("两步验证") || lower.contains("2fa") || lower.contains("totp") {
+        return "请填写当前有效的 6 位两步验证码".into();
+    }
+    if raw.contains("过于频繁") || lower.contains("429") {
+        return "请求过于频繁，请稍后重试".into();
+    }
     if lower.contains("invalid email or password") || lower.contains("invalid credentials") {
         return "邮箱或密码错误，请检查后重试".into();
     }
-    if lower.contains("connection refused") || lower.contains("failed to connect") || lower.contains("timed out") {
+    if lower.contains("connection refused") || lower.contains("failed to connect") || lower.contains("timed out") || lower.contains("timeout") {
         return "无法连接到 WeiLai.Chat 或本地服务，请检查网络后重试".into();
     }
     if lower.contains("not found") && lower.contains("weilai-chat") {
         return "WeiLai.Chat 插件尚未加载完成，请稍后重试".into();
     }
-    raw.trim().to_owned()
+    if raw.contains("登录未获授权") || lower.contains("401") || lower.contains("403") {
+        return "登录未获授权，请检查凭据和账号状态".into();
+    }
+    // The server's raw error may echo an API key or an OAuth answer.
+    "WeiLai.Chat 请求失败，请检查凭据和服务状态后重试".into()
 }
 
-fn refresh_weilai(srv: &Server, dir: Option<&str>) -> Result<String, String> {
+// Credentials and a usable inventory have separate outcomes. Older plugins returned
+// only status, so never infer a count or a successful group sync from an empty response.
+fn refresh_weilai(srv: &Server, dir: Option<&str>, prefix: &str) -> Result<Catalog, String> {
     let path = format!("/api/rpc/rune.weilai-chat/refresh{}", location_query(dir));
-    let reply = srv.write("POST", &path, Some(json!({ "input": {} })))?;
-    Ok(reply["output"]["status"].as_str().unwrap_or("unavailable").to_owned())
+    // The plugin has a 35s budget for paginated accounts and group catalogs.
+    let reply = match srv.write_with_timeout("POST", &path, Some(json!({ "input": {} })), Duration::from_secs(45)) {
+        Ok(reply) => reply,
+        Err(err) => {
+            let detail = err.to_string().to_ascii_lowercase();
+            let reason = if detail.contains("timed out") || detail.contains("timeout") { "模型同步超时" } else { "模型同步请求失败" };
+            return Ok(Catalog::Incomplete(format!("{prefix}{reason}，请重新刷新")));
+        }
+    };
+    let output = &reply["output"];
+    let message = output["message"].as_str().filter(|m| !m.is_empty());
+    let reason = output["reason"].as_str();
+    match output["status"].as_str() {
+        Some("needs_auth") => Err("当前凭据无效或无权限，请重新登录".into()),
+        Some("ready") if reason != Some("partial") && output["modelCount"].as_u64() != Some(0) => {
+            Ok(Catalog::Ready(message.unwrap_or("服务已响应，请在模型选择器中确认可用模型").to_owned()))
+        }
+        _ if reason == Some("changed") => Ok(Catalog::Incomplete("登录凭据已变更，请刷新当前账号".to_owned())),
+        _ => Ok(Catalog::Incomplete(format!("{prefix}{}", message.unwrap_or("暂时无法获取模型列表，请重新刷新")))),
+    }
 }
 
-fn run_password_login(srv: &Server, dir: Option<&str>, email: &str, password: &str, totp: &str) -> Result<(), String> {
+fn run_password_login(srv: &Server, dir: Option<&str>, email: &str, password: &str, totp: &str) -> Result<Catalog, String> {
     let answer = json!({ "email": email, "password": password, "totp": totp });
     let auth = srv.oauth_connect(PROVIDER_ID, dir, ACCOUNT_METHOD, Some(&answer)).map_err(|e| friendly_error(&e))?;
     for _ in 0..40 {
         match srv.oauth_status(PROVIDER_ID, &auth.attempt, dir) {
-            Ok(AttemptStatus::Complete) => { let _ = refresh_weilai(srv, dir); return Ok(()); }
+            Ok(AttemptStatus::Complete) => return refresh_weilai(srv, dir, "账号已登录，"),
             Ok(AttemptStatus::Failed(msg)) => return Err(friendly_error(&msg)),
             Ok(AttemptStatus::Expired) => return Err("登录已过期，请重试".into()),
             Ok(AttemptStatus::Pending(_)) => std::thread::sleep(Duration::from_millis(50)),
@@ -337,36 +386,45 @@ fn run_password_login(srv: &Server, dir: Option<&str>, email: &str, password: &s
     Err("等待登录确认超时，请重试".into())
 }
 
-fn run_api_key_login(srv: &Server, dir: Option<&str>, key: &str) -> Result<(), String> {
+fn run_api_key_login(srv: &Server, dir: Option<&str>, key: &str) -> Result<Catalog, String> {
     srv.connect_key(PROVIDER_ID, dir, key, None).map_err(|e| friendly_error(&e))?;
-    match refresh_weilai(srv, dir) {
-        Ok(s) if s == "ready" => Ok(()),
-        Ok(s) if s == "needs_auth" => Err("API Key 无效或无权限，请检查后重试".into()),
-        Ok(_) => Err("API Key 已保存，但暂时无法从 WeiLai.Chat 获取模型列表".into()),
-        Err(e) => Err(friendly_error(&e)),
-    }
+    refresh_weilai(srv, dir, "API Key 已保存，")
 }
 
-fn run_refresh(srv: &Server, dir: Option<&str>) -> Result<(), String> {
-    match refresh_weilai(srv, dir) {
-        Ok(s) if s == "ready" => Ok(()),
-        Ok(s) if s == "needs_auth" => Err("当前凭据已失效，请重新登录".into()),
-        Ok(_) => Err("暂时无法连接 WeiLai.Chat 获取模型列表".into()),
-        Err(e) => Err(friendly_error(&e)),
-    }
+fn run_refresh(srv: &Server, dir: Option<&str>) -> Result<Catalog, String> {
+    refresh_weilai(srv, dir, "")
 }
 
 fn run_sign_out(srv: &Server, dir: Option<&str>, credential_id: &str) -> Result<(), String> {
     srv.credential_remove(credential_id).map_err(|e| friendly_error(&e))?;
-    let _ = refresh_weilai(srv, dir);
+    let _ = refresh_weilai(srv, dir, "");
     Ok(())
 }
 
 pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
+    let form = s.kernel.slots.untracked(&WEILAI_AUTH).form();
+    let reply = match &event {
+        Event::LoginFinished { session, .. } | Event::RefreshFinished { session, .. } | Event::SignOutFinished { session, .. } => Some(*session),
+        _ => None,
+    };
+    if reply.is_some_and(|id| form.is_none_or(|f| f.session != id)) { return; }
+    // A parked server's job runs with its own checkout, even when the user is
+    // looking at a different server. Do not apply it to a window-wide dialog.
+    let event = if form.is_some_and(|f| !f.matches(s))
+        || (reply.is_some() && crate::servers::runtime::desired(s) != *crate::servers::runtime::active(s))
+    {
+        Event::ServerChanged
+    } else if matches!(event, Event::Submit | Event::Refresh | Event::SignOut(_)) && s.live_server_ref().is_none() {
+        Event::Offline
+    } else { event };
     if matches!(event, Event::Submit) && active_account(s).is_some_and(|a| !a.needs_auth) {
         return;
     }
     let effects = step(s.kernel.slots.get_mut(&WEILAI_AUTH), event);
+    if s.kernel.slots.untracked(&WEILAI_AUTH).form().is_some_and(|f| matches!(f.phase, Phase::Failed(_) | Phase::Incomplete(_))) {
+        tx.scroll_to_bottom_instant("weilai-auth-scroll");
+        tx.instant();
+    }
     for effect in effects {
         tx.instant();
         match effect {
@@ -386,14 +444,14 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
                 let dir = active_dir(s);
                 s.job(move |srv| {
                     let result = run_password_login(srv, dir.as_deref(), &email, &password, &totp);
-                    Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::PasswordFinished { session, result }, tx)) as Apply
+                    Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::LoginFinished { session, result }, tx)) as Apply
                 });
             }
             Effect::RunApiKey { session, key } => {
                 let dir = active_dir(s);
                 s.job(move |srv| {
                     let result = run_api_key_login(srv, dir.as_deref(), &key);
-                    Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::ApiKeyFinished { session, result }, tx)) as Apply
+                    Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::LoginFinished { session, result }, tx)) as Apply
                 });
             }
             Effect::RunRefresh { session } => {
@@ -424,7 +482,10 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
 }
 
 impl App {
-    pub fn open_weilai_auth(&mut self, tx: &mut Tx) { dispatch(self, Event::Open, tx); }
+    pub fn open_weilai_auth(&mut self, tx: &mut Tx) {
+        let endpoint = self.live_server_ref().map(|srv| (srv.project_scope().to_owned(), srv.base.clone()));
+        dispatch(self, Event::Open(endpoint), tx);
+    }
 }
 
 pub fn close(s: &mut App, tx: &mut Tx) { dispatch(s, Event::Close, tx); }
@@ -567,7 +628,7 @@ fn login_form(p: &Pal, f: &FormState, busy: bool) -> El {
                 .child(labeled_input(p, "weilai-email", "邮箱", "name@example.com", &f.email, false, busy, |f| &mut f.email))
                 .child(labeled_input(p, "weilai-password", "密码", "输入 WeiLai.Chat 账号密码", &f.password, true, busy, |f| &mut f.password));
             if f.show_totp {
-                body = body.child(labeled_input(p, "weilai-totp", "两步验证码（选填）", "6 位动态验证码", &f.totp, false, busy, |f| &mut f.totp));
+                body = body.child(labeled_input(p, "weilai-totp", "两步验证码（选填）", "6 位动态验证码", &f.totp, true, busy, |f| &mut f.totp));
             }
             body.child(row().w_full().child(totp_toggle))
         }
@@ -626,6 +687,13 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     if let Some(msg) = error {
         content = content.child(error_box(p, msg));
     }
+    if let Phase::Incomplete(msg) = &f.phase {
+        content = content.child(text(msg.clone()).key("weilai-auth-catalog-warning").role("alert").font(BODY).color(p.warning).wrap());
+        if signed_in.is_none() {
+            content = content.child(button("刷新模型", ButtonVariant::Ghost).disabled(busy)
+                .on_press(|s: &mut App, tx: &mut Tx| dispatch(s, Event::Refresh, tx)).build(k).key("weilai-auth-refresh"));
+        }
+    }
 
     let (site_label, site_url) = if signed_in.is_none() && f.mode == LoginMode::ApiKey {
         ("获取 API Key", WEILAI_KEYS_URL)
@@ -667,7 +735,9 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
 
     let card = dialog_card(p, DialogKind::Form).key("weilai-auth-card").role("dialog").label(title_text).clip_soft(0.0)
         .modal_tx(true, move |s: &mut App, tx: &mut Tx| { if !busy { close(s, tx); tx.animated(); } })
-        .child(header).child(content).child(footer);
+        .child(header)
+        .child(opencode_ui::scroller::scroller("weilai-auth-scroll").build::<App>(p, col().w_full().min_h(0.0).shrink(), content))
+        .child(footer);
 
     sized_modal("weilai-auth-dialog", p, DialogSize::Normal, Fit::Content, dialog_window(cx, s.effective_zoom()), card)
 }
@@ -679,6 +749,11 @@ impl Feature<App> for WeiLaiAuthFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&WEILAI_AUTH);
+        builder.schedule(crate::tick::stage::REACT_STATUS, "weilai_auth.server", |s, _, tx| {
+            if s.kernel.slots.untracked(&WEILAI_AUTH).form().is_none_or(|f| f.matches(s)) { return false; }
+            dispatch(s, Event::ServerChanged, tx);
+            true
+        });
         builder.register_overlay(
             OverlayRegistration::<App>::new(OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {

@@ -100,6 +100,10 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.invalidate(&active_server, None);
             s.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(&active_server, None);
             reconnect::back(s);
+            if crate::servers::runtime::desired(s) == active_server {
+                s.reconnect_teams();
+            }
+            s.reset_send_reviews(tx);
             crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             // Terminals that failed under the old connection attach again (`server.connected`).
             s.kernel.slots.get_mut(&crate::terminal::TERMINAL).connections += 1;
@@ -122,8 +126,12 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         // The first open: the link was never down, but the health poll can stand down now.
         Incoming::Opened => {
             reconnect::back(s);
-            crate::inbox_model::retry_failed_archived(s);
             let active_server = crate::servers::runtime::active(s).clone();
+            if crate::servers::runtime::desired(s) == active_server {
+                s.reconnect_teams();
+            }
+            s.reset_send_reviews(tx);
+            crate::inbox_model::retry_failed_archived(s);
             crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             crate::start_location::ask(s);
             s.reconnected_starts(tx);
@@ -405,7 +413,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::PromptAccepted { session, id } => {
             let promoted = Tracked::untracked(&s.queue.starts).has(&session) && s.promote_start(&session, None, tx);
             if Tracked::untracked(&s.queue.starts).has_promoted_rollback(&session) { s.confirm_start_turn(&session); }
-            let admitted = promoted | s.prompt_accepted(&session, &id) | s.admitted_send(&id);
+            let admitted = promoted | s.prompt_accepted(&session, &id) | s.admitted_send(&session, &id);
             s.pump_outbox();
             return admitted;
         }
@@ -439,6 +447,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             return true;
         }
         Incoming::SendFailed { session, id, error } => {
+            if s.unsent.get(&id).is_some_and(|sent| sent.session != session) { return false; }
             if s.handle_cancelled_failed(&session) { return false; }
             if s.unsent.journaled(&id) {
                 s.send_failed(&id, &error);

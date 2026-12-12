@@ -7,6 +7,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{self, Delivery};
 
+/// Local outbox provenance. Never serialized into an API request or sent to a model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    pub server: String,
+    pub directory: String,
+    pub model: model::ModelRef,
+    pub owner: String,
+    /// Old provider plugins have no credential generation. Only this foreground hand-off
+    /// can use an unbound choice, never an automatically reopened outbox entry.
+    #[serde(skip)]
+    pub unbound_once: bool,
+    /// Approval is only valid for the exact previous model and pending IDs checked at submit.
+    pub previous: Option<model::ModelRef>,
+    /// Only the current delivery check can establish the live agent.
+    #[serde(skip)]
+    pub previous_agent: String,
+    pub affected: Vec<String>,
+}
+
+impl Admission {
+    pub fn retained_bytes(&self) -> usize {
+        let model = |m: &model::ModelRef| m.id.capacity() + m.variant.capacity() + m.provider.capacity();
+        size_of::<Self>() + self.server.capacity() + self.directory.capacity() + self.owner.capacity()
+            + self.previous_agent.capacity() + model(&self.model) + self.previous.as_ref().map_or(0, model)
+            + self.affected.capacity() * size_of::<String>() + self.affected.iter().map(String::capacity).sum::<usize>()
+    }
+}
+
 /// A prompt to send. With `id` (see [`message_id`]) the server's user message takes that id,
 /// so a local copy shown before the server's arrives is replaced rather than doubled.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -41,6 +69,8 @@ pub struct Prompt {
     /// to first (`POST …/model`, which takes them together); None leaves them as they are. Also
     /// kept in `metadata.model`.
     pub model: Option<model::ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<Box<Admission>>,
     /// Write-only environment secrets attached to this prompt (`metadata.secrets`, names + scopes only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<model::AttachedSecret>,

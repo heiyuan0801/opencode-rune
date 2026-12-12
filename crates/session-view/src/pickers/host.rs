@@ -116,7 +116,7 @@ pub trait PickerHost: ComposerHost {
             .catalog
             .agent_models
             .get(&agent)
-            .filter(|m| !pk.models_loaded() || pk.is_model_available(m))
+            .filter(|m| !pk.models_loaded() || (pk.is_model_available(m) && pk.catalog.models.find_ref(&m.provider, &m.id).is_some_and(|model| model.chat_default())))
             .cloned()
             .or_else(|| self.picker_fallback_model())
             .unwrap_or_default();
@@ -320,6 +320,7 @@ pub trait PickerHost: ComposerHost {
     fn open_picker_with(&mut self, kind: Kind, gesture: menu::Gesture, tx: &mut Tx) {
         let opening_model = kind == Kind::Model && self.pickers().open() != Some(Kind::Model);
         let opening_agent = kind == Kind::Agent && self.pickers().open() != Some(Kind::Agent);
+        let selected = opening_model.then(|| self.selection().model);
         let has_weilai = opening_model
             && self
                 .pickers()
@@ -329,13 +330,23 @@ pub trait PickerHost: ComposerHost {
                 .any(|m| !m.is_speed() && self.pickers().visible(m) && is_weilai(m.provider()));
         if opening_model
             && !has_weilai
+            && selected.as_ref().is_none_or(|m| m.id.is_empty())
             && !self.pickers().has_paid_provider()
             && self.picker_open_unpaid(tx)
         {
             return;
         }
         if opening_model {
-            let default_filter = if has_weilai {
+            // An unavailable pick must leave other providers reachable for manual recovery.
+            let default_filter = if let Some(current) = selected.filter(|m| !m.id.is_empty()) {
+                if !self.pickers().is_model_available(&current) {
+                    super::ModelVendorFilter::All
+                } else if is_weilai(&current.provider) {
+                    super::ModelVendorFilter::WeiLai { group: Some(current.provider) }
+                } else {
+                    super::ModelVendorFilter::Provider(models::vendor_key(&current.provider))
+                }
+            } else if has_weilai {
                 super::ModelVendorFilter::WeiLai { group: None }
             } else {
                 super::ModelVendorFilter::All

@@ -4,14 +4,15 @@
 //! (custom Base URL, API Key, and optional manual model IDs) backed by the bundled
 //! `rune.custom-openai` server plugin.
 
+mod rpc;
+
+use rpc::{rpc_list, rpc_refresh, rpc_remove, rpc_save};
+
 use opencode_kernel::{Feature, KernelBuilder, OverlayRegistration, Slot};
-use opencode_kit::client::Server;
-use opencode_kit::integration::location_query;
 use opencode_ui::dialog::{TITLE, dialog_close_button};
 use opencode_ui::widgets::{BODY, DialogKind, DialogSize, Fit, badge, button, dialog_card, dialog_window, sized_modal};
 use rune::{Cx, El, Key, KeyEvent, TextEdit, TextStyle, Tx, col, row, spacer, text};
 use rune_kit::{ButtonVariant, TextInput};
-use serde_json::{Value, json};
 
 use crate::App;
 use crate::jobs::Apply;
@@ -32,6 +33,9 @@ pub struct CustomProviderItem {
     pub has_key: bool,
     pub masked_key: String,
     pub manual_models: Vec<String>,
+    pub revision: Option<String>,
+    pub source: Option<String>,
+    pub warning: Option<String>,
     pub model_count: usize,
     pub error: Option<String>,
 }
@@ -57,6 +61,7 @@ pub struct FormState {
     pub session: u32,
     pub providers: Vec<CustomProviderItem>,
     pub editing_id: Option<String>,
+    revision: Option<String>,
     pub name: TextEdit,
     pub base_url: TextEdit,
     pub api_key: TextEdit,
@@ -73,6 +78,7 @@ impl FormState {
             session,
             providers: Vec::new(),
             editing_id: None,
+            revision: None,
             name,
             base_url: TextEdit::new(""),
             api_key: TextEdit::new(""),
@@ -84,6 +90,7 @@ impl FormState {
 
     fn reset_form(&mut self) {
         self.editing_id = None;
+        self.revision = None;
         self.name = TextEdit::new("");
         self.name.focused = true;
         self.base_url = TextEdit::new("");
@@ -94,6 +101,7 @@ impl FormState {
 
     fn load_for_edit(&mut self, item: &CustomProviderItem) {
         self.editing_id = Some(item.id.clone());
+        self.revision = item.revision.clone();
         self.name = TextEdit::new(&item.name);
         self.name.focused = true;
         self.base_url = TextEdit::new(&item.base_url);
@@ -153,9 +161,9 @@ enum Effect {
     Opened,
     Closed,
     LoadList { session: u32 },
-    Save { session: u32, id: Option<String>, name: String, base_url: String, api_key: String, models: Vec<String> },
+    Save { session: u32, id: Option<String>, revision: Option<String>, name: String, base_url: String, api_key: String, models: Vec<String> },
     Refresh { session: u32, id: String },
-    Remove { session: u32, id: String },
+    Remove { session: u32, id: String, revision: Option<String> },
     SyncCatalogs,
     ToastSuccess { title: String, description: String },
 }
@@ -226,7 +234,7 @@ fn step(dialog: &mut CustomProviderDialog, event: Event) -> Vec<Effect> {
             let id = f.editing_id.clone();
             f.phase = Phase::Saving;
             f.warning = None;
-            vec![Effect::Save { session, id, name, base_url, api_key, models }]
+            vec![Effect::Save { session, id, revision: f.revision.clone(), name, base_url, api_key, models }]
         }
         Event::RefreshProvider(id) => {
             let Some(f) = dialog.form_mut() else { return Vec::new() };
@@ -242,7 +250,8 @@ fn step(dialog: &mut CustomProviderDialog, event: Event) -> Vec<Effect> {
             let session = f.session;
             f.phase = Phase::Removing(id.clone());
             f.warning = None;
-            vec![Effect::Remove { session, id }]
+            let revision = f.providers.iter().find(|provider| provider.id == id).and_then(|provider| provider.revision.clone());
+            vec![Effect::Remove { session, id, revision }]
         }
         Event::ListFinished { session, result } => {
             let Some(f) = dialog.form_mut() else { return Vec::new() };
@@ -262,7 +271,7 @@ fn step(dialog: &mut CustomProviderDialog, event: Event) -> Vec<Effect> {
                     f.reset_form();
                     f.warning = ok.warning.clone();
                     f.phase = Phase::Idle;
-                    let desc = ok.warning.unwrap_or_else(|| format!("已加载 {} 个模型，可在模型选择器中直接使用", ok.model_count));
+                    let desc = ok.warning.unwrap_or_else(|| format!("已加载 {} 个模型，实际可用性以对话结果为准", ok.model_count));
                     vec![Effect::SyncCatalogs, Effect::ToastSuccess { title: format!("已保存 {name}"), description: desc }]
                 }
                 Err(msg) => { f.phase = Phase::Failed(msg); Vec::new() }
@@ -276,9 +285,10 @@ fn step(dialog: &mut CustomProviderDialog, event: Event) -> Vec<Effect> {
                     f.providers = ok.providers;
                     f.warning = ok.warning;
                     f.phase = Phase::Idle;
-                    vec![Effect::SyncCatalogs, Effect::ToastSuccess { title: "模型列表已刷新".into(), description: format!("共发现 {} 个可用模型", ok.model_count) }]
+                    let description = f.warning.clone().unwrap_or_else(|| format!("本次发现 {} 个模型", ok.model_count));
+                    vec![Effect::SyncCatalogs, Effect::ToastSuccess { title: "模型目录已更新".into(), description }]
                 }
-                Err(msg) => { f.phase = Phase::Failed(msg); Vec::new() }
+                Err(msg) => { f.phase = Phase::Failed(msg); vec![Effect::SyncCatalogs] }
             }
         }
         Event::RemoveFinished { session, removed_id, result } => {
@@ -303,114 +313,6 @@ fn active_dir(s: &App) -> Option<String> {
         _ => s.draft_dir(),
     };
     (!dir.is_empty()).then(|| dir.to_owned())
-}
-
-fn is_rpc_unavailable(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("rpc is unavailable") || (lower.contains("not found") && lower.contains("custom-openai"))
-}
-
-fn friendly_rpc_error(raw: &str) -> String {
-    if is_rpc_unavailable(raw) {
-        return "自定义 OpenAI 插件正在初始化或尚未加载，请点击「重新加载」重试（若持续出现请重启 WeiLai）。".into();
-    }
-    raw.to_owned()
-}
-
-fn parse_provider_items(arr: &[Value]) -> Vec<CustomProviderItem> {
-    arr.iter()
-        .filter_map(|v| {
-            let id = v["id"].as_str()?.to_owned();
-            let name = v["name"].as_str()?.to_owned();
-            let base_url = v["baseURL"].as_str()?.to_owned();
-            let has_key = v["hasKey"].as_bool().unwrap_or(false);
-            let masked_key = v["maskedKey"].as_str().unwrap_or("").to_owned();
-            let manual_models = v["manualModels"]
-                .as_array()
-                .map(|m| m.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default();
-            let model_count = v["modelCount"].as_u64().unwrap_or(0) as usize;
-            let error = v["error"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-            Some(CustomProviderItem { id, name, base_url, has_key, masked_key, manual_models, model_count, error })
-        })
-        .collect()
-}
-
-fn call_rpc(srv: &Server, dir: Option<&str>, method: &str, body: Value) -> Result<Value, String> {
-    let path = format!("/api/rpc/rune.custom-openai/{method}{}", location_query(dir));
-    // Cold workspaces lazy-load plugins on first request; retry briefly when RPC is still initializing.
-    for delay_ms in [0u64, 300, 600, 900, 1200] {
-        if delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        }
-        match srv.write("POST", &path, Some(json!({ "input": body.clone() }))) {
-            Ok(v) => return Ok(v.get("output").cloned().unwrap_or(v)),
-            Err(e) => {
-                let raw = e.to_string();
-                if delay_ms < 1200 && is_rpc_unavailable(&raw) {
-                    continue;
-                }
-                return Err(friendly_rpc_error(&raw));
-            }
-        }
-    }
-    Err(friendly_rpc_error("RPC is unavailable"))
-}
-
-fn rpc_list(srv: &Server, dir: Option<&str>) -> Result<Vec<CustomProviderItem>, String> {
-    let out = call_rpc(srv, dir, "list", json!({}))?;
-    Ok(out["providers"].as_array().map(|a| parse_provider_items(a)).unwrap_or_default())
-}
-
-fn rpc_save(
-    srv: &Server,
-    dir: Option<&str>,
-    id: Option<&str>,
-    name: &str,
-    base_url: &str,
-    api_key: &str,
-    models: &[String],
-) -> Result<MutationResult, String> {
-    let out = call_rpc(
-        srv,
-        dir,
-        "save",
-        json!({
-            "id": id,
-            "name": name,
-            "baseURL": base_url,
-            "apiKey": if api_key.is_empty() { Value::Null } else { Value::String(api_key.to_owned()) },
-            "models": models,
-        }),
-    )?;
-    if !out["ok"].as_bool().unwrap_or(false) {
-        return Err(out["error"].as_str().unwrap_or("保存自定义供应商失败").to_owned());
-    }
-    Ok(MutationResult {
-        providers: out["providers"].as_array().map(|a| parse_provider_items(a)).unwrap_or_default(),
-        model_count: out["modelCount"].as_u64().unwrap_or(0) as usize,
-        warning: out["warning"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
-    })
-}
-
-fn rpc_refresh(srv: &Server, dir: Option<&str>, id: &str) -> Result<MutationResult, String> {
-    let out = call_rpc(srv, dir, "refresh", json!({ "id": id }))?;
-    if !out["ok"].as_bool().unwrap_or(false) {
-        return Err(out["error"].as_str().unwrap_or("刷新模型列表失败").to_owned());
-    }
-    Ok(MutationResult {
-        providers: out["providers"].as_array().map(|a| parse_provider_items(a)).unwrap_or_default(),
-        model_count: out["modelCount"].as_u64().unwrap_or(0) as usize,
-        warning: out["warning"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
-    })
-}
-
-fn rpc_remove(srv: &Server, dir: Option<&str>, id: &str) -> Result<Vec<CustomProviderItem>, String> {
-    let out = call_rpc(srv, dir, "remove", json!({ "id": id }))?;
-    if !out["ok"].as_bool().unwrap_or(false) {
-        return Err(out["error"].as_str().unwrap_or("删除自定义供应商失败").to_owned());
-    }
-    Ok(out["providers"].as_array().map(|a| parse_provider_items(a)).unwrap_or_default())
 }
 
 pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
@@ -439,11 +341,11 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
                     }) as Apply
                 });
             }
-            Effect::Save { session, id, name, base_url, api_key, models } => {
+            Effect::Save { session, id, revision, name, base_url, api_key, models } => {
                 let dir = active_dir(s);
                 let name_for_cb = name.clone();
                 s.job(move |srv| {
-                    let result = rpc_save(srv, dir.as_deref(), id.as_deref(), &name, &base_url, &api_key, &models);
+                    let result = rpc_save(srv, dir.as_deref(), (id.as_deref(), revision.as_deref()), &name, &base_url, &api_key, &models);
                     Box::new(move |s: &mut App, tx: &mut Tx| {
                         dispatch(s, Event::SaveFinished { session, name: name_for_cb, result }, tx);
                     }) as Apply
@@ -458,11 +360,11 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
                     }) as Apply
                 });
             }
-            Effect::Remove { session, id } => {
+            Effect::Remove { session, id, revision } => {
                 let dir = active_dir(s);
                 let removed_id = id.clone();
                 s.job(move |srv| {
-                    let result = rpc_remove(srv, dir.as_deref(), &id);
+                    let result = rpc_remove(srv, dir.as_deref(), &id, revision.as_deref());
                     Box::new(move |s: &mut App, tx: &mut Tx| {
                         dispatch(s, Event::RemoveFinished { session, removed_id, result }, tx);
                     }) as Apply
@@ -533,6 +435,12 @@ fn provider_card(p: &Pal, item: &CustomProviderItem, editing: bool, busy: bool, 
         .gap(2.0)
         .child(title_row)
         .child(text(subtitle).font(CAPTION_STYLE).color(p.muted).truncate());
+    if let Some(label) = &item.source {
+        info_col = info_col.child(text(label.clone()).font(CAPTION_STYLE).color(p.muted).wrap());
+    }
+    if let Some(warning) = &item.warning {
+        info_col = info_col.child(text(warning.clone()).font(CAPTION_STYLE).color(p.warning).wrap());
+    }
     if let Some(err) = &item.error {
         info_col = info_col.child(text(err.clone()).font(CAPTION_STYLE).color(p.danger).wrap());
     }
@@ -755,7 +663,7 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
             }
         })
         .child(header)
-        .child(opencode_ui::scroller::scroller("custom-provider-scroll").build::<App>(p, col().w_full().max_h(440.0), content))
+        .child(opencode_ui::scroller::scroller("custom-provider-scroll").build::<App>(p, col().w_full().min_h(0.0).shrink(), content))
         .child(footer);
 
     sized_modal("custom-provider-dialog", p, DialogSize::Large, Fit::Content, dialog_window(cx, s.effective_zoom()), card)

@@ -14,6 +14,19 @@ use super::store::{self, Forward, Mail, Store};
 use super::{AfterCheck, Event, Log, Phase, Retry, SendFailedHost, Sent, State, machine};
 
 impl Log {
+    pub fn reviewed(&mut self, id: &str, grant: Box<opencode_kit::prompt::Admission>, switch: bool) {
+        let Some(sent) = self.sent.iter_mut().find(|s| s.id == id) else { return };
+        let Some(prompt) = &mut sent.prompt else { return };
+        let set_model = (switch && prompt.model.is_none()) || prompt.admission.as_ref().is_none_or(|old| old.model != grant.model);
+        if !set_model && prompt.admission.as_deref() == Some(&grant) { return; }
+        if set_model {
+            prompt.model = Some(grant.model.clone());
+        }
+        prompt.admission = Some(grant);
+        // A column-only update would restore the previous target on the next launch.
+        sent.row = store::Row::None;
+    }
+
     /// Session IDs referenced by any entry currently retained in this outbox log.
     pub fn session_ids(&self) -> impl Iterator<Item = &str> {
         self.sent.iter().map(|s| s.session.as_str())
@@ -187,7 +200,7 @@ pub fn show_outbox(host: &mut dyn SendFailedHost) {
         }
         let delivery = s.prompt.as_ref().and_then(|p| p.delivery).unwrap_or(Delivery::Steer);
         let has_steering = host.inboxes().get(&s.session).is_some_and(|i| i.steering().next().is_some());
-        if s.inbox && (delivery == Delivery::Queue || has_steering || host.is_session_busy(&s.session)) {
+        if s.inbox && s.state() != State::Failed && (delivery == Delivery::Queue || has_steering || host.is_session_busy(&s.session)) {
             let item = InboxItem { id: s.id.clone(), text: s.draft.text.clone(), files: s.files.clone(), delivery };
             let later_pos = (delivery == Delivery::Queue)
                 .then(|| {
@@ -246,6 +259,10 @@ pub fn release_prepared(host: &mut dyn SendFailedHost, id: &str, directory: Opti
     if let Some(dir) = directory
         && let Some(s) = host.unsent_mut().sent.iter_mut().find(|s| s.id == id)
     {
+        if let Some(grant) = s.prompt.as_mut().and_then(|p| p.admission.as_mut()) {
+            grant.directory.clone_from(&dir);
+            s.row = store::Row::None;
+        }
         s.operation = Operation::Start(dir);
     }
     super::step_send(host, id, Event::Prepared);
@@ -492,14 +509,19 @@ pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
     super::check_sends_if_idle(host);
     let sent = &host.unsent().sent;
     let mut blocked: std::collections::HashSet<&str> = sent.iter()
-        .filter(|s| s.journaled && matches!(s.phase, Phase::Sending { .. } | Phase::Unconfirmed { .. }))
+        .filter(|s| s.journaled && matches!(s.phase, Phase::Sending { .. } | Phase::Unconfirmed { .. } | Phase::Held { .. }))
         .map(|s| s.session.as_str()).collect();
     let ready: Vec<_> = sent.iter().filter(|s| {
         s.journaled && matches!(s.phase, Phase::Waiting { .. })
             && !host.is_queue_busy(&s.session) && blocked.insert(&s.session)
-    }).filter_map(|s| s.prompt.clone().map(|prompt| (s.id.clone(), s.session.clone(), prompt, s.operation.clone()))).collect();
-    let changed = !ready.is_empty();
-    for (id, session, prompt, operation) in ready {
+    }).map(|s| s.id.clone()).collect();
+    let mut changed = false;
+    for id in ready {
+        if !host.allow_delivery(&id, false) { continue; }
+        let Some(sent) = host.unsent().get(&id) else { continue };
+        let Some(prompt) = sent.prompt.clone() else { continue };
+        let (session, operation) = (sent.session.clone(), sent.operation.clone());
+        changed = true;
         let by = host.peer_token();
         let now = host.clock();
         super::step_send(host, &id, Event::Send { by, now });
@@ -525,11 +547,19 @@ pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
     changed
 }
 
+/// An edit, file upload or credential reference also counts as user input
+/// (`packages/app/src/composer/submit.ts`, restoreSubmission).
+/// True when `restore_draft` can put a failed prompt back without overwriting input.
+pub fn draft_empty(host: &dyn SendFailedHost) -> bool {
+    host.composer().text.is_empty() && !host.composer_has_attachments() && !host.composer_has_quotes()
+        && host.draft_context().is_empty() && !host.draft_busy() && host.composer_secrets().is_empty()
+}
+
 /// Puts a prompt that never went back in the composer, when that's empty.
 pub fn restore_draft(host: &mut dyn SendFailedHost, sent: Sent) {
     host.retain_echoes_without(&sent.id);
     host.remove_prompt_history(&sent.draft);
-    if host.composer().text.is_empty() && !host.composer_has_attachments() && !host.composer_has_quotes() {
+    if draft_empty(host) {
         let caret = sent.draft.text.len();
         sent.draft.put(host.composer_mut(), caret);
         for f in sent.files {
@@ -538,6 +568,7 @@ pub fn restore_draft(host: &mut dyn SendFailedHost, sent: Sent) {
         for p in sent.paths {
             host.add_composer_path(p);
         }
+        host.add_draft_context(sent.context);
         if let Some(prompt) = sent.prompt {
             for quote in prompt.comments {
                 host.push_composer_quote(quote);
@@ -551,22 +582,25 @@ pub fn restore_draft(host: &mut dyn SendFailedHost, sent: Sent) {
 
 pub(super) fn restore_rejection(host: &mut dyn SendFailedHost, id: &str) {
     let Some(s) = host.unsent().get(id).cloned() else { return };
-    if !host.is_session_here(&s.session) {
-        // Its session's draft takes it back whole, files and quotes too, when that's empty.
+    let session = s.session.clone();
+    let restored = if host.is_session_here(&session) {
+        let empty = draft_empty(host);
+        restore_draft(host, s);
+        empty
+    } else {
         host.remove_prompt_history(&s.draft);
-        let quotes = s.prompt.map(|p| p.comments).unwrap_or_default();
-        host.restore_inactive_draft(&s.session, s.draft, s.files, s.paths, quotes);
-        return;
-    }
-    if host.composer().text.is_empty() && !host.composer_has_attachments() && !host.composer_has_quotes() {
-        for entry in host.unsent_mut().sent.iter_mut().filter(|entry| entry.session == s.session && entry.id != id) {
-            if let Phase::Failed { restored, .. } = &mut entry.phase {
-                *restored = false;
-            }
+        host.restore_inactive_draft(s)
+    };
+    if !restored { return; }
+    let mut replaced = Vec::new();
+    for entry in host.unsent_mut().sent.iter_mut().filter(|entry| entry.session == session && entry.id != id) {
+        if let Phase::Failed { restored, .. } = &mut entry.phase && *restored {
+            *restored = false;
+            replaced.push(entry.id.clone());
         }
-        super::step_send(host, id, Event::Restored);
     }
-    restore_draft(host, s);
+    persist_ids(host, replaced);
+    super::step_send(host, id, Event::Restored);
 }
 
 fn matches_restored(host: &dyn SendFailedHost, s: &Sent) -> bool {
@@ -574,13 +608,24 @@ fn matches_restored(host: &dyn SendFailedHost, s: &Sent) -> bool {
         && Entry::of(host.composer()) == s.draft
         && host.composer_files() == s.files.as_slice()
         && host.composer_paths() == s.paths.as_slice()
-        && !host.composer_has_context_or_uploads()
-        && s.prompt.as_ref().is_some_and(|p| p.comments == host.composer_quotes())
+        && host.draft_context() == s.context.as_slice()
+        && !host.draft_busy()
+        && s.prompt.as_ref().is_some_and(|p| p.comments == host.composer_quotes() && p.secrets == host.composer_secrets())
+}
+
+pub(super) fn clear_restored(host: &mut dyn SendFailedHost, id: &str) {
+    let Some(sent) = host.unsent().get(id) else { return };
+    if !host.is_session_here(&sent.session) {
+        let sent = sent.clone();
+        host.clear_inactive_draft(sent);
+    } else if matches_restored(host, sent) {
+        host.composer_mut().clear();
+        host.clear_composer_attachments_and_quotes();
+    }
 }
 
 /// Enter on the untouched restored draft is Retry, not a second independently retryable bubble.
 pub fn retry_restored(host: &mut dyn SendFailedHost) -> bool {
-    let picked = host.picked_choice();
     let Some(id) = host
         .unsent()
         .sent
@@ -589,7 +634,7 @@ pub fn retry_restored(host: &mut dyn SendFailedHost) -> bool {
         .find(|s| {
             matches!(s.phase, Phase::Failed { restored: true, .. })
                 && matches_restored(host, s)
-                && s.prompt.as_ref().is_some_and(|p| (p.agent.clone(), p.model.clone()) == picked)
+                && s.prompt.is_some()
         })
         .map(|s| s.id.clone())
     else {
@@ -602,10 +647,27 @@ pub fn retry_restored(host: &mut dyn SendFailedHost) -> bool {
 /// An Edit or Delete the machine says to carry out now. An Edit waits while its session
 /// isn't the open one.
 pub(super) fn run_outbox_action(host: &mut dyn SendFailedHost, id: &str, action: AfterCheck) {
+    if action == AfterCheck::Edit && host.unsent().get(id).is_some_and(|s| s.prompt.is_none()) {
+        host.toast_say("消息仍在发件箱".into(), "附件或原始消息不完整，请恢复后再编辑".into());
+        return;
+    }
     let elsewhere = host.unsent().get(id).is_some_and(|s| !host.is_session_here(&s.session));
     if action == AfterCheck::Edit && elsewhere {
         super::step_send(host, id, Event::Parked);
         return;
+    }
+    // A delayed receipt can resolve after the user has changed the composer.
+    // Check at execution, before forget_op deletes the only durable copy.
+    if action == AfterCheck::Edit {
+        let conflict = host.unsent().get(id).and_then(|s| s.prompt.as_ref())
+            .is_some_and(|p| !host.can_edit_secrets(&p.secrets));
+        if conflict || host.draft_busy() {
+            let reason = if conflict { "当前密钥引用与原消息不一致，请先处理当前草稿或检查密钥设置" }
+                else { "请先完成当前编辑或附件上传，再编辑这条消息" };
+            super::step_send(host, id, Event::Hold(reason));
+            host.toast_say("消息仍在发件箱".into(), reason.into());
+            return;
+        }
     }
     remove_from_outbox(host, id, action);
 }
@@ -638,13 +700,12 @@ pub fn outbox_action(host: &mut dyn SendFailedHost, id: &str, action: &str) {
     };
     match kind {
         OutboxAction::Retry => {
-            if s.state() == State::Failed {
-                super::step_send(host, id, Event::Retry);
-                if matches!(s.phase, Phase::Failed { restored: true, .. }) && matches_restored(host, &s) {
-                    host.composer_mut().clear();
-                    host.clear_composer_attachments_and_quotes();
-                }
+            if matches!(s.phase, Phase::Unconfirmed { .. }) {
+                super::check_sends(host);
+                return;
             }
+            if !matches!(s.phase, Phase::Waiting { .. } | Phase::Failed { .. } | Phase::Held { .. }) || !host.allow_delivery(id, true) { return; }
+            super::step_send(host, id, Event::Retry);
             if let Retry::Backoff { attempts, .. } = host.unsent().retry {
                 host.unsent_mut().retry = Retry::Backoff { attempts, until: 0.0 };
             }
@@ -652,7 +713,7 @@ pub fn outbox_action(host: &mut dyn SendFailedHost, id: &str, action: &str) {
         }
         OutboxAction::Edit | OutboxAction::Delete => {
             let act = if kind == OutboxAction::Edit { AfterCheck::Edit } else { AfterCheck::Delete };
-            if act == AfterCheck::Edit && matches!(s.phase, Phase::Waiting { .. } | Phase::Failed { .. }) && !host.is_session_here(&s.session) {
+            if act == AfterCheck::Edit && matches!(s.phase, Phase::Waiting { .. } | Phase::Held { .. } | Phase::Failed { .. }) && !host.is_session_here(&s.session) {
                 return;
             }
             super::step_send(host, id, Event::Act(act));
@@ -684,7 +745,7 @@ fn remove_from_outbox(host: &mut dyn SendFailedHost, id: &str, action: AfterChec
         return;
     }
     let mut draft = Entry::of(host.composer());
-    if draft.text != s.draft.text {
+    if draft != s.draft {
         if !draft.text.is_empty() {
             draft.text.push_str("\n\n");
         }
@@ -700,11 +761,15 @@ fn remove_from_outbox(host: &mut dyn SendFailedHost, id: &str, action: AfterChec
     for p in s.paths {
         host.add_composer_path(p);
     }
+    host.add_draft_context(s.context);
     if let Some(prompt) = s.prompt {
         for quote in prompt.comments {
             if !host.composer_quotes().contains(&quote) {
                 host.push_composer_quote(quote);
             }
+        }
+        if !prompt.secrets.is_empty() && host.composer_secrets().is_empty() {
+            host.restore_composer_secrets(prompt.secrets);
         }
     }
     if !opencode_ui::style::touch_controls() {

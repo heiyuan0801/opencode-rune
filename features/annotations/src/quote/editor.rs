@@ -119,7 +119,11 @@ pub fn mod_only(m: Mods) -> bool {
 /// result comes back (`send_result`), as Desktop's waits for the request: it closes once the
 /// server has the prompt or the outbox keeps it, and says so, the draft and quote kept, when
 /// it failed.
-fn send(host: &mut dyn QuoteHost, tx: &mut Tx) {
+pub fn send(host: &mut dyn QuoteHost, tx: &mut Tx) {
+    // The editor's Sending state means a prompt has actually been handed off.
+    // A pending selection check or cancelled switch is not a failed send.
+    let Some(key) = host.quotes().comment.key() else { return };
+    if host.quotes().comment.sending() || host.defer_quote_send(key) { return; }
     for comment::Effect::Send { attempt, key, comment } in step_comment(host, Event::SendRequested) {
         let from = if comment.trim().is_empty() { "quote-comment" } else { "quote-comment-field" };
         set_quote_comment(host, key, comment);

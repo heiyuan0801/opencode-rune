@@ -19,7 +19,7 @@
 
 ## 追加任务、调整或中断
 
-先用 `team_list_workers` 获取目标 Worker ID。独立后续任务用 `team_send_to_worker` 的 `queue`，在当前轮次尽快纠偏用 `steer`。需要停止执行、清空插件队列并改做另一项任务时用 `team_interrupt_worker`，将替换简报填入其 `message`。
+先用 `team_list_workers` 获取目标 Worker ID。独立后续任务用 `team_send_to_worker` 的 `queue`，优先纠偏用 `steer`。需要停止执行时用 `team_interrupt_worker`，后续简报保留并暂停。检查回执和队列状态，告知用户如何继续。只有用户明确要求时才清空指定队列。
 
 ```text
 更新 [任务编号]：[继续的工作或要采用的新指令]。

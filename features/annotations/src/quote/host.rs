@@ -38,6 +38,9 @@ pub trait QuoteHost: opencode_kernel::AppEnv {
         self.quote_session().is_some()
     }
 
+    /// A host doing an asynchronous model/queue review resumes editor::send on approval.
+    fn defer_quote_send(&mut self, _key: u64) -> bool { false }
+
     /// Whether a browser, file, or review comment can be sent straight to the session right now
     /// (`mounted-session.ts:298`, `UP-137`): disabled on subagent/child sessions, shell mode,
     /// Settings, in-flight uploads, or while opening a session.

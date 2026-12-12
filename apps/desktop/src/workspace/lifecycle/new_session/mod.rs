@@ -222,7 +222,7 @@ impl App {
             }
             let action = match Tracked::untracked(&self.unsent).get(&prompt_id) {
                 Some(sent) if sent.phase == Phase::Accepted => Action::Confirm,
-                Some(sent) if matches!(sent.phase, Phase::Failed { .. }) => Action::Failed(sent.why().to_owned()),
+                Some(sent) if matches!(sent.phase, Phase::Failed { .. } | Phase::Held { .. }) => Action::Failed(sent.why().to_owned()),
                 Some(sent) if is_creating && !sent.creates() => Action::PromoteOnly,
                 Some(_) => Action::None,
                 None if is_creating && !Tracked::untracked(&self.unsent).is_reading() => Action::Probe,
@@ -500,6 +500,20 @@ impl App {
     fn roll_back_start(&mut self, session: &str, directory: String, draft: Option<String>, held: Option<Held>, worktree: bool, why: Why, tx: &mut Tx) {
         self.queue.starts.forget_launch(session);
         let directory = if worktree { directory } else { self.session(session).map(|i| i.directory.clone()).unwrap_or(directory) };
+        let draft = draft.unwrap_or_else(crate::tabs::draft_id);
+        // A failed first send may already have restored its references into the
+        // provisional session. Reserve the exact draft scope before removing either
+        // the tab or the outbox row. A conflicting edit keeps both available.
+        if let Some(held) = &held && let Some(sent) = self.unsent.get(&held.id) {
+            if sent.session != session { return; }
+            let refs = sent.prompt.as_ref().map(|p| p.secrets.clone()).unwrap_or_default();
+            if !crate::session::composer::secrets::rollback_start(self, session, &draft, &directory, refs) {
+                let reason = "密钥引用与当前草稿冲突，请先处理草稿，再从发件箱编辑原消息";
+                crate::send_failed::step_send(self, &held.id, crate::send_failed::machine::Event::RollbackBlocked(reason));
+                crate::status_toast::say(self, "原消息已保留在发件箱", reason);
+                return;
+            }
+        }
         let fallback_text = self.transcripts.get(session).and_then(|t| {
             t.messages.iter().find_map(|m| match m { Message::User { text, .. } if !text.is_empty() => Some(text.as_cow().into_owned()), _ => None })
         });
@@ -508,7 +522,6 @@ impl App {
         self.transcript_edits.remove(&mut self.transcripts, session);
         self.inboxes.remove(session);
         self.running.remove(session);
-        let draft = draft.unwrap_or_else(crate::tabs::draft_id);
         // The draft's agents get their models back.
         self.composer_ext.pickers.demote_session(session, &draft);
         crate::pickers::saved::save(self, session);
@@ -531,7 +544,9 @@ impl App {
         }
         if let Some(sent) = held.and_then(|h| self.unsent.take(&h.id)) {
             let existing = self.capture_draft(&draft);
-            if on_session && existing.is_empty() {
+            // SavedDraft excludes pending uploads and the separate secret editor.
+            // If restore_draft would decline, merge the original below before dropping it.
+            if on_session && existing.is_empty() && crate::send_failed::outbox::draft_empty(self) {
                 self.restore_draft(sent);
                 if let Some(next) = follow_up {
                     let mut combined = self.capture_draft(&draft);
@@ -543,10 +558,7 @@ impl App {
                     self.composer_ext.attach.echoes.retain(|e| e.1 != sent.id);
                     self.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).remove(&sent.draft, false);
                 }
-                let (quotes, secrets) = sent
-                    .prompt
-                    .map(|p| (p.comments, p.secrets))
-                    .unwrap_or_default();
+                let quotes = sent.prompt.map(|p| p.comments).unwrap_or_default();
                 let caret = sent.draft.text.len();
                 let original = crate::rewind::SavedDraft {
                     entry: sent.draft,
@@ -554,7 +566,7 @@ impl App {
                     files: sent.files,
                     dehydrated: Vec::new(),
                     paths: sent.paths,
-                    context: Vec::new(),
+                    context: sent.context,
                     quotes,
                 };
                 let mut combined = if existing.is_empty() || existing.same_words(&original) {
@@ -568,9 +580,6 @@ impl App {
                     merge_saved_drafts(&mut combined, next);
                 }
                 self.apply_draft(&draft, combined);
-                if on_session && !secrets.is_empty() {
-                    crate::session::composer::secrets::restore(self, secrets);
-                }
             }
         } else if let Some(next) = follow_up {
             let mut existing = self.capture_draft(&draft);

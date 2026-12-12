@@ -289,6 +289,38 @@ pub struct ModelPromotion {
 }
 
 impl Model {
+    /// A stale directory may remain visible across a temporary provider failure.
+    pub fn stale(&self) -> bool {
+        self.name.ends_with("（目录已过期）")
+    }
+
+    /// Only automatic recommendations exclude unverified manual entries. Explicit choices
+    /// are kept even if the vendor stops advertising them (selection.tsx:366-404).
+    pub fn chat_default(&self) -> bool {
+        self.chat_candidate() && !self.name.ends_with("（手填，未验证）")
+    }
+
+    pub fn chat_candidate(&self) -> bool {
+        if self.is_speed() || self.stale() {
+            return false;
+        }
+        if self.provider().starts_with("weilai-chat-group-")
+            && (self.group.to_ascii_lowercase().contains("image") || ["生图", "画图", "绘图"].iter().any(|key| self.group.contains(key))) {
+            return false;
+        }
+        let other = |value: &str| {
+            let lower = value.to_ascii_lowercase();
+            let mut words = lower.split(|c: char| !c.is_ascii_alphanumeric());
+            words.any(|word| matches!(word, "image" | "imagen" | "images" | "embedding" | "embeddings" | "embed"
+                | "whisper" | "tts" | "audio" | "speech" | "rerank" | "realtime" | "video" | "moderation"
+                | "flux" | "seedream" | "midjourney" | "dalle" | "music" | "sora" | "kling"
+                | "recraft" | "veo" | "ideogram" | "sdxl" | "sd3" | "kontext" | "cogview" | "wanx" | "kolors"
+                | "banana" | "jimeng" | "pixart" | "hidream" | "bagel"))
+                || ["dall-e", "nano-banana", "grok-imagine", "step-1x", "hi-dream", "生图", "画图", "绘图", "向量", "语音"].iter().any(|word| lower.contains(word))
+        };
+        !other(self.id()) && !other(&self.name)
+    }
+
     /// Builds a compact `Model` from `(provider, id, group, name)` with default flags/variants.
     pub fn new(
         provider: &str,

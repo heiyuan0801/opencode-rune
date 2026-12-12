@@ -51,6 +51,10 @@ impl QuoteHost for App {
         App::send_quote(self, key, from, tx)
     }
 
+    fn defer_quote_send(&mut self, key: u64) -> bool {
+        self.review_quote_editor(key)
+    }
+
     fn send_comment(&mut self, key: u64, from: Option<&str>, tx: &mut Tx) -> Option<Option<String>> {
         App::send_comment(self, key, false, from, tx)
     }

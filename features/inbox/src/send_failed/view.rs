@@ -46,6 +46,7 @@ fn footer_spec(host: &dyn SendFailedHost, id: &str) -> Option<FooterSpec> {
             Phase::Waiting { .. } => "Waiting to send…".to_owned(),
             Phase::Unconfirmed { why, .. } if why.is_empty() => "Checking delivery…".into(),
             Phase::Unconfirmed { why, .. } => format!("Checking delivery · {why}"),
+            Phase::Held { why } => format!("已暂停 · {why}"),
             Phase::Failed { why, .. } => format!("Not sent · {why}"),
             // The session's own status line says what it waits for.
             Phase::Accepted | Phase::Preparing => return None,

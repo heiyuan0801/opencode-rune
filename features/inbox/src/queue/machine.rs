@@ -9,7 +9,6 @@
 //! composer. Rows the server confirmed gone stay hidden until its events catch up (`gone`), each
 //! for at most `GONE_SECS`.
 
-use opencode_kit::client::PathAttachment;
 use opencode_kit::model::{Attachment, Delivery, InboxItem};
 use opencode_kit::wire_error::{WireError, WireKind};
 use rune::machine::{Attempt, Effects, Seq};
@@ -275,8 +274,10 @@ pub enum Effect {
     /// The composer gets its earlier draft back; with `keep`, what was typed into the edit of
     /// that prompt joins it (`edited` when the session was parked).
     Restore(Box<RestoreEdit>),
-    /// Words join what the composer holds: an undone prompt's, or a failed edit's.
-    Merge { text: String, files: Vec<Attachment>, paths: Vec<PathAttachment> },
+    /// Keep the original ID to resolve its path references and comments on undo.
+    Merge { id: String, text: String, files: Vec<Attachment> },
+    /// The complete edited draft must survive an asynchronous rewrite failure.
+    MergeEdit(Box<Draft>),
     Run { attempt: Attempt, operation: Operation },
     /// Stops the change at its next step; a request already sent still finishes.
     Abort { attempt: Attempt },
@@ -422,7 +423,7 @@ impl Queue {
                 if let Some(d) = self.doubt.take_if(|d| !ids.contains(&d.id))
                     && !delivered
                 {
-                    effects.push(Effect::Merge { text: d.text, files: d.files, paths: Vec::new() });
+                    effects.push(Effect::Merge { id: d.id, text: d.text, files: d.files });
                 }
                 effects
             }
@@ -666,8 +667,8 @@ impl Queue {
         let moved = active.operation.moved().to_vec();
         self.moved.extend(moved.iter().cloned());
         let mut effects = self.advance(&moved, base_rows, now);
-        if let Operation::Undo { text, files, .. } = active.operation {
-            effects.push(Effect::Merge { text, files, paths: Vec::new() });
+        if let Operation::Undo { id, text, files } = active.operation {
+            effects.push(Effect::Merge { id, text, files });
         }
         effects
     }
@@ -688,7 +689,7 @@ impl Queue {
         };
         match (returned, &mut self.state) {
             (Some(prompt), State::EditingWhileMutating { edit, .. }) => merge(&mut edit.stash, prompt),
-            (Some(prompt), _) => effects.push(Effect::Merge { text: prompt.entry.text, files: prompt.files, paths: prompt.paths }),
+            (Some(prompt), _) => effects.push(Effect::MergeEdit(Box::new(prompt))),
             (None, _) => {}
         }
         effects.extend(self.advance(&[], base_rows, now));

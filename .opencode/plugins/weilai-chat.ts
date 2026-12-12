@@ -1,9 +1,11 @@
-import { randomBytes } from "node:crypto"
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs"
+// WeiLai bundled: weilai-chat.ts
+import { createHash, randomBytes } from "node:crypto"
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { lookup } from "node:dns/promises"
 import { createServer } from "node:http"
 import { request as httpsRequest } from "node:https"
 import { isIP } from "node:net"
+import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { Credential, Integration, Model, Plugin, Provider, Rpc } from "@opencode/plugin"
@@ -213,11 +215,20 @@ const modelRPC = Rpc.define({
         additionalProperties: false,
       },
     },
+    modelAccess: {
+      input: rpcObject({ provider: rpcString, model: rpcString }, ["provider", "model"]),
+      output: rpcObject({ available: rpcBool, owner: rpcString }, ["available", "owner"]),
+    },
     refresh: {
       input: { type: "object", additionalProperties: false },
       output: {
         type: "object",
-        properties: { status: { enum: ["ready", "needs_auth", "unavailable"] } },
+        properties: {
+          status: { enum: ["ready", "needs_auth", "unavailable"] },
+          identity: { enum: ["connected", "needs_auth", "unconfirmed"] },
+          modelCount: rpcNumber, failedGroups: { type: "array", items: rpcString },
+          reason: rpcString, stale: rpcBool, message: rpcString,
+        },
         required: ["status"],
         additionalProperties: false,
       },
@@ -265,7 +276,40 @@ const modelRPC = Rpc.define({
   },
   events: {},
 })
-type RefreshResult = "ready" | "needs_auth" | "unavailable"
+type RefreshResult = {
+  status: "ready" | "needs_auth" | "unavailable"
+  identity: "connected" | "needs_auth" | "unconfirmed"
+  modelCount: number
+  failedGroups: string[]
+  reason: string
+  stale: boolean
+  message: string
+}
+
+function failureReason(error: unknown) {
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError") ? "timeout" : "offline"
+}
+
+function refreshResult(reason: string, count = 0, failedGroups: string[] = [], stale = false): RefreshResult {
+  const messages: Record<string, string> = {
+    ready: "已同步 " + count + " 个模型",
+    partial: "已同步 " + count + " 个模型，以下分组未加载：" + failedGroups.slice(0, 6).join("、") + "。可重新刷新",
+    needs_auth: "凭据已失效或无权限，请重新登录",
+    no_groups: "当前账号没有可用分组，请检查账号权限",
+    no_keys: "没有有效的分组密钥，请在 WeiLai.Chat 启用后刷新",
+    rejected: "分组密钥无效或无权限，请检查后刷新",
+    empty: "接口返回的模型列表为空，请检查模型权限后刷新",
+    timeout: "获取模型超时，请重新刷新",
+    offline: "暂时无法获取模型，请检查网络后刷新",
+    changed: "登录凭据已变更，请刷新当前账号",
+  }
+  const status = reason === "needs_auth" ? "needs_auth" : count && !stale ? "ready" : "unavailable"
+  return {
+    status, modelCount: count, failedGroups, reason, stale,
+    identity: status === "needs_auth" ? "needs_auth" : ["changed", "offline", "timeout"].includes(reason) ? "unconfirmed" : "connected",
+    message: (messages[reason] ?? messages.offline) + (stale ? "。上次目录已过期，仅供查看" : ""),
+  }
+}
 
 type GatewayModel = {
   id?: string
@@ -302,16 +346,6 @@ function loadCustomLimits(): Record<string, number> {
   }
 }
 
-function saveCustomLimits(map: Record<string, number>) {
-  try {
-    const file = limitsFilePath()
-    mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(file, JSON.stringify(map, null, 2) + "\n", "utf8")
-  } catch {
-    // Best-effort persistence on the server host.
-  }
-}
-
 function customLimitFor(overrides: Record<string, number>, pid: string, modelID: string): number | undefined {
   return overrides[pid + ":" + modelID] ?? overrides[modelID]
 }
@@ -337,10 +371,10 @@ const NON_CODING_MODEL =
   /(?:^|[-_/. :])(?:image|dall-e|imagen|midjourney|whisper|tts|audio|music|video|embed(?:ding)?|moderation|realtime|rerank)(?=$|[-_/. :0-9])|生图|画图|绘图|auto[-_ ]?review/i
 
 function isModelKey(value: unknown): value is string {
-  return typeof value === "string" && /^[^:\s]+:[^:\s][^\s]*$/.test(value)
+  return typeof value === "string" && /^[^:\s]+:[^:\s][^\r\n\0]*$/.test(value) && value === value.trim()
 }
 
-function modelKeyFor(model: Model.Info | undefined): string {
+function modelKeyFor(model: Pick<Model.Info, "providerID" | "id"> | undefined): string {
   return model ? model.providerID + ":" + model.id : ""
 }
 
@@ -358,11 +392,11 @@ function loadOrchestrateConfig(file: string): OrchestrateConfig {
   }
 }
 
-function saveOrchestrateConfig(file: string, config: OrchestrateConfig) {
+function saveOverrides(file: string, config: OrchestrateConfig | Record<string, number>) {
   mkdirSync(dirname(file), { recursive: true })
   const temp = file + "." + randomBytes(8).toString("hex") + ".tmp"
   try {
-    writeFileSync(temp, JSON.stringify(config, null, 2) + "\n", { encoding: "utf8", flag: "wx" })
+    writeFileSync(temp, JSON.stringify(config, null, 2) + "\n", { encoding: "utf8", flag: "wx", mode: 0o600 })
     renameSync(temp, file)
   } catch (error) {
     try { rmSync(temp, { force: true }) } catch { /* Preserve the write error. */ }
@@ -490,10 +524,18 @@ async function accountRequest<T>(path: string, signal: AbortSignal, options: Req
     redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
   })
-  const body = await response.json().catch(() => undefined) as { code?: number; message?: string; error?: string; detail?: string; data?: T } | undefined
-  const detail = body?.message || body?.detail || body?.error
-  if (!response.ok) throw new AccountError(response.status === 401 || response.status === 403, detail || `WeiLai.Chat 请求失败 (HTTP ${response.status})`)
-  if (!body || body.code !== 0 || body.data === undefined) throw new AccountError(false, detail || "WeiLai.Chat 返回了无效响应")
+  const body = await response.json().catch(() => undefined) as { code?: number; data?: T } | undefined
+  // Never forward a response body that could echo a password, OTP or token.
+  if (!response.ok || !body || body.code !== 0 || body.data == null) {
+    const status = response.ok ? body?.code : response.status
+    const unauthorized = status === 401 || status === 403
+    if (status === 429) throw new AccountError(false, "请求过于频繁，请稍后重试")
+    if (path === "/auth/login/2fa" && (unauthorized || status === 400)) {
+      throw new AccountError(true, "两步验证码无效或已过期，请输入新的 6 位动态验证码")
+    }
+    if (path === "/auth/login" && unauthorized) throw new AccountError(true, "登录未获授权，请检查邮箱、密码和账号状态")
+    throw new AccountError(unauthorized, response.ok ? "WeiLai.Chat 返回了无效响应" : `WeiLai.Chat 请求失败 (HTTP ${response.status})`)
+  }
   return body.data
 }
 
@@ -617,14 +659,14 @@ async function keyBalance(apiKey: string, signal: AbortSignal): Promise<Balance>
   }
 }
 
-function credentials(result: LoginResult, email?: string): Credential.OAuth {
-  if (!result.access_token) throw new AccountError(true, "登录成功但未返回访问令牌")
+function credentials(result: LoginResult, email?: string, previousRefresh = ""): Credential.OAuth {
+  if (typeof result.access_token !== "string" || !result.access_token.trim()) throw new AccountError(true, "登录成功但未返回访问令牌")
   const trimmed = email?.trim()
   return {
     type: "oauth",
     methodID: accountMethod,
     access: result.access_token,
-    refresh: result.refresh_token ?? "",
+    refresh: typeof result.refresh_token === "string" && result.refresh_token.trim() ? result.refresh_token : previousRefresh,
     expires: Date.now() + (result.expires_in ?? 1800) * 1000,
     ...(trimmed ? { metadata: { email: trimmed } } : {}),
   }
@@ -746,12 +788,16 @@ async function groupModels(access: string, signal: AbortSignal) {
   const options = { headers: { Authorization: "Bearer " + access, "Accept-Language": "zh-CN" } }
   const groups = await accountRequest<Group[]>("/groups/available", signal, options)
   const keys: KeyEntry[] = []
-  for (let page = 1; ; page++) {
+  if (!Array.isArray(groups)) throw new AccountError(false)
+  for (let page = 1; groups.length; page++) {
+    signal.throwIfAborted()
     const result = await accountRequest<{ items: KeyEntry[]; pages: number }>(
       "/keys?page_size=100&status=active&page=" + page, signal, options,
     )
+    if (!Array.isArray(result?.items)) throw new AccountError(false)
     keys.push(...result.items)
-    if (page >= result.pages) break
+    if (!result.items.length || page >= result.pages) break
+    if (!Number.isSafeInteger(result.pages)) throw new AccountError(false)
   }
   const eligible = new Map<number, KeyEntry[]>()
   for (const key of keys) {
@@ -761,14 +807,24 @@ async function groupModels(access: string, signal: AbortSignal) {
     eligible.set(key.group_id, entries)
   }
   const records: GroupModels[] = []
+  const failures = new Map<number, string>()
   // Limit concurrent discovery calls and keep each group's active key separate.
   for (let i = 0; i < groups.length; i += 4) {
     const batch = await Promise.all(groups.slice(i, i + 4).map(async (group) => {
       const id = Provider.ID.make("weilai-chat-group-" + group.id)
+      let reason = "no_keys"
       for (const { key } of eligible.get(group.id) ?? []) {
+        signal.throwIfAborted()
         if (!key) continue
-        const result = await readModels(key, signal, group.platform).catch(() => undefined)
-        if (result?.type !== "ready" || !result.models.length) continue
+        const result = await readModels(key, signal, group.platform).catch((error) => {
+          reason = failureReason(error)
+          return undefined
+        })
+        if (!result) continue
+        if (result.type !== "ready" || !result.models.length) {
+          reason = result.type === "needs_auth" ? "rejected" : "empty"
+          continue
+        }
         const pkg = packageForPlatform(group.platform)
         return {
           info: { ...info, id, name: group.name, package: pkg, activation: "enabled", integrationID, settings: { baseURL, apiKey: false } },
@@ -777,11 +833,17 @@ async function groupModels(access: string, signal: AbortSignal) {
           models: result.models.map((model) => ({ ...model, providerID: id })),
         } satisfies GroupModels
       }
+      failures.set(group.id, reason)
       return undefined
     }))
     records.push(...batch.filter((record) => record !== undefined))
   }
-  return records
+  const bad = groups.filter((group) => failures.has(group.id))
+  const names = bad.map((group) => group.name)
+  const reasons = [...failures.values()]
+  const reason = !groups.length ? "no_groups" : records.length ? (bad.length ? "partial" : "ready")
+    : ["timeout", "offline", "rejected", "empty", "no_keys"].find((value) => reasons.includes(value)) ?? "empty"
+  return { records, reason, names, eligible, failures }
 }
 
 const IMAGE_MODEL = /(?:^|[-_/. :])(?:image|imagen|dall-e|flux|seedream|midjourney|grok-imagine|recraft|ideogram|cogview|wanx|kolors|sdxl|sd3|banana|kontext|jimeng|pixart|hi[-_ ]?dream|bagel|step[-_ ]?1x|mj)(?=$|[-_/. :0-9])|生图|画图|绘图/i
@@ -1148,7 +1210,40 @@ function storeImages(data: ImageData[], model: ImageModel, prompt: string, size:
   }
 }
 
-export default Plugin.define({
+// Local server plugins are standalone files. Discovery loads both scopes before deduplicating
+// IDs (packages/core/src/plugin/supervisor.ts). Only one managed copy may own the hooks.
+function usesGlobalCopy() {
+  const history = [
+    "3f9281f6da4974ac5867edd7b780aa09a8c6ddfb385dc7c0e707135ba4a9e9c1",
+    "9db36ad316d34dddf370897e7a68b927ef20feec92527bafcf41b445b49319d0",
+    "3ab63037886f3055044296c68706c0f60611432b60327b932e8e69c72e769906",
+    "4edd17cc78539d2134affe7396a4411ad5b20be9004b921dee9ce171b3ad02a2"
+  ]
+  for (const suffix of ["", ".disabled"]) {
+    const path = join(configDir(), "plugins", "weilai-chat.ts" + suffix)
+    try {
+      const stat = lstatSync(path)
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) continue
+      if (realpathSync(fileURLToPath(import.meta.url)) === realpathSync(path)) return false
+      const source = readFileSync(path, "utf8").replaceAll("\r\n", "\n")
+      const digest = createHash("sha256").update(source).digest("hex")
+      if (history.includes(digest)) return true
+      const receipts = join(configDir(), ".weilai-bundled")
+      if (lstatSync(receipts, { throwIfNoEntry: false })?.isDirectory()
+        && lstatSync(join(receipts, "weilai-chat.ts." + digest), { throwIfNoEntry: false })?.isFile()) return true
+      // Uninstalled source copies have no receipts. Match the actual entry, as the manager does.
+      if (source.startsWith("// WeiLai bundled: weilai-chat.ts\n")
+        && source.includes('Plugin.define({\n  id: "rune.provider.weilai-chat",')
+        && source.includes("\n    await ctx.rpc.register(modelRPC,")) return true
+    } catch { /* This file can also be installed without a global copy. */ }
+  }
+  return false
+}
+
+export default usesGlobalCopy() ? Plugin.define({
+  id: "rune.provider.weilai-chat.project",
+  async setup() {},
+}) : Plugin.define({
   id: "rune.provider.weilai-chat",
   async setup(ctx) {
     type Connection = NonNullable<Awaited<ReturnType<typeof ctx.integration.connection.active>>>
@@ -1156,19 +1251,39 @@ export default Plugin.define({
     let inventory: Inventory | undefined
     let groups: readonly GroupModels[] = []
     let groupAuth: Connection | undefined
+    type Resolved = NonNullable<Awaited<ReturnType<typeof ctx.integration.connection.resolve>>>
+    const catalogOwner = (c: Connection, value: Resolved) => createHash("sha256")
+      .update(JSON.stringify([c.type === "credential" ? c.id : "", value.type,
+        value.type === "key" ? value.key : value.type === "oauth" ? value.access : ""])).digest("hex")
+    // OAuth token renewal keeps the account; replacing an API key may change it
+    // without replacing the host credential row. Store only a scoped fingerprint.
+    const accountBinding = (connection: Extract<Connection, { type: "credential" }>, owner: string) =>
+      createHash("sha256").update(connection.method === "key" ? owner : connection.id).digest("hex")
+    type Catalog = { type: "empty" } | { type: "live" | "stale"; owner: string }
+    let catalog: Catalog = { type: "empty" }
     let customLimits = loadCustomLimits()
     const orchestrateFile = join(configDir(), "weilai-orchestrate.json")
     let orchestrateConfig = loadOrchestrateConfig(orchestrateFile)
 
     const resolveOrchestrateRoles = () => {
-      const available = [...groups.flatMap((group) => group.models), ...(inventory?.models ?? [])]
-      const byKey = new Map(available.map((model) => [modelKeyFor(model), model]))
-      const models = available.filter((model) => !NON_CODING_MODEL.test(model.id) && !NON_CODING_MODEL.test(model.name))
+      const available = [
+        ...groups.filter((entry) => !IMAGE_GROUP.test(entry.group.name)).flatMap((group) => group.models),
+        ...(inventory?.models ?? []),
+      ]
+      const models = available.filter((model) => !NON_CODING_MODEL.test(model.id) && !NON_CODING_MODEL.test(model.name)
+        && !IMAGE_MODEL.test(model.id) && !IMAGE_MODEL.test(model.name))
       const resolve = (role: OrchestrateRole, candidates = models) => {
         const customKey = orchestrateConfig[role]
-        const override = customKey === undefined ? undefined : byKey.get(customKey)
-        const defaultModel = pickRoleModel(role, candidates)
-        return { model: override ?? defaultModel, defaultModelKey: modelKeyFor(defaultModel), custom: override !== undefined }
+        const defaultModel = catalog.type === "live" ? pickRoleModel(role, candidates) : undefined
+        // The local catalog only contains WeiLai.Chat. A configured reference can
+        // belong to another provider or temporarily be offline. Keep the exact
+        // binding and let the worker check its own workspace before dispatch.
+        const sep = customKey?.indexOf(":") ?? -1
+        const model = customKey ? {
+          providerID: Provider.ID.make(customKey.slice(0, sep)),
+          id: Model.ID.make(customKey.slice(sep + 1)),
+        } : defaultModel
+        return { model, defaultModelKey: modelKeyFor(defaultModel), custom: !!customKey }
       }
       const frontend = resolve("weilai-frontend")
       const backend = resolve("weilai-backend")
@@ -1191,7 +1306,8 @@ export default Plugin.define({
     const { signal } = controller
 
     const withCustomLimits = (pid: string, models: readonly Model.Info[]): readonly Model.Info[] =>
-      models.map((m) => {
+      models.map((entry) => {
+        const m = catalog.type === "stale" ? { ...entry, name: entry.name + "（目录已过期）" } : entry
         const override = customLimitFor(customLimits, pid, m.id)
         if (!override) return m
         return { ...m, limit: { context: override, output: Math.min(m.limit.output, override) } }
@@ -1221,7 +1337,9 @@ export default Plugin.define({
         },
         refresh: async (credential) => {
           if (!credential.refresh) return credential
-          const next = credentials(await accountPost(signal, "/auth/refresh", { refresh_token: credential.refresh }))
+          const result = await accountPost(signal, "/auth/refresh", { refresh_token: credential.refresh })
+          // A successful renewal need not rotate the refresh token.
+          const next = credentials(result, undefined, credential.refresh)
           return credential.metadata ? { ...next, metadata: credential.metadata } : next
         },
         label: (credential) => {
@@ -1239,7 +1357,14 @@ export default Plugin.define({
     })
 
     await ctx.session.hook("http.request", async (event) => {
-      if (!event.model.providerID.startsWith("weilai-chat-group-")) return
+      if (event.model.providerID !== providerID && !event.model.providerID.startsWith("weilai-chat-group-")) return
+      const active = await ctx.integration.connection.active(integrationID)
+      const value = active?.type === "credential" ? await ctx.integration.connection.resolve(active) : undefined
+      if (catalog.type !== "live" || !active || !value || catalogOwner(active, value) !== catalog.owner) {
+        event.response = new Response("WeiLai.Chat 模型未确认，请刷新或手动切换", { status: 403 })
+        return
+      }
+      if (event.model.providerID === providerID) return
       const group = groups.find((item) => item.info.id === event.model.providerID)
       const url = new URL(event.request.url)
       const connection = await ctx.integration.connection.active(integrationID)
@@ -1264,95 +1389,143 @@ export default Plugin.define({
       }
     })
 
-    type Refresh = { type: "idle" } | { type: "refreshing"; done: Promise<RefreshResult> }
-    const refreshState: { current: Refresh } = { current: { type: "idle" } }
+    type Refresh = { type: "idle" } | { type: "refreshing"; done: Promise<RefreshResult>; cancel: AbortController }
+    let refreshState: Refresh = { type: "idle" }
+    let generation = 0
+    const invalidateRefresh = () => {
+      generation++
+      if (refreshState.type === "refreshing") refreshState.cancel.abort()
+      refreshState = { type: "idle" }
+    }
 
-    const publish = async (next: Inventory | undefined) => {
-      if (signal.aborted || (next === undefined && inventory === undefined)) return
-      inventory = next
+    const reload = async () => {
       await ctx.provider.reload()
       await ctx.agent.reload()
     }
 
-    const clearGroups = async () => {
-      groupAuth = undefined
-      if (!groups.length) return
+    const clearCatalog = async () => {
+      const hadModels = !!inventory || groups.length > 0
+      inventory = undefined
       groups = []
-      await ctx.provider.reload()
-      await ctx.agent.reload()
+      groupAuth = undefined
+      catalog = { type: "empty" }
+      if (hadModels && !signal.aborted) await reload()
     }
 
-    const update = async (): Promise<RefreshResult> => {
-      const connection = await ctx.integration.connection.active(providerID)
-      if (connection?.type === "credential" && connection.method === "oauth") {
-        const session = await ctx.integration.connection.resolve(connection)
-        if (session?.type !== "oauth") {
-          await clearGroups()
-          return "needs_auth"
-        }
-        await publish(undefined)
-        try {
-          const next = await groupModels(session.access, signal)
-          const current = await ctx.integration.connection.active(integrationID)
-          if (signal.aborted || current?.type !== "credential" || current.id !== connection.id) return "unavailable"
-          const changed = groupAuth?.type !== "credential" || groupAuth.id !== connection.id || JSON.stringify(groups.map(({ info, models }) => ({ info, models }))) !==
-            JSON.stringify(next.map(({ info, models }) => ({ info, models })))
-          groupAuth = connection
-          groups = next
-          if (changed) {
-            await ctx.provider.reload()
-            await ctx.agent.reload()
-          }
-          return "ready"
-        } catch (error) {
-          if (error instanceof AccountError && error.unauthorized) {
-            await clearGroups()
-            return "needs_auth"
-          }
-          return "unavailable"
-        }
+    const expire = async (reason: string, failedGroups: string[] = [], removed = false) => {
+      const count = inventory?.models.length ?? groups.reduce((n, g) => n + g.models.length, 0)
+      if (catalog.type !== "empty" && count && (catalog.type === "live" || removed)) {
+        catalog = { type: "stale", owner: catalog.owner }
+        await reload()
       }
-      await clearGroups()
-      if (!connection || connection.type !== "credential" || connection.method !== "key") {
-        await publish(undefined)
-        return "needs_auth"
+      return refreshResult(reason, count, failedGroups, count > 0)
+    }
+
+    const update = async (epoch: number, request: AbortSignal): Promise<RefreshResult> => {
+      const connection = await ctx.integration.connection.active(providerID)
+      if (signal.aborted || epoch !== generation) return refreshResult("changed")
+      if (connection?.type !== "credential" || !["oauth", "key"].includes(connection.method)) {
+        await clearCatalog()
+        return refreshResult("needs_auth")
       }
       const credential = await ctx.integration.connection.resolve(connection)
-      if (credential?.type !== "key" || !credential.key.trim()) {
-        await publish(undefined)
-        return "needs_auth"
+      if (epoch !== generation || signal.aborted) return refreshResult("changed")
+      if (!credential || !(credential.type === "oauth" ? credential.access :
+        credential.type === "key" ? credential.key.trim() : "")) {
+        await clearCatalog()
+        return refreshResult("needs_auth")
       }
-      const result = await readModels(credential.key.trim(), signal)
-      if (signal.aborted) return "unavailable"
-      if (result.type === "needs_auth") {
-        await publish(undefined)
-        if (!connection.status) {
-          await ctx.integration.connection.status({
-            integrationID: providerID,
-            connection,
-            status: { status: "needs_auth", message: "WeiLai.Chat rejected this API key.", url: keysURL },
-          })
+      const owner = catalogOwner(connection, credential)
+      if (catalog.type !== "empty" && catalog.owner !== owner) await clearCatalog()
+      if (epoch !== generation || signal.aborted) return refreshResult("changed")
+      let ownerConnection = connection
+      const current = async () => {
+        if (epoch !== generation || signal.aborted) return false
+        const active = await ctx.integration.connection.active(providerID)
+        if (active?.type !== "credential" || active.id !== connection.id || active.method !== connection.method) return false
+        const resolved = await ctx.integration.connection.resolve(active)
+        if (!resolved || signal.aborted || generation !== epoch || catalogOwner(active, resolved) !== owner) return false
+        ownerConnection = active
+        return true
+      }
+      const setAuthStatus = async (rejected: boolean) => {
+        // Only the current credential may be marked expired. Rejections of
+        // individual group keys are inventory errors, not a failed sign-in.
+        if (!await current()) return false
+        if (!!ownerConnection.status === rejected) return true
+        const key = connection.method === "key"
+        await ctx.integration.connection.status({
+          integrationID: providerID, connection: ownerConnection,
+          status: rejected ? {
+            status: "needs_auth",
+            message: key ? "WeiLai.Chat API Key 已失效或无权限" : "WeiLai.Chat 登录已失效或无权限",
+            url: key ? keysURL : origin,
+          } : undefined,
+        })
+        // Resolving a credential marked as expired may itself be refused.
+        return rejected ? generation === epoch && !signal.aborted : current()
+      }
+      const rejected = async () => {
+        if (epoch !== generation || signal.aborted) return refreshResult("changed")
+        await clearCatalog()
+        return refreshResult(await setAuthStatus(true) ? "needs_auth" : "changed")
+      }
+      try {
+        if (credential.type === "oauth" && connection.method === "oauth") {
+          const next = await groupModels(credential.access, request)
+          if (!await setAuthStatus(false) || epoch !== generation || signal.aborted) return refreshResult("changed")
+          const transient = (id: number) => ["offline", "timeout"].includes(next.failures.get(id) ?? "")
+          if (!next.records.length && ["offline", "timeout"].includes(next.reason)) {
+            // Never retain a removed group or an inactive key after a successful account read.
+            const retained = groups.filter((item) => transient(item.group.id) &&
+              next.eligible.get(item.group.id)?.some((row) => row.key === item.key))
+            if (!retained.length) {
+              await clearCatalog()
+              return refreshResult(next.reason, 0, next.names)
+            }
+            const removed = retained.length !== groups.length
+            groups = retained
+            return expire(next.reason, next.names, removed)
+          }
+          const changed = catalog.type !== "live" || JSON.stringify(groups) !== JSON.stringify(next.records)
+          groups = next.records
+          groupAuth = ownerConnection
+          catalog = { type: "live", owner }
+          if (changed) await reload()
+          return refreshResult(next.reason, groups.reduce((n, g) => n + g.models.length, 0), next.names)
         }
-        return "needs_auth"
+        if (credential.type !== "key" || connection.method !== "key") {
+          await clearCatalog()
+          return refreshResult("needs_auth")
+        }
+        const result = await readModels(credential.key.trim(), request)
+        if (result.type === "needs_auth") return await current() ? rejected() : refreshResult("changed")
+        if (!await setAuthStatus(false) || epoch !== generation || signal.aborted) return refreshResult("changed")
+        const changed = catalog.type !== "live" || JSON.stringify(inventory?.models) !== JSON.stringify(result.models)
+        inventory = { connection: ownerConnection, models: result.models }
+        catalog = { type: "live", owner }
+        if (changed) await reload()
+        return refreshResult(result.models.length ? "ready" : "empty", result.models.length)
+      } catch (error) {
+        if (!await current() || epoch !== generation || signal.aborted) return refreshResult("changed")
+        if (error instanceof AccountError && error.unauthorized) return rejected()
+        return expire(failureReason(error))
       }
-      if (connection.status) {
-        await ctx.integration.connection.status({ integrationID: providerID, connection, status: undefined })
-      }
-      if (
-        inventory?.connection.type === "credential" &&
-        inventory.connection.id === connection.id &&
-        JSON.stringify(inventory.models) === JSON.stringify(result.models)
-      ) return "ready"
-      await publish({ connection, models: result.models })
-      return "ready"
     }
 
-    const refresh = () => {
-      if (refreshState.current.type === "refreshing") return refreshState.current.done
-      const done = update()
-        .catch((): RefreshResult => "unavailable")
-        .finally(() => { refreshState.current = { type: "idle" } })
-      refreshState.current = { type: "refreshing", done }
+    const refresh = (): Promise<RefreshResult> => {
+      if (refreshState.type === "refreshing") return refreshState.done
+      const epoch = generation
+      const cancel = new AbortController()
+      const request = AbortSignal.any([signal, cancel.signal, AbortSignal.timeout(35_000)])
+      const done = update(epoch, request).catch(async (): Promise<RefreshResult> => {
+        if (generation !== epoch || signal.aborted) return refreshResult("changed")
+        // If the owner itself cannot be resolved we cannot safely present a previous account.
+        await clearCatalog().catch(() => {})
+        return refreshResult("offline")
+      }).then((result) => generation === epoch && !signal.aborted ? result : refreshResult("changed"))
+        .finally(() => { if (refreshState.type === "refreshing" && refreshState.done === done) refreshState = { type: "idle" } })
+      refreshState = { type: "refreshing", done, cancel }
       return done
     }
 
@@ -1364,13 +1537,23 @@ export default Plugin.define({
         if (connection?.type !== "credential") return balanceResult("needs_auth")
         method = connection.method === "oauth" ? "account" : "key"
         const current = await ctx.integration.connection.resolve(connection)
-        if (current?.type === "key" && current.key.trim()) return await keyBalance(current.key.trim(), deadline)
+        // An account switch can complete while the old balance, email and subscriptions are in flight.
+        const verified = async (result: Balance, expected: Resolved) => {
+          const latest = await ctx.integration.connection.active(integrationID)
+          if (latest?.type === "credential" && latest.id === connection.id && latest.method === connection.method) {
+            const resolved = await ctx.integration.connection.resolve(latest)
+            if (resolved && !deadline.aborted && catalogOwner(latest, resolved) === catalogOwner(connection, expected)) return result
+          }
+          return balanceResult("unavailable", null, deadline.aborted ? "查询超时，请重试。" : "账号已变更，请重新查询。")
+        }
+        if (current?.type === "key" && current.key.trim()) return await verified(await keyBalance(current.key.trim(), deadline), current)
         if (current?.type !== "oauth" || !current.access) return balanceResult("needs_auth", method)
 
         const options = (access: string) => ({
           headers: { Authorization: "Bearer " + access, "Accept-Language": "zh-CN" },
         })
         let auth = options(current.access)
+        let owner = current
         let profile: unknown
         try {
           profile = await accountRequest<unknown>("/auth/me", deadline, auth)
@@ -1382,6 +1565,7 @@ export default Plugin.define({
             return balanceResult("needs_auth", method, "登录已过期，请重新连接 WeiLai.Chat。")
           }
           auth = options(renewed.access)
+          owner = renewed
           profile = await accountRequest<unknown>("/auth/me", deadline, auth)
         }
 
@@ -1399,10 +1583,10 @@ export default Plugin.define({
         const balance = amount(user.balance)
         const message = balance === null ? "WeiLai.Chat 未返回余额，可在网页端查看。"
           : [active, progress, summary].every((item) => item.status === "rejected") ? "暂时无法读取订阅额度。" : null
-        return {
+        return await verified({
           ...balanceResult("ready", "account", message), balance, subscriptions,
-          email: displayText(user.email ?? current.metadata?.email),
-        }
+          email: displayText(user.email ?? owner.metadata?.email),
+        }, owner)
       } catch (error) {
         if (error instanceof AccountError && error.unauthorized) {
           return balanceResult("needs_auth", method, "登录已过期，请重新连接 WeiLai.Chat。")
@@ -1419,9 +1603,9 @@ export default Plugin.define({
       const sameConnection = (candidate?: Connection) =>
         candidate?.type === "credential" && connection?.type === "credential" && candidate.id === connection.id
       const loaded = connection.method === "oauth" ? sameConnection(groupAuth) : sameConnection(inventory?.connection)
-      if ((!groups.length && !inventory) || !loaded) {
+      if ((!groups.length && !inventory) || !loaded || catalog.type !== "live") {
         const result = await refresh()
-        if (result !== "ready") return { status: result, models: [], connection }
+        if (result.status !== "ready") return { status: result.status, models: [], connection }
         connection = await ctx.integration.connection.active(integrationID)
       }
       if (connection?.type !== "credential") return { status: "needs_auth" as const, models: [], connection }
@@ -1586,9 +1770,21 @@ export default Plugin.define({
       readImage: async (raw) => readStoredImage(fields(raw).id),
       deleteImageHistory: async (raw) => deleteStoredImages(raw),
       getBalance: async (_, request) => getBalance(request.signal),
+      modelAccess: async (raw) => {
+        const input = fields(raw)
+        const connection = await ctx.integration.connection.active(providerID)
+        const value = connection?.type === "credential" ? await ctx.integration.connection.resolve(connection) : undefined
+        if (!connection || connection.type !== "credential" || !value || catalog.type !== "live" ||
+            catalogOwner(connection, value) !== catalog.owner) return { available: false, owner: "" }
+        const models = input.provider === providerID ? inventory?.models : groups.find((g) => g.info.id === input.provider)?.models
+        if (!models?.some((m) => m.id === input.model)) return { available: false, owner: "" }
+        return { available: true, owner: accountBinding(connection, catalog.owner) }
+      },
       refresh: async () => {
-        if (refreshState.current.type === "refreshing") await refreshState.current.done
-        return { status: await refresh() }
+        // A sign-in also emits a credential event. Join its request unless it
+        // belonged to a previous account, then resolve the new one once.
+        const result = await refresh()
+        return result.reason === "changed" && !signal.aborted ? refresh() : result
       },
       getOrchestrateConfig: async () => ({ roles: buildOrchestrateRoles() }),
       setOrchestrateRole: async (raw) => {
@@ -1603,7 +1799,7 @@ export default Plugin.define({
           const next = loadOrchestrateConfig(orchestrateFile)
           if (isModelKey(modelKey)) next[role] = modelKey
           else delete next[role]
-          saveOrchestrateConfig(orchestrateFile, next)
+          saveOverrides(orchestrateFile, next)
           orchestrateConfig = next
           await ctx.agent.reload()
           return { ok: true, roles: buildOrchestrateRoles() }
@@ -1615,16 +1811,17 @@ export default Plugin.define({
         const input = raw as { key?: unknown; context?: unknown } | undefined
         const key = typeof input?.key === "string" ? input.key.trim() : ""
         if (!key) return { ok: false }
-        if (typeof input?.context === "number" && Number.isSafeInteger(input.context) && input.context >= 1024) {
-          customLimits = { ...customLimits, [key]: input.context }
-        } else {
-          const next = { ...customLimits }
-          delete next[key]
+        const next = loadCustomLimits()
+        if (input?.context == null) delete next[key]
+        else if (typeof input.context === "number" && Number.isSafeInteger(input.context)
+            && input.context >= 1024 && input.context <= 100_000_000) next[key] = input.context
+        else return { ok: false }
+        try {
+          saveOverrides(limitsFilePath(), next)
           customLimits = next
-        }
-        saveCustomLimits(customLimits)
-        await ctx.provider.reload()
-        return { ok: true }
+          await ctx.provider.reload()
+          return { ok: true }
+        } catch { return { ok: false } }
       },
     })
 
@@ -1635,8 +1832,11 @@ export default Plugin.define({
           signal,
         })) {
           if (event.data.integrationID !== providerID) continue
-          if (refreshState.current.type === "refreshing") await refreshState.current.done
-          if (!signal.aborted) await refresh()
+          invalidateRefresh()
+          await clearCatalog().catch(() => {
+            if (!signal.aborted) console.warn("WeiLai.Chat catalog reset failed.")
+          })
+          if (!signal.aborted) void refresh()
         }
       } catch {
         if (!signal.aborted) console.warn("WeiLai.Chat credential event subscription ended.")

@@ -371,21 +371,28 @@ impl SettingsHost for App {
     }
 
     fn set_model_context_limit(&mut self, key: &str, limit: Option<u64>, tx: &mut Tx) {
+        let previous = self.composer_ext.pickers.prefs.context_limit(key);
         self.composer_ext.pickers.prefs.set_context_limit(key, limit);
         tx.instant();
-        if key.starts_with("weilai-chat") {
-            let key_owned = key.to_owned();
-            self.job(move |srv| {
-                let _ = srv.write(
-                    "POST",
-                    "/api/rpc/rune.weilai-chat/setContextLimit",
-                    Some(serde_json::json!({ "input": { "key": key_owned, "context": limit } })),
-                );
-                Box::new(|s: &mut App, _: &mut Tx| {
-                    s.sync_catalogs(None);
-                }) as crate::jobs::Apply
-            });
-        }
+        if !key.starts_with("weilai-chat") && !key.starts_with("custom-openai-") { return; }
+        let Some(server) = self.live_server_ref().map(|srv| srv.base.clone()) else { return };
+        let key = key.to_owned();
+        self.job(move |srv| {
+            let saved = srv.write(
+                "POST", "/api/rpc/rune.weilai-chat/setContextLimit",
+                Some(serde_json::json!({ "input": { "key": key, "context": limit } })),
+            ).is_ok_and(|reply| reply["output"]["ok"] == true);
+            Box::new(move |s: &mut App, tx: &mut Tx| {
+                if s.live_server_ref().is_none_or(|srv| srv.base != server)
+                    || s.composer_ext.pickers.prefs.context_limit(&key) != limit { return; }
+                if !saved {
+                    s.composer_ext.pickers.prefs.set_context_limit(&key, previous);
+                    crate::status_toast::say(s, "上下文上限未确认", "请检查插件状态，刷新后重试");
+                }
+                s.sync_catalogs(None);
+                tx.instant();
+            }) as Apply
+        });
     }
 
     fn orchestrate_roles(&self) -> Vec<host::OrchestrateRole> {

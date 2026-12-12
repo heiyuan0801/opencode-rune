@@ -2,7 +2,7 @@
 //! (`POST /api/rpc/rune.weilai-team/*`).
 
 use std::cell::Cell;
-use std::time::Duration;
+use super::sync::{SyncEvent, TeamSync};
 
 use opencode_kernel::{OverlayEntry, OverlayEvent, OverlayKind, Slot};
 use rune::{TextEdit, Tx};
@@ -13,7 +13,6 @@ use crate::jobs::Apply;
 use crate::pickers::PickerHost as _;
 
 pub const OVERLAY_ID: &str = "dialog.weilai_team_create";
-const POLL_INTERVAL_S: f64 = 3.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkerStatus {
@@ -21,18 +20,28 @@ pub enum WorkerStatus {
     Idle,
     Busy,
     Queued,
+    Stopping,
+    Paused,
+    Review,
     Error,
     Archived,
 }
 
 impl WorkerStatus {
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str, phase: &str) -> Self {
+        match phase {
+            "manual" | "model" | "failed" => return Self::Paused,
+            "unknown" | "legacy" | "stopFailed" => return Self::Review,
+            "stopping" => return Self::Stopping,
+            _ => {}
+        }
         match raw {
             "busy" => Self::Busy,
             "queued" => Self::Queued,
             "error" => Self::Error,
             "archived" => Self::Archived,
-            _ => Self::Idle,
+            "idle" => Self::Idle,
+            _ => Self::Error,
         }
     }
 
@@ -41,7 +50,7 @@ impl WorkerStatus {
     }
 
     pub const fn is_running(self) -> bool {
-        matches!(self, Self::Busy | Self::Queued)
+        matches!(self, Self::Busy | Self::Queued | Self::Stopping)
     }
 
     pub const fn label(self) -> &'static str {
@@ -49,6 +58,9 @@ impl WorkerStatus {
             Self::Idle => "空闲",
             Self::Busy => "运行中",
             Self::Queued => "排队中",
+            Self::Stopping => "停止中",
+            Self::Paused => "已暂停",
+            Self::Review => "待核对",
             Self::Error => "异常",
             Self::Archived => "已归档",
         }
@@ -66,6 +78,7 @@ pub struct TeamWorkerView {
     pub status: WorkerStatus,
     pub worktree: Option<String>,
     pub queued_count: u32,
+    pub(super) queue: Box<super::queue::Details>,
     pub last_summary: String,
     pub last_report_id: Option<String>,
     pub updated_at: i64,
@@ -174,37 +187,8 @@ impl CreateModalState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub enum TeamSync {
-    #[default]
-    Idle,
-    Loading { server: String },
-    Ready { server: String, teams: Vec<TeamView> },
-    Refreshing { server: String, teams: Vec<TeamView> },
-    Unavailable { server: String },
-}
-
-impl TeamSync {
-    pub fn server(&self) -> Option<&str> {
-        match self {
-            Self::Idle => None,
-            Self::Loading { server }
-            | Self::Ready { server, .. }
-            | Self::Refreshing { server, .. }
-            | Self::Unavailable { server } => Some(server.as_str()),
-        }
-    }
-
-    pub fn teams(&self) -> &[TeamView] {
-        match self {
-            Self::Ready { teams, .. } | Self::Refreshing { teams, .. } => teams,
-            Self::Idle | Self::Loading { .. } | Self::Unavailable { .. } => &[],
-        }
-    }
-}
-
 pub struct TeamStore {
-    pub sync: TeamSync,
+    pub(super) sync: TeamSync,
     pub modal: CreateModalState,
     pub last_poll_s: Cell<f64>,
     pub load_queued_for: std::cell::RefCell<Option<String>>,
@@ -227,121 +211,6 @@ pub(crate) fn slot_version(s: &App) -> u64 {
     s.kernel.slots.version(&TEAM_SLOT)
 }
 
-pub enum SyncEvent {
-    EnsureLoaded { server: String },
-    Refresh { server: String },
-    Loaded { server: String, teams: Vec<TeamView> },
-    Failed { server: String },
-    UpsertTeam { server: String, team: TeamView },
-    RemoveTeam { server: String, team_id: String },
-}
-
-pub enum SyncEffect {
-    None,
-    FetchTeams,
-}
-
-fn upsert_team_in(teams: &mut Vec<TeamView>, team: TeamView) {
-    if !team.is_active() {
-        teams.retain(|t| t.id != team.id);
-        return;
-    }
-    if let Some(slot) = teams.iter_mut().find(|t| t.id == team.id) {
-        *slot = team;
-    } else {
-        teams.insert(0, team);
-    }
-}
-
-pub fn step_sync(sync: &mut TeamSync, ev: SyncEvent) -> (bool, SyncEffect) {
-    match ev {
-        SyncEvent::EnsureLoaded { server } => {
-            if sync.server() == Some(server.as_str()) {
-                return (false, SyncEffect::None);
-            }
-            *sync = TeamSync::Loading { server };
-            (true, SyncEffect::FetchTeams)
-        }
-        SyncEvent::Refresh { server } => match std::mem::take(sync) {
-            TeamSync::Loading { server: cur } if cur == server => {
-                *sync = TeamSync::Loading { server: cur };
-                (false, SyncEffect::None)
-            }
-            TeamSync::Refreshing { server: cur, teams } if cur == server => {
-                *sync = TeamSync::Refreshing { server: cur, teams };
-                (false, SyncEffect::None)
-            }
-            TeamSync::Ready { server: cur, teams } if cur == server => {
-                *sync = TeamSync::Refreshing { server: cur, teams };
-                (false, SyncEffect::FetchTeams)
-            }
-            _ => {
-                *sync = TeamSync::Loading { server };
-                (true, SyncEffect::FetchTeams)
-            }
-        },
-        SyncEvent::Loaded { server, teams } => {
-            let active: Vec<TeamView> = teams.into_iter().filter(TeamView::is_active).collect();
-            match std::mem::take(sync) {
-                TeamSync::Loading { server: cur } if cur == server => {
-                    *sync = TeamSync::Ready { server, teams: active };
-                    (true, SyncEffect::None)
-                }
-                TeamSync::Refreshing { server: cur, teams: prev } if cur == server => {
-                    let changed = prev != active;
-                    *sync = TeamSync::Ready { server, teams: active };
-                    (changed, SyncEffect::None)
-                }
-                TeamSync::Ready { server: cur, teams: prev } if cur == server => {
-                    let changed = prev != active;
-                    *sync = TeamSync::Ready { server, teams: active };
-                    (changed, SyncEffect::None)
-                }
-                other => {
-                    *sync = other;
-                    (false, SyncEffect::None)
-                }
-            }
-        }
-        SyncEvent::Failed { server } => match std::mem::take(sync) {
-            TeamSync::Loading { server: cur } if cur == server => {
-                *sync = TeamSync::Unavailable { server };
-                (true, SyncEffect::None)
-            }
-            TeamSync::Refreshing { server: cur, teams } if cur == server => {
-                *sync = TeamSync::Ready { server: cur, teams };
-                (false, SyncEffect::None)
-            }
-            other => {
-                *sync = other;
-                (false, SyncEffect::None)
-            }
-        },
-        SyncEvent::UpsertTeam { server, team } => {
-            let mut teams = match std::mem::take(sync) {
-                TeamSync::Ready { server: cur, teams } | TeamSync::Refreshing { server: cur, teams } if cur == server => teams,
-                _ => Vec::new(),
-            };
-            upsert_team_in(&mut teams, team);
-            *sync = TeamSync::Ready { server, teams };
-            (true, SyncEffect::None)
-        }
-        SyncEvent::RemoveTeam { server, team_id } => match std::mem::take(sync) {
-            TeamSync::Ready { server: cur, mut teams } | TeamSync::Refreshing { server: cur, mut teams } if cur == server => {
-                let before = teams.len();
-                teams.retain(|t| t.id != team_id);
-                let changed = teams.len() != before;
-                *sync = TeamSync::Ready { server: cur, teams };
-                (changed, SyncEffect::None)
-            }
-            other => {
-                *sync = other;
-                (false, SyncEffect::None)
-            }
-        },
-    }
-}
-
 pub fn parse_worker(v: &Value) -> Option<TeamWorkerView> {
     let id = v.get("id")?.as_str()?.trim();
     if id.is_empty() {
@@ -349,6 +218,7 @@ pub fn parse_worker(v: &Value) -> Option<TeamWorkerView> {
     }
     let session_id = v.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_owned();
     let label = v.get("label").and_then(Value::as_str).unwrap_or(id).to_owned();
+    let queue = super::queue::Details::parse(v);
     Some(TeamWorkerView {
         id: id.to_owned(),
         session_id,
@@ -356,7 +226,8 @@ pub fn parse_worker(v: &Value) -> Option<TeamWorkerView> {
         role: v.get("role").and_then(Value::as_str).unwrap_or_default().to_owned(),
         model_key: v.get("modelKey").and_then(Value::as_str).unwrap_or_default().to_owned(),
         variant: v.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        status: WorkerStatus::parse(v.get("status").and_then(Value::as_str).unwrap_or("idle")),
+        status: WorkerStatus::parse(v["status"].as_str().unwrap_or_default(), &queue.phase),
+        queue: Box::new(queue),
         worktree: v.get("worktree").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
         queued_count: v.get("queuedCount").and_then(Value::as_u64).unwrap_or(0) as u32,
         last_summary: v.get("lastSummary").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -391,7 +262,7 @@ pub fn parse_teams_reply(v: &Value) -> Option<Vec<TeamView>> {
     Some(arr.iter().filter_map(parse_team).collect())
 }
 
-fn parse_mutation_reply(v: &Value) -> Result<Option<TeamView>, String> {
+pub(super) fn parse_mutation_reply(v: &Value) -> Result<Option<TeamView>, String> {
     let out = v.get("output").ok_or_else(|| "服务端未返回团队响应".to_owned())?;
     let ok = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if !ok {
@@ -401,117 +272,16 @@ fn parse_mutation_reply(v: &Value) -> Result<Option<TeamView>, String> {
     Ok(out.get("team").and_then(parse_team))
 }
 
-pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    if !s.live() || crate::headless() {
-        return false;
-    }
-    let store = s.kernel.slots.untracked(&TEAM_SLOT);
-    let has_running = store.sync.teams().iter().any(|t| t.is_active() && t.has_running_worker());
-    let active_executing = s.active_session_id().is_some_and(|id| s.session_executing(id));
-    if !has_running && !active_executing {
-        return false;
-    }
-    let should_refresh = matches!(store.sync, TeamSync::Ready { .. }) && (now - store.last_poll_s.get() >= POLL_INTERVAL_S);
-    if should_refresh {
-        store.last_poll_s.set(now);
-        s.refresh_teams();
-    }
-    tx.wake_after(Duration::from_secs(3));
-    false
-}
-
 impl App {
-    fn dispatch_team_sync(&mut self, ev: SyncEvent) -> (bool, SyncEffect) {
-        let mut sync = self.kernel.slots.untracked(&TEAM_SLOT).sync.clone();
-        let (changed, effect) = step_sync(&mut sync, ev);
-        if changed {
-            self.kernel.slots.get_mut(&TEAM_SLOT).sync = sync;
-        } else {
-            // Keep internal Refreshing/Ready state transition without bumping Tracked when identical.
-            // Only mutate Tracked if state variant actually needs updating via untracked swap not available;
-            // writing through get_mut only when changed avoids needless sidebar/session rebuilds.
-            let cur = &self.kernel.slots.untracked(&TEAM_SLOT).sync;
-            if std::mem::discriminant(cur) != std::mem::discriminant(&sync) {
-                self.kernel.slots.get_mut(&TEAM_SLOT).sync = sync;
-            }
-        }
-        (changed, effect)
-    }
-
-    fn run_team_effect(&self, server: String, effect: SyncEffect) {
-        if let SyncEffect::FetchTeams = effect {
-            self.job(move |srv| {
-                let res = srv
-                    .write("POST", "/api/rpc/rune.weilai-team/listTeams", Some(json!({ "input": { "includeEnded": false } })))
-                    .ok()
-                    .and_then(|v| parse_teams_reply(&v));
-                Box::new(move |s: &mut App, tx: &mut Tx| {
-                    let ev = match res {
-                        Some(teams) => SyncEvent::Loaded { server, teams },
-                        None => SyncEvent::Failed { server },
-                    };
-                    let (changed, _) = s.dispatch_team_sync(ev);
-                    if changed {
-                        tx.instant();
-                    }
-                }) as Apply
-            });
-        }
-    }
-
-    pub(crate) fn ensure_teams_loaded(&self) {
-        let Some(srv) = self.live_server_ref() else { return };
-        let store = self.kernel.slots.untracked(&TEAM_SLOT);
-        if store.sync.server() == Some(srv.base.as_str()) {
-            return;
-        }
-        let mut queued = store.load_queued_for.borrow_mut();
-        if queued.as_deref() == Some(srv.base.as_str()) {
-            return;
-        }
-        *queued = Some(srv.base.clone());
-        drop(queued);
-        self.later(Box::new(|s: &mut App, _: &mut Tx| {
-            let Some(server) = s.live_server_ref().map(|x| x.base.clone()) else { return };
-            let (_, effect) = s.dispatch_team_sync(SyncEvent::EnsureLoaded { server: server.clone() });
-            s.run_team_effect(server, effect);
-        }));
-    }
-
-    pub(crate) fn refresh_teams(&mut self) {
-        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
-        let (_, effect) = self.dispatch_team_sync(SyncEvent::Refresh { server: server.clone() });
-        self.run_team_effect(server, effect);
-    }
-
-    pub(crate) fn active_teams(&self) -> Vec<TeamView> {
-        self.ensure_teams_loaded();
-        self.kernel
-            .slots
-            .get(&TEAM_SLOT)
-            .sync
-            .teams()
-            .iter()
-            .filter(|t| t.is_active())
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn team_for_session(&self, session_id: &str) -> Option<TeamView> {
-        self.ensure_teams_loaded();
-        self.kernel
-            .slots
-            .get(&TEAM_SLOT)
-            .sync
-            .teams()
-            .iter()
-            .find(|t| t.is_active() && t.contains_session(session_id))
-            .cloned()
-    }
-
     pub(crate) fn open_session_by_id(&mut self, session_id: &str, tx: &mut Tx) {
         if session_id.is_empty() {
             return;
+        }
+        // A worker can be opened before its parent was listed. Loading only
+        // its page would show the draft fallback rather than the session model
+        // and the child status bar (session/composer/subagent-bar.tsx).
+        if self.session_untracked(session_id).is_none() {
+            self.fetch_info(session_id);
         }
         self.open(session_id, tx);
         tx.instant();
@@ -535,32 +305,35 @@ impl App {
     #[allow(dead_code)]
     pub(crate) fn start_team_for_active(&mut self, open_modal_after: bool, tx: &mut Tx) {
         let Some(lead_sid) = self.active_session_id().map(str::to_owned) else { return };
-        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
+        let Some(server) = self.team_server() else { return };
         tx.instant();
         self.job(move |srv| {
             let res = srv
                 .write("POST", "/api/rpc/rune.weilai-team/startTeam", Some(json!({ "input": { "leadSessionId": lead_sid } })))
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
-            Box::new(move |s: &mut App, tx: &mut Tx| match res {
-                Ok(Some(team)) => {
-                    let lead = team.lead_session_id.clone();
-                    let _ = s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
-                    if open_modal_after {
-                        s.open_create_worker_modal(lead, tx);
+            Box::new(move |s: &mut App, tx: &mut Tx| {
+                if s.team_server().as_deref() != Some(&server) { return; }
+                match res {
+                    Ok(Some(team)) => {
+                        let lead = team.lead_session_id.clone();
+                        s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
+                        if open_modal_after {
+                            s.open_create_worker_modal(lead, tx);
+                        }
+                        tx.instant();
                     }
-                    tx.instant();
-                }
-                Ok(None) => {
-                    s.refresh_teams();
-                    if open_modal_after {
-                        s.open_create_worker_modal(lead_sid, tx);
+                    Ok(None) => {
+                        s.refresh_teams();
+                        if open_modal_after {
+                            s.open_create_worker_modal(lead_sid, tx);
+                        }
+                        tx.instant();
                     }
-                    tx.instant();
-                }
-                Err(msg) => {
-                    crate::status_toast::fail(s, "开启团队协作失败", msg);
-                    tx.instant();
+                    Err(msg) => {
+                        crate::status_toast::fail(s, "开启团队协作失败", msg);
+                        tx.instant();
+                    }
                 }
             }) as Apply
         });
@@ -597,7 +370,7 @@ impl App {
     }
 
     pub(crate) fn submit_create_worker(&mut self, tx: &mut Tx) {
-        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
+        let Some(server) = self.team_server() else { return };
         let payload = {
             let store = self.kernel.slots.get_mut(&TEAM_SLOT);
             let Some(draft) = store.modal.draft_mut() else { return };
@@ -643,23 +416,26 @@ impl App {
                 .write("POST", "/api/rpc/rune.weilai-team/createWorker", Some(body))
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
-            Box::new(move |s: &mut App, tx: &mut Tx| match res {
-                Ok(team) => {
-                    s.kernel.slots.get_mut(&TEAM_SLOT).modal = CreateModalState::Closed;
-                    let _ = s.kernel.step_overlay(OverlayEvent::Close(OVERLAY_ID));
-                    if let Some(team) = team {
-                        let _ = s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
-                    } else {
-                        s.refresh_teams();
+            Box::new(move |s: &mut App, tx: &mut Tx| {
+                if s.team_server().as_deref() != Some(&server) { return; }
+                match res {
+                    Ok(team) => {
+                        s.kernel.slots.get_mut(&TEAM_SLOT).modal = CreateModalState::Closed;
+                        let _ = s.kernel.step_overlay(OverlayEvent::Close(OVERLAY_ID));
+                        if let Some(team) = team {
+                            s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
+                        } else {
+                            s.refresh_teams();
+                        }
+                        crate::status_toast::succeed(s, "已创建 Worker", format!("已加入团队：{label_toast}"));
+                        tx.instant();
                     }
-                    crate::status_toast::succeed(s, "已创建 Worker", format!("已加入团队：{label_toast}"));
-                    tx.instant();
-                }
-                Err(msg) => {
-                    if let Some(d) = s.kernel.slots.get_mut(&TEAM_SLOT).modal.draft_mut() {
-                        d.phase = SubmitPhase::Failed(msg);
+                    Err(msg) => {
+                        if let Some(d) = s.kernel.slots.get_mut(&TEAM_SLOT).modal.draft_mut() {
+                            d.phase = SubmitPhase::Failed(msg);
+                        }
+                        tx.instant();
                     }
-                    tx.instant();
                 }
             }) as Apply
         });
@@ -667,7 +443,7 @@ impl App {
 
     #[allow(dead_code)]
     pub(crate) fn send_to_worker(&mut self, worker_id: String, message: String, delivery: &'static str, tx: &mut Tx) {
-        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
+        let Some(server) = self.team_server() else { return };
         tx.instant();
         self.job(move |srv| {
             let res = srv
@@ -678,84 +454,60 @@ impl App {
                 )
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
-            Box::new(move |s: &mut App, tx: &mut Tx| match res {
-                Ok(Some(team)) => {
-                    let _ = s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
-                    tx.instant();
-                }
-                Ok(None) => {
-                    s.refresh_teams();
-                    tx.instant();
-                }
-                Err(msg) => {
-                    crate::status_toast::fail(s, "发送消息失败", msg);
-                    tx.instant();
-                }
-            }) as Apply
-        });
-    }
-
-    pub(crate) fn interrupt_worker(&mut self, worker_id: String, message: Option<String>, tx: &mut Tx) {
-        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
-        tx.instant();
-        self.job(move |srv| {
-            let res = srv
-                .write(
-                    "POST",
-                    "/api/rpc/rune.weilai-team/interruptWorker",
-                    Some(json!({ "input": { "workerId": worker_id, "message": message } })),
-                )
-                .map_err(|e| e.to_string())
-                .and_then(|v| parse_mutation_reply(&v));
-            Box::new(move |s: &mut App, tx: &mut Tx| match res {
-                Ok(team) => {
-                    if let Some(team) = team {
-                        let _ = s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
-                    } else {
-                        s.refresh_teams();
+            Box::new(move |s: &mut App, tx: &mut Tx| {
+                if s.team_server().as_deref() != Some(&server) { return; }
+                match res {
+                    Ok(Some(team)) => {
+                        s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
+                        tx.instant();
                     }
-                    crate::status_toast::say(s, "已发送中断信号", "Worker 当前任务已请求停止");
-                    tx.instant();
-                }
-                Err(msg) => {
-                    crate::status_toast::fail(s, "中断 Worker 失败", msg);
-                    tx.instant();
+                    Ok(None) => {
+                        s.refresh_teams();
+                        tx.instant();
+                    }
+                    Err(msg) => {
+                        crate::status_toast::fail(s, "发送消息失败", msg);
+                        tx.instant();
+                    }
                 }
             }) as Apply
         });
     }
 
     pub(crate) fn archive_worker(&mut self, worker_id: String, fallback_lead_sid: Option<String>, tx: &mut Tx) {
-        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
+        let Some(server) = self.team_server() else { return };
         tx.instant();
         self.job(move |srv| {
             let res = srv
                 .write("POST", "/api/rpc/rune.weilai-team/archiveWorker", Some(json!({ "input": { "workerId": worker_id } })))
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
-            Box::new(move |s: &mut App, tx: &mut Tx| match res {
-                Ok(team) => {
-                    if let Some(team) = team {
-                        let _ = s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
-                    } else {
-                        s.refresh_teams();
+            Box::new(move |s: &mut App, tx: &mut Tx| {
+                if s.team_server().as_deref() != Some(&server) { return; }
+                match res {
+                    Ok(team) => {
+                        if let Some(team) = team {
+                            s.dispatch_team_sync(SyncEvent::UpsertTeam { server, team });
+                        } else {
+                            s.refresh_teams();
+                        }
+                        if let Some(lead) = fallback_lead_sid {
+                            s.open_session_by_id(&lead, tx);
+                        }
+                        crate::status_toast::say(s, "已归档 Worker", "可随时在团队中创建新 Worker");
+                        tx.instant();
                     }
-                    if let Some(lead) = fallback_lead_sid {
-                        s.open_session_by_id(&lead, tx);
+                    Err(msg) => {
+                        crate::status_toast::fail(s, "归档 Worker 失败", msg);
+                        tx.instant();
                     }
-                    crate::status_toast::say(s, "已归档 Worker", "可随时在团队中创建新 Worker");
-                    tx.instant();
-                }
-                Err(msg) => {
-                    crate::status_toast::fail(s, "归档 Worker 失败", msg);
-                    tx.instant();
                 }
             }) as Apply
         });
     }
 
     pub(crate) fn end_team(&mut self, team_id: String, tx: &mut Tx) {
-        let Some(server) = self.live_server_ref().map(|s| s.base.clone()) else { return };
+        let Some(server) = self.team_server() else { return };
         let id_for_remove = team_id.clone();
         tx.instant();
         self.job(move |srv| {
@@ -763,15 +515,18 @@ impl App {
                 .write("POST", "/api/rpc/rune.weilai-team/endTeam", Some(json!({ "input": { "teamId": team_id } })))
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
-            Box::new(move |s: &mut App, tx: &mut Tx| match res {
-                Ok(_) => {
-                    let _ = s.dispatch_team_sync(SyncEvent::RemoveTeam { server, team_id: id_for_remove });
-                    crate::status_toast::say(s, "团队协作已结束", "历史会话记录已保留");
-                    tx.instant();
-                }
-                Err(msg) => {
-                    crate::status_toast::fail(s, "结束团队失败", msg);
-                    tx.instant();
+            Box::new(move |s: &mut App, tx: &mut Tx| {
+                if s.team_server().as_deref() != Some(&server) { return; }
+                match res {
+                    Ok(_) => {
+                        s.dispatch_team_sync(SyncEvent::RemoveTeam { server, team_id: id_for_remove });
+                        crate::status_toast::say(s, "团队协作已结束", "历史会话记录已保留");
+                        tx.instant();
+                    }
+                    Err(msg) => {
+                        crate::status_toast::fail(s, "结束团队失败", msg);
+                        tx.instant();
+                    }
                 }
             }) as Apply
         });

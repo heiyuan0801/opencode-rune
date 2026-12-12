@@ -23,19 +23,11 @@ fn is_weilai_provider(provider: &str) -> bool {
     provider == "weilai-chat" || provider.starts_with("weilai-chat-group-")
 }
 
-fn is_chat_model(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    !lower.contains("image") && !lower.contains("embedding") && !lower.contains("whisper") && !lower.contains("tts") && !lower.contains("dall-e")
-}
-
 fn preferred_weilai_model(models: &[opencode_kit::model::Model]) -> Option<opencode_kit::model::Model> {
     let candidates: Vec<&opencode_kit::model::Model> = models
         .iter()
-        .filter(|m| is_weilai_provider(m.provider()) && is_chat_model(m.id()))
+        .filter(|m| is_weilai_provider(m.provider()) && m.chat_default())
         .collect();
-    if candidates.is_empty() {
-        return models.iter().find(|m| is_weilai_provider(m.provider())).cloned();
-    }
     candidates
         .iter()
         .find(|m| {
@@ -49,8 +41,9 @@ fn preferred_weilai_model(models: &[opencode_kit::model::Model]) -> Option<openc
 
 fn ensure_weilai_default_model(s: &mut App) {
     let current = s.selection().model;
-    let needs_default = current.id.is_empty() || current.provider == "opencode-go" || current.provider == "opencode";
-    if !needs_default {
+    // Keep explicit and inherited choices, including OpenCode Go, across catalog reloads
+    // (packages/app/src/providers/models/selection.tsx).
+    if !current.id.is_empty() || !current.provider.is_empty() {
         return;
     }
     let Some(m) = preferred_weilai_model(&s.composer_ext.pickers.catalog.models) else { return };

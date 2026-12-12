@@ -51,6 +51,8 @@ mod wire;
 mod worker;
 
 pub use automations::{AutomationEndpoint, is_automation_endpoint_unsupported};
+#[cfg(target_arch = "wasm32")]
+pub use downloads::save_binary_download;
 pub use downloads::{export_filename, save_download, set_download_dir};
 pub use hub::{CoalesceOutcome, EventHub, EventReceiver, EventTryIter, HUB_AT, connect_workers, heard_at, try_coalesce_delta, try_coalesce_stream_event};
 pub use ids::{message_id, session_id};
@@ -381,6 +383,9 @@ impl Server {
         let (v, _, _) = answer.json("POST", path)?;
         let what = match (expect, v["data"]["id"].as_str()) {
             (Expect::Command, _) => return Ok(v),
+            (Expect::Prompt(_), _) if v["data"].get("sessionID").is_some_and(|sid| {
+                sid.as_str() != path.strip_prefix("/api/session/").and_then(|p| p.strip_suffix("/prompt"))
+            }) => "JSON naming a different session".into(),
             (Expect::Prompt(Some(want)), Some(got)) if got != want => format!("JSON naming message {got}, not {want}"),
             (Expect::Prompt(_), Some(_)) => return Ok(v),
             (Expect::Prompt(_), None) => "JSON without the message's id (data.id)".into(),
@@ -449,11 +454,23 @@ impl Server {
         if prompt.delivery == Some(Delivery::Queue) {
             return Ok(());
         }
-        if let Some(agent) = &prompt.agent {
+        // A receipt check may have found a completed switch but no prompt. Preserve
+        // the original metadata and skip only the portions that actually took effect.
+        let checked = prompt.admission.as_deref();
+        let mut changed_agent = false;
+        if let Some(agent) = &prompt.agent
+            && checked.is_none_or(|a| a.previous_agent.is_empty() || a.previous_agent != *agent)
+        {
             self.switch_agent(session, agent)?;
+            changed_agent = true;
         }
         if let Some(m) = &prompt.model {
-            self.switch_model(session, m)?;
+            let unchanged = checked.and_then(|a| a.previous.as_ref()).is_some_and(|prev| {
+                m.provider == prev.provider && m.id == prev.id &&
+                    (m.variant == prev.variant || (matches!(m.variant.as_str(), "" | "default")
+                        && matches!(prev.variant.as_str(), "" | "default")))
+            });
+            if changed_agent || !unchanged { self.switch_model(session, m)?; }
         }
         Ok(())
     }
@@ -515,7 +532,11 @@ impl Server {
                 body["model"]["variant"] = m.variant.clone().into();
             }
         }
-        self.create(body)
+        let session = self.create(body)?;
+        if session.id.as_str() != id {
+            return Err(WireError::new("POST", "/api/session", WireKind::Shape("unexpected session ID in the reply".into())));
+        }
+        Ok(session)
     }
 
     fn create(&self, body: Value) -> Result<SessionInfo, WireError> {

@@ -442,14 +442,14 @@ impl Pickers {
     pub fn fallback_model(&self) -> Option<ModelRef> {
         let cat = &*self.catalog;
         let connected = |provider: &str| cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == provider);
-        let find = |provider: &str, id: &str| cat.models.iter().find(|m| m.provider() == provider && m.id() == id && connected(provider));
+        let find = |provider: &str, id: &str| cat.models.iter().find(|m| m.provider() == provider && m.id() == id && connected(provider) && m.chat_default());
         let pick = |m: &Model| ModelRef { id: m.id().to_owned(), provider: m.provider().to_owned(), variant: String::new() };
         let configured = cat.configured.clone().filter(|c| find(&c.provider, &c.id).is_some());
         configured
             .or_else(|| self.prefs.recent.iter().find_map(|k| k.split_once(':').and_then(|(p, id)| find(p, id))).map(pick))
             .or_else(|| match cat.provider_order.is_empty() {
-                true => cat.models.first().map(pick),
-                false => cat.provider_order.iter().find_map(|p| cat.models.iter().find(|m| m.provider() == p.as_str())).map(pick),
+                true => cat.models.iter().find(|m| m.chat_default()).map(pick),
+                false => cat.provider_order.iter().find_map(|p| cat.models.iter().find(|m| m.provider() == p.as_str() && m.chat_default())).map(pick),
             })
     }
 
@@ -563,7 +563,7 @@ impl Pickers {
         }
         let cat = &*self.catalog;
         let connected = cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == m.provider.as_str());
-        connected && cat.models.find_ref(&m.provider, &m.id).is_some()
+        connected && cat.models.find_ref(&m.provider, &m.id).is_some_and(|row| !row.stale())
     }
 
     /// Display label for `m` (`packages/app/src/composer/composer.tsx:72-78`): `"Select model"`

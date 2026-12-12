@@ -5,13 +5,34 @@
 //! step reports its progress, so the app's queue machine knows how far a failed or timed-out
 //! change got.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value, json};
 
-use super::{Prompt, Server, list, message_id};
+use super::{Prompt, Server, message_id};
 use crate::wire_error::WireError;
+
+/// Receipts and rewrites use the same snapshot (`packages/protocol/src/groups/session.ts`).
+/// Invalid rows must never turn an unreadable inbox into an empty one.
+pub fn inbox_rows(mut reply: Value, session: &str) -> Result<Vec<Value>, WireError> {
+    let data = if reply.is_array() { &mut reply } else { reply.get_mut("data").ok_or("Invalid inbox response")? };
+    let rows = data.as_array_mut().ok_or("Invalid inbox response")?;
+    let mut ids = HashSet::with_capacity(rows.len());
+    for item in rows.iter() {
+        let id = item["id"].as_str().filter(|id| !id.is_empty()).ok_or("Invalid inbox ID")?;
+        if !ids.insert(id) || item.get("sessionID").is_some_and(|sid| sid != session)
+            || !item["type"].is_string() || (item["type"] == "user" && crate::model::Delivery::parse(&item["delivery"]).is_none())
+        {
+            return Err("Conflicting inbox identity or delivery".into());
+        }
+    }
+    Ok(std::mem::take(rows))
+}
+
+pub fn exact_user_message(message: &Value, session: &str, id: &str) -> bool {
+    message["type"] == "user" && message["id"] == id && message.get("sessionID").is_none_or(|sid| sid == session)
+}
 
 /// How far a rewrite got (`MutationProgress` and the `mutation.*` events).
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +47,15 @@ pub enum Progress {
     Hidden(String),
 }
 
+/// A successful admission is final even when the following reorder fails.
+/// A missing response to the admission itself is a separate, unresolved case.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RestoreStatus {
+    Restored,
+    CheckOrder,
+    CheckDelivery,
+}
+
 /// An edit's replacement for `original`, in the rewrite of its queue position.
 pub struct Replace {
     pub original: String,
@@ -38,20 +68,22 @@ pub struct Replace {
 impl Server {
     /// The session's inbox as the server lists it now, raw.
     pub fn inbox_items(&self, session: &str) -> Result<Vec<Value>, WireError> {
-        self.read_media_refs(&format!("/api/session/{session}/inbox")).map(|v| list(&v))
+        self.read_media_refs(&format!("/api/session/{session}/inbox")).and_then(|v| inbox_rows(v, session))
     }
 
-    /// Whether the server holds prompt `id`: in the inbox, or delivered among the newest messages.
+    /// Whether the server holds prompt `id`: in the inbox, or already delivered under this exact ID.
     fn holds_prompt(&self, session: &str, id: &str) -> bool {
-        let listed = self.inbox_items(session).is_ok_and(|items| items.iter().any(|i| i["id"] == id));
-        listed || self.read_message_page(&format!("/api/session/{session}/message?limit=20&order=desc"), true, false).is_ok_and(|(p, _)| p.stubs.iter().any(|s| s.id == id))
+        let listed = self.inbox_items(session).is_ok_and(|items| items.iter().any(|i| i["id"] == id && i["type"] == "user"));
+        listed || self.read_media_refs(&format!("/api/session/{session}/message/{id}"))
+            .is_ok_and(|v| exact_user_message(&v["data"], session, id))
     }
 
     /// Admits `body` under `id` (`data.session.prompt`).
     fn admit(&self, session: &str, id: &str, body: &Value) -> Result<(), WireError> {
         let mut body = body.clone();
         body["id"] = id.into();
-        self.write("POST", &format!("/api/session/{session}/prompt"), Some(body)).map(|_| ())
+        // Do not cancel the original on a 2xx that names a different replacement.
+        self.write_bytes(&format!("/api/session/{session}/prompt"), body.to_string().into_bytes(), super::Expect::Prompt(Some(id))).map(|_| ())
     }
 
     /// Re-admits the session's queued prompts from the first that moves, in `order` (the server's
@@ -84,7 +116,10 @@ impl Server {
         };
         let original = replace.map(|r| r.original.as_str());
         // An edited prompt delivered meanwhile is no longer queued; fail so the edit draft stays.
-        if ordered.len() != current.len() || original.is_some_and(|o| !current.iter().any(|i| i["id"] == o)) {
+        if ordered.len() != current.len()
+            || order.is_some_and(|ids| ids.len() != current.len() || ids.iter().collect::<HashSet<_>>().len() != ids.len())
+            || original.is_some_and(|o| !current.iter().any(|i| i["id"] == o))
+        {
             return Err("Queued prompts changed before reordering".into());
         }
         let Some(changed) = ordered.iter().enumerate().position(|(k, i)| i["id"] != current[k]["id"] || original.is_some_and(|o| i["id"] == o)) else {
@@ -97,15 +132,20 @@ impl Server {
     /// `id`, then, if it was queued, moved back to index `at` among the queued prompts by
     /// re-admitting the suffix behind it, as a reorder does. Once it's in, a failed move leaves
     /// it last rather than out.
-    pub fn restore_queued(&self, session: &str, id: &str, body: &Value, at: usize) -> Result<(), WireError> {
-        if let Err(e) = self.admit(session, id, body)
-            && !self.holds_prompt(session, id)
-        {
-            return Err(e);
+    pub fn restore_queued(&self, session: &str, id: &str, body: &Value, at: usize) -> Result<RestoreStatus, WireError> {
+        if let Err(e) = self.admit(session, id, body) && !self.holds_prompt(session, id) {
+            if e.failed_for_sure() && !matches!(e.status(), Some(408 | 409 | 425 | 429)) {
+                return Err(e);
+            }
+            return Ok(RestoreStatus::CheckDelivery);
         }
-        if body["delivery"] != "queue" {
-            return Ok(());
+        if body["delivery"] == "queue" && self.restore_position(session, id, at).is_err() {
+            return Ok(RestoreStatus::CheckOrder);
         }
+        Ok(RestoreStatus::Restored)
+    }
+
+    fn restore_position(&self, session: &str, id: &str, at: usize) -> Result<(), WireError> {
         let pending = self.inbox_items(session)?;
         let queued: Vec<String> =
             pending.iter().filter(|i| i["type"] == "user" && i["delivery"] == "queue").filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
@@ -117,8 +157,7 @@ impl Server {
         let mut order = queued;
         let restored = order.remove(now);
         order.insert(at, restored);
-        // In and kept even if the move fails: last in the queue beats lost.
-        self.rewrite_queue(session, Some(&order), None, &AtomicBool::new(false), &mut |_| {}).or(Ok(()))
+        self.rewrite_queue(session, Some(&order), None, &AtomicBool::new(false), &mut |_| {})
     }
 
     /// Moves queued prompt `id` ahead of the session's queued prompts — or immediately after the
@@ -165,6 +204,47 @@ impl Server {
         self.rewrite_suffix(session, &current, &ordered, changed, None, abort, progress)
     }
 
+    /// A dropped DELETE reply is not permission to stop halfway through a
+    /// suffix. Finish every independent withdrawal, then retry only IDs that a
+    /// fresh inbox still identifies as the same queued user prompt. Never POST
+    /// while reconciling. A final snapshot can also confirm a lost retry reply.
+    fn withdraw_queue(
+        &self,
+        session: &str,
+        ids: &[String],
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<(), WireError> {
+        let mut uncertain = Vec::new();
+        for id in ids {
+            if self.cancel_inbox(session, id).is_ok() {
+                progress(Progress::Hidden(id.clone()));
+            } else {
+                uncertain.push(id);
+            }
+        }
+        for retry in [true, false] {
+            if uncertain.is_empty() {
+                return Ok(());
+            }
+            let Ok(items) = self.inbox_items(session) else { break };
+            uncertain.retain(|&id| {
+                let Some(item) = items.iter().find(|i| i["id"] == id.as_str()) else {
+                    progress(Progress::Hidden(id.clone()));
+                    return false;
+                };
+                if retry && exact_user_message(item, session, id) && item["delivery"] == "queue"
+                    && self.cancel_inbox(session, id).is_ok()
+                {
+                    progress(Progress::Hidden(id.clone()));
+                    return false;
+                }
+                true
+            });
+        }
+        if uncertain.is_empty() { return Ok(()); }
+        Err(format!("有 {} 条队列撤回尚未确认，请刷新并核对重复项，勿重复提交。", uncertain.len()).into())
+    }
+
     fn rewrite_suffix(
         &self,
         session: &str,
@@ -186,13 +266,6 @@ impl Server {
             .collect();
         progress(Progress::Moved(moved.clone()));
         let mut replacements: Vec<String> = Vec::new();
-        let withdraw = |replacements: &[String], progress: &mut dyn FnMut(Progress)| {
-            for id in replacements {
-                if self.cancel_inbox(session, id).is_ok() {
-                    progress(Progress::Hidden(id.clone()));
-                }
-            }
-        };
         for (item, (old, id)) in ordered[changed..].iter().zip(&moved) {
             let admission = match replace.filter(|r| r.original == *old) {
                 Some(r) => with_delivery(&r.admission, "queue"),
@@ -200,44 +273,47 @@ impl Server {
             };
             // A rewrite stopped by its bound withdraws what it sent, as a failed one does.
             if aborted() {
-                withdraw(&replacements, progress);
+                self.withdraw_queue(session, &replacements, progress)?;
                 return Err("aborted".into());
             }
             // Recorded before sending: the server can admit a prompt whose response then fails.
             replacements.push(id.clone());
             if let Err(e) = self.admit(session, id, &admission) {
-                withdraw(&replacements, progress);
+                self.withdraw_queue(session, &replacements, progress)?;
                 return Err(e);
             }
         }
         if aborted() {
-            withdraw(&replacements, progress);
+            self.withdraw_queue(session, &replacements, progress)?;
             return Err("aborted".into());
         }
-        // Every copy is in, so the originals must go, however long that takes, or the queue
-        // holds both.
+        // Another client or the executor may already have taken a row while
+        // the copies went in. Abandon stale plans before removing any original.
+        let originals = &current[changed..];
+        let intact = self.inbox_items(session).is_ok_and(|rows| {
+            let queued: HashSet<_> = rows.iter()
+                .filter(|i| i["type"] == "user" && i["delivery"] == "queue")
+                .filter_map(|i| i["id"].as_str()).collect();
+            originals.iter().all(|i| i["id"].as_str().is_some_and(|id| queued.contains(id)))
+                && replacements.iter().all(|id| queued.contains(id.as_str()))
+        });
+        if !intact || aborted() {
+            self.withdraw_queue(session, &replacements, progress)?;
+            return Err("排队消息已变化或无法核对，已停止重排，请刷新队列。".into());
+        }
+        // All originals and their copies are still queued. From here on, only
+        // the originals are withdrawn, even if the UI's time bound expires.
         progress(Progress::Committed);
         if replace.is_some() {
             progress(Progress::Admitted);
         }
         // An edit cancels last first: the strip shows each original until it goes, so its copies
         // never show out of order.
-        let mut cancel = |item: &Value| -> Result<(), WireError> {
-            let id = id_of(item);
-            self.cancel_inbox(session, &id)?;
-            progress(Progress::Hidden(id));
-            Ok(())
-        };
+        let mut ids: Vec<_> = originals.iter().map(|item| id_of(item)).collect();
         if replace.is_some() {
-            for item in current[changed..].iter().rev() {
-                cancel(item)?;
-            }
-        } else {
-            for item in &current[changed..] {
-                cancel(item)?;
-            }
+            ids.reverse();
         }
-        Ok(())
+        self.withdraw_queue(session, &ids, progress)
     }
 
     /// A steered edit: `admission` steers under `id` in place of `original`, which then goes. An
@@ -264,8 +340,7 @@ impl Server {
             return Err(e);
         }
         progress(Progress::Admitted);
-        // Cancelling is a no-op once the original is gone, so one retry is safe.
-        self.cancel_inbox(session, original).or_else(|_| self.cancel_inbox(session, original))
+        self.withdraw_queue(session, &[original.to_owned()], progress)
     }
 }
 

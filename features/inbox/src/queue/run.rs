@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use opencode_kit::client::rewrite::{Progress, Replace};
+use opencode_kit::client::rewrite::{Progress, Replace, RestoreStatus};
 use opencode_kit::client::{Server, Ticket, TicketKind, Write};
 use opencode_kit::model::{Delivery, InboxItem};
 use opencode_kit::wire_error::WireError;
@@ -85,22 +85,31 @@ pub enum QueueJob {
 /// Progress update or completion from a [`QueueJob`], applied on the UI thread by [`apply_reply`].
 pub enum QueueReply {
     Progress { session: String, attempt: Attempt, progress: Progress },
-    Finished { session: String, attempt: Attempt, ok: bool, hidden: Vec<String>, why: Option<WireError>, listed: Option<Vec<serde_json::Value>> },
+    Finished {
+        session: String, attempt: Attempt, ok: bool, admitted: bool, moved: Vec<(String, String)>,
+        hidden: Vec<String>, why: Option<WireError>, listed: Option<Vec<serde_json::Value>>,
+    },
     DeferredFailed { session: String, attempt: Attempt, now: f64 },
-    Restored { session: String, id: String, result: Result<(), Option<WireError>>, listed: Option<Vec<serde_json::Value>>, removed: super::Removed },
+    Restored { session: String, id: String, result: Result<RestoreStatus, Option<WireError>>, listed: Option<Vec<serde_json::Value>>, removed: super::Removed },
 }
 
 /// Executes a [`RewriteTask`] off the UI thread against `srv`, emitting intermediate progress
 /// updates through `on_progress` and returning the terminal [`QueueReply::Finished`].
 pub fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(QueueReply)) -> QueueReply {
     let RewriteTask { session, attempt, operation, run, abort } = task;
+    // Progress and completion travel through independent window/server queues.
+    // Completion must carry its own admission proof if it arrives first.
+    let mut admitted = false;
+    let mut moved = Vec::new();
     let mut progress = |p: Progress| {
+        if let Progress::Moved(ids) = &p { moved.clone_from(ids); }
         {
             let mut r = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match &p {
                 Progress::Committed => r.stage = Stage::Committed,
                 Progress::Hidden(id) => r.hidden.push(id.clone()),
-                Progress::Moved(_) | Progress::Admitted => {}
+                Progress::Admitted => admitted = true,
+                Progress::Moved(_) => {}
             }
         }
         if matches!(p, Progress::Moved(_) | Progress::Admitted) {
@@ -127,22 +136,38 @@ pub fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(Que
     let hidden = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hidden.clone();
     // The rows keep their places until the server's queue has caught up.
     let listed = srv.inbox_items(&session).ok();
-    QueueReply::Finished { session, attempt, ok, hidden, why, listed }
+    QueueReply::Finished { session, attempt, ok, admitted, moved, hidden, why, listed }
 }
 
 /// Applies a [`QueueReply`] back onto `host` on the UI thread.
 pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply) {
     match reply {
         QueueReply::Progress { session, attempt, progress } => queue_progress(host, &session, attempt, progress),
-        QueueReply::Finished { session, attempt, ok, hidden, why, listed } => {
+        QueueReply::Finished { session, attempt, ok, admitted, moved, hidden, why, listed } => {
             host.queue_runs_mut().remove(&session, attempt);
-            let active = host
+            let mut active = host
                 .queue_ops()
                 .get(&session)
                 .and_then(|q| q.running())
                 .filter(|(a, _)| *a == attempt)
                 .map(|(_, o)| o.clone());
+            // Moved is a plan until all copies are admitted and originals
+            // withdrawn. Failed rewrites must leave durable anchors untouched.
+            if ok && !moved.is_empty() {
+                if let Some(sf) = host.send_failed_mut() {
+                    crate::send_failed::remap_first_after(sf, &session, &moved);
+                }
+                if active.is_some() {
+                    super::step_queue(host, &session, Event::Moved { attempt, moved });
+                }
+            }
             let had_listed = listed.is_some();
+            if !ok && let Some(Operation::Edit(edit)) = &mut active && !edit.admitted
+                && (admitted || super::confirmed_replacement(host, &session, &edit.moved_id, listed.as_deref()))
+            {
+                edit.admitted = true;
+                super::step_queue(host, &session, Event::Admitted { attempt });
+            }
             if let Some(items) = listed {
                 super::inbox_listed(host, &session, &items);
             }
@@ -212,6 +237,7 @@ fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operat
 
 /// A chain's progress: the ids it re-admits under, or the edit's admission.
 fn queue_progress(host: &mut dyn QueueHost, session: &str, attempt: Attempt, progress: Progress) {
+    if !host.queue_runs().has(session, attempt) { return; }
     match progress {
         Progress::Moved(moved) => super::step_queue(host, session, Event::Moved { attempt, moved }),
         Progress::Admitted => {

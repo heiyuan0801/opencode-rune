@@ -45,6 +45,7 @@ fn serialize_prompt_with_blobs(
         comments,
         agent,
         model,
+        admission,
         secrets,
     } = p;
     let mut out = Vec::with_capacity(text.len().saturating_add(256));
@@ -109,6 +110,10 @@ fn serialize_prompt_with_blobs(
     serde_json::to_writer(&mut out, agent)?;
     push_key(&mut out, &mut first, "model");
     serde_json::to_writer(&mut out, model)?;
+    if let Some(guard) = admission {
+        push_key(&mut out, &mut first, "admission");
+        serde_json::to_writer(&mut out, guard)?;
+    }
     if !secrets.is_empty() {
         push_key(&mut out, &mut first, "secrets");
         serde_json::to_writer(&mut out, secrets)?;
@@ -149,6 +154,13 @@ pub fn build(server: String, s: Sent) -> OutboxPut {
     });
     let text = |v: Result<String, serde_json::Error>| v.unwrap_or_else(|_| "null".into());
     let state = update(&s);
+    // Keep the original Entry keys for older readers. Selected line ranges are
+    // composer state, distinct from other files mentioned in the wire prompt.
+    let draft_json = if s.context.is_empty() {
+        text(serde_json::to_string(&s.draft))
+    } else {
+        serde_json::json!({ "text": s.draft.text, "pills": s.draft.pills, "context": s.context }).to_string()
+    };
     let row = OutboxRow {
         server,
         id: s.id.clone(),
@@ -156,7 +168,7 @@ pub fn build(server: String, s: Sent) -> OutboxPut {
         session: s.session.clone(),
         state: state.state,
         operation_json: state.operation_json,
-        draft_json: text(serde_json::to_string(&s.draft)),
+        draft_json,
         prompt_json,
         attachments,
         paths_json: text(serde_json::to_string(&s.paths)),
@@ -179,8 +191,10 @@ pub fn update(s: &Sent) -> OutboxUpdate {
     let state = match s.state() {
         State::Sending => "Sending",
         State::Unconfirmed => "Unconfirmed",
+        State::Failed if matches!(s.phase, Phase::Held { .. }) => "Held",
         State::Failed => "Failed",
         State::Accepted => "Accepted",
+        State::Waiting if matches!(s.phase, Phase::Preparing) && matches!(s.operation, super::machine::Operation::Worktree { .. }) => "PreparingWorktree",
         State::Waiting => "Waiting",
     };
     OutboxUpdate {
@@ -198,7 +212,10 @@ pub fn update(s: &Sent) -> OutboxUpdate {
 /// A stored row as the prompt it holds, its bytes back from their blobs. A row whose bytes are
 /// gone comes back failed, never sent without them.
 pub fn sent(entry: OutboxEntry) -> Sent {
-    let OutboxEntry { row, blobs } = entry;
+    let OutboxEntry { row, mut blobs } = entry;
+    // Verify each content-addressed blob once on the storage lane, even if two
+    // files or both the prompt and its draft reference it.
+    blobs.retain(|(id, data)| blob_id(data) == *id);
     let bytes = |id: &str| blobs.iter().find(|(b, _)| b == id).map(|(_, d)| d.clone());
     let mut missing = false;
     let files: Vec<Attachment> = row
@@ -234,7 +251,11 @@ pub fn sent(entry: OutboxEntry) -> Sent {
                         }
                     }
                 }
-                _ => None,
+                (None, None) if file.get("blobPrefix").is_none() => None,
+                _ => {
+                    missing = true;
+                    None
+                }
             });
             if let Some(m) = file.as_object_mut() {
                 m.remove("blobPrefix");
@@ -254,25 +275,45 @@ pub fn sent(entry: OutboxEntry) -> Sent {
             _ => None,
         }),
     );
+    let operation = serde_json::from_str::<super::machine::Operation>(&row.operation_json);
+    let context = if row.draft_json.contains("\"context\"") {
+        serde_json::from_str::<Value>(&row.draft_json).ok().and_then(|mut v| {
+            v.get_mut("context").map_or_else(|| Some(Vec::new()), |value| serde_json::from_value(value.take()).ok())
+        })
+    } else {
+        Some(Vec::new())
+    };
+    let draft = serde_json::from_str(&row.draft_json);
+    let paths = serde_json::from_str(&row.paths_json);
+    let valid = operation.is_ok() && draft.is_ok() && paths.is_ok() && context.is_some()
+        && !row.session.is_empty() && !row.id.is_empty() && prompt.as_ref().is_some_and(|p| p.id.as_deref() == Some(&row.id));
+    // Older releases stored Preparing as Waiting. A real completed preparation
+    // always replaces Worktree with Start(directory) before allowing the write.
+    let preparing_tree = row.state == "PreparingWorktree"
+        || (row.state == "Waiting" && matches!(operation, Ok(super::machine::Operation::Worktree { .. })));
     let phase = match row.state.as_str() {
-        _ if missing => Phase::Failed { why: "Couldn't read its attachment".into(), restored: false },
+        "Accepted" => Phase::Accepted,
+        _ if missing => Phase::Held { why: "无法读取附件，请恢复附件后重试".into() },
+        _ if !valid => Phase::Held { why: "原始消息或操作不完整，请先核对".into() },
+        _ if preparing_tree => Phase::Held { why: "工作树创建结果待核对，请检查目录再编辑消息".into() },
+        "Held" => Phase::Held { why },
         "Waiting" => Phase::Waiting { why },
         "Sending" => Phase::Sending { by: 0, then, handoff: 0, slow: super::SlowSend::Unstamped },
         "Unconfirmed" => Phase::Unconfirmed { why, then },
-        "Accepted" => Phase::Accepted,
         _ => Phase::Failed { why, restored: row.restored },
     };
     Sent {
         session: row.session,
         id: row.id,
-        draft: serde_json::from_str(&row.draft_json).unwrap_or_default(),
+        draft: draft.unwrap_or_default(),
         files,
-        paths: serde_json::from_str(&row.paths_json).unwrap_or_default(),
+        paths: paths.unwrap_or_default(),
+        context: context.unwrap_or_default(),
         inbox: row.inbox,
-        prompt,
+        prompt: prompt.filter(|_| !missing && valid),
         phase,
         journaled: row.durable,
-        operation: serde_json::from_str(&row.operation_json).unwrap_or_default(),
+        operation: if preparing_tree { super::machine::Operation::Send } else { operation.unwrap_or_default() },
         seq: row.seq,
         row: super::store::Row::Written,
         handoffs: 0,

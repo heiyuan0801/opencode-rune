@@ -67,7 +67,8 @@ pub(super) fn apply(host: &mut impl PickerHost, kind: Kind, key: &str) -> bool {
                         .catalog
                         .agent_models
                         .get(key)
-                        .filter(|m| !pk_ref.models_loaded() || pk_ref.is_model_available(m))
+                        .filter(|m| !pk_ref.models_loaded() || (pk_ref.is_model_available(m)
+                            && pk_ref.catalog.models.find_ref(&m.provider, &m.id).is_some_and(|model| model.chat_default())))
                         .cloned()
                         .or(fallback)
                     {

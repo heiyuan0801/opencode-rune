@@ -13,7 +13,7 @@ use rune_theme_opencode::icons as ic;
 use serde_json::Value;
 
 use super::NAME;
-use super::models::group_models;
+use super::group_models;
 use crate::host::{OrchestrateRole, SettingsHost};
 
 /// Explicit state machine for loading and updating multi-model orchestration role configuration.
@@ -194,53 +194,8 @@ pub fn parse_roles(v: &Value) -> Option<Vec<OrchestrateRole>> {
 const CTRL: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0);
 const AUTO_OPTION_ID: &str = "__auto__";
 
-const NON_CHAT_MARKERS: [&str; 22] = [
-    "image",
-    "dall-e",
-    "dalle",
-    "imagen",
-    "flux",
-    "midjourney",
-    "ideogram",
-    "recraft",
-    "seedream",
-    "nano-banana",
-    "whisper",
-    "tts",
-    "audio",
-    "video",
-    "sora",
-    "veo-",
-    "kling",
-    "embed",
-    "moderation",
-    "realtime",
-    "rerank",
-    "auto-review",
-];
-
-fn has_non_chat_marker(s: &str) -> bool {
-    if s.contains("生图") || s.contains("画图") || s.contains("绘图") {
-        return true;
-    }
-    let bytes = s.as_bytes();
-    for marker in NON_CHAT_MARKERS {
-        let needle = marker.as_bytes();
-        if bytes.len() < needle.len() {
-            continue;
-        }
-        for start in 0..=(bytes.len() - needle.len()) {
-            let boundary = start == 0 || matches!(bytes[start - 1], b'-' | b'_' | b'/' | b'.' | b' ' | b':');
-            if boundary && bytes[start..start + needle.len()].eq_ignore_ascii_case(needle) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn is_chat_model(m: &Model) -> bool {
-    !m.is_speed() && !has_non_chat_marker(m.group.as_str()) && !has_non_chat_marker(m.id()) && !has_non_chat_marker(&m.name)
+    m.chat_candidate() && !m.id().contains("auto-review")
 }
 
 fn find_model<'a>(models: &'a [Model], key: &str) -> Option<&'a Model> {

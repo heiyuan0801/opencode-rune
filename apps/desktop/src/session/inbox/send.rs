@@ -119,10 +119,10 @@ impl App {
     }
 
     fn send_prompt(&mut self, mode: SubmitMode, launch_from: Option<&str>, tx: &mut Tx) {
-        self.send_prompt_inner(mode, launch_from, true, tx);
+        self.send_prompt_inner(mode, launch_from, true, None, tx);
     }
 
-    fn send_prompt_inner(&mut self, mode: SubmitMode, launch_from: Option<&str>, clear_draft: bool, tx: &mut Tx) {
+    fn send_prompt_inner(&mut self, mode: SubmitMode, launch_from: Option<&str>, clear_draft: bool, reviewed: Option<Box<opencode_kit::prompt::Admission>>, tx: &mut Tx) {
         let alternate = mode == SubmitMode::Alternate;
         // Held, not dropped, while the session still opens (`submit.rs`).
         if self.hold_submit(mode) { return; }
@@ -130,7 +130,7 @@ impl App {
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
             return self.submit_shell(alternate, tx);
         }
-        if matches!(mode, SubmitMode::Default | SubmitMode::InPlace) && self.retry_restored() {
+        if clear_draft && matches!(mode, SubmitMode::Default | SubmitMode::InPlace) && self.retry_restored() {
             if session_view::TimelineHost::smooth_timeline(self)
                 && !session_view::TimelineHost::reduced_motion(self)
             {
@@ -168,6 +168,15 @@ impl App {
         let trimmed = wire.text.trim();
         let has_slash_args = trimmed.contains(char::is_whitespace);
         let is_local_slash = matches!(trimmed.split_whitespace().next(), Some("/cd" | "/secret"));
+        let command = self.slash_command(&wire.text);
+        if trimmed == "/compact" && command.is_none() && self.open_root_session().is_some() {
+            return self.submit_compact(true, tx);
+        }
+        let orchestrate = trimmed.split_whitespace().next() == Some("/orchestration");
+        let reviewed = if orchestrate && clear_draft {
+            let Some(grant) = self.review_prompt(mode) else { return };
+            grant
+        } else { reviewed };
         if self.run_slash(&wire.text, tx) {
             if has_slash_args && !is_local_slash && self.composer.text.is_empty() {
                 if session_view::TimelineHost::smooth_timeline(self)
@@ -182,22 +191,12 @@ impl App {
             }
             return;
         }
-        let command = self.slash_command(&wire.text);
-        // Match official `packages/app/src/composer/submit.ts`: block live non-slash, non-shell
-        // prompts when no available model is selected so the composer stays intact and no empty
-        // session starts.
-        if command.is_none() && matches!(*self.source, Source::Live { .. }) && self.fixture_run.stage.is_none() {
-            let resolved = self.picked_choice().1.unwrap_or_else(|| self.selection().model);
-            let loaded = self.composer_ext.pickers.models_loaded();
-            if resolved.id.is_empty() || (loaded && !self.composer_ext.pickers.is_model_available(&resolved)) {
-                crate::status_toast::say(
-                    self,
-                    opencode_i18n::t!("prompt.toast.modelAgentRequired.title"),
-                    opencode_i18n::t!("prompt.toast.modelAgentRequired.description"),
-                );
-                return;
-            }
-        }
+        // packages/app/src/composer/submit.ts: preserve the draft until the actual target
+        // is known. Remote commands also switch the model, unlike local slash actions.
+        let admission = if clear_draft && !orchestrate {
+            let Some(grant) = self.review_prompt(mode) else { return };
+            grant
+        } else { reviewed };
         // Commands take no path attachments or quotes; they wait in the composer for the next prompt.
         let mut refs = if command.is_none() { std::mem::take(&mut self.composer_ext.attach.paths) } else { Vec::new() };
         for r in &mut refs {
@@ -215,7 +214,7 @@ impl App {
             let (a, b) = f.lines.unwrap_or((0, 0));
             crate::mentions::context_input(&directory, &f.path, a, b)
         });
-        let context: Vec<_> = if command.is_none() { commented.chain(crate::add_selection::take(self)).collect() } else { Vec::new() };
+        let context: Vec<_> = if command.is_none() { commented.chain(crate::add_selection::inputs(self)).collect() } else { Vec::new() };
         let text = match &command {
             Some((_, args)) => args.clone(),
             None => opencode_kit::quote::model_text(&attachments::path_lines(&wire.text, &refs), &quotes),
@@ -223,7 +222,12 @@ impl App {
         // Direct sends from a floating/inline comment field launch from that field; otherwise a
         // prompt of only composer quote chips leaves from its first chip, and any other from `"prompt"`.
         let from = launch_from.map_or_else(|| self.composer_launch_from(&wire.display), str::to_owned);
-        let (agent, model) = self.picked_choice();
+        let (agent, mut model) = self.picked_choice();
+        if let Some(grant) = &admission
+            && grant.previous.as_ref().is_some_and(|m| !session_view::pickers::same_model(m, &grant.model))
+        {
+            model = Some(grant.model.clone());
+        }
         // The server's user message takes this id, so it replaces the local copy below.
         let prompt = Prompt {
             id: Some(opencode_kit::client::message_id()),
@@ -247,6 +251,7 @@ impl App {
             agent,
             model,
             secrets: attached_secrets.clone(),
+            admission,
         };
         // The person's prompt goes out from this window, so its session's browser is this
         // window's (`packages/gui-plugins/src/browser/model.ts` `ready`).
@@ -273,10 +278,11 @@ impl App {
             }
             self.echo_mentions(&local);
             opencode_kit::mention::set_user_path_attachments(&local, prompt.attachments.clone());
+            let admitted = self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
+            if !admitted { return; }
             opencode_kit::model::set_user_secrets(&local, attached_secrets);
             crate::session::composer::secrets::clear_attached(self);
-            let admitted = self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
-            if admitted && clear_draft {
+            if clear_draft {
                 self.cancel_pending_draft_blobs(&id);
             }
             if queue {
@@ -306,18 +312,21 @@ impl App {
             Route::Session { id, .. } => id,
             Route::Draft(_) => opencode_kit::client::session_id(),
             _ => {
+                self.composer_ext.attach.paths.extend(prompt.attachments);
                 crate::status_toast::say(self, opencode_i18n::t!("rune.composer.openSession"), "");
                 return;
             }
         };
         // The local copy shows the files it names by path as cards, as the server's will.
         let refs = prompt.attachments.clone();
+        let secret_scope = crate::session::composer::secrets::scope_key(self);
         let local = match &*self.source {
             Source::Live { .. } => {
                 let local = prompt.id.clone().unwrap_or_default();
                 // It runs now, so the server applies its switch before it has the prompt.
                 self.note_pick(&local, &prompt);
-                let sent = crate::send_failed::Sent::new(&id, &local, crate::prompt_history::Entry::of(&self.composer), self.composer_ext.attach.files.clone(), prompt.attachments.clone(), false).with_prompt(&prompt);
+                let mut sent = crate::send_failed::Sent::new(&id, &local, crate::prompt_history::Entry::of(&self.composer), self.composer_ext.attach.files.clone(), prompt.attachments.clone(), false).with_prompt(&prompt);
+                sent.context.clone_from(&self.composer_ext.attach.context);
                 let staged = self.session(&id).is_some_and(opencode_kit::model::SessionInfo::has_revert);
                 let journal = matches!(*self.source, Source::Live {allow_send:true,..}) && self.fixture_run.stage.is_none();
                 if starting && journal {
@@ -393,8 +402,9 @@ impl App {
         crate::rewind::take_back::forget(self, &id);
         opencode_kit::model::set_user_files(&local, std::mem::take(&mut self.composer_ext.attach.files));
         opencode_kit::mention::set_user_path_attachments(&local, refs);
+        self.composer_ext.attach.context.clear();
+        crate::session::composer::secrets::clear_sent(self, &secret_scope, &attached_secrets);
         opencode_kit::model::set_user_secrets(&local, attached_secrets);
-        crate::session::composer::secrets::clear_attached(self);
         self.echo_wire_mentions(&local, wire.marks);
         opencode_kit::model::set_user_comments(&local, quotes);
         self.kernel.slots.get_mut(&crate::quote::QUOTE).take();
@@ -437,6 +447,7 @@ impl App {
     /// `SubmitMode::Default` when false (browser, file, review comments — Enter's delivery).
     pub(crate) fn send_comment(&mut self, key: u64, alternate: bool, launch_from: Option<&str>, tx: &mut Tx) -> Option<Option<String>> {
         let quote = self.kernel.slots.get(&crate::quote::QUOTE).items.iter().find(|q| q.key == key)?.clone();
+        let reviewed = self.review_comment(key, alternate, launch_from)?;
         let before = self.newest_send(None);
         // What the composer holds steps aside while the comment goes on its own.
         let composer = std::mem::replace(&mut *self.composer, TextEdit::new(""));
@@ -454,7 +465,7 @@ impl App {
         let saved_secrets = crate::session::composer::secrets::capture(self);
         crate::session::composer::secrets::clear_attached(self);
         let mode = if alternate { SubmitMode::Alternate } else { SubmitMode::Default };
-        self.send_prompt_inner(mode, launch_from, false, tx);
+        self.send_prompt_inner(mode, launch_from, false, reviewed, tx);
         if let Some((sid, list)) = saved_lc
             && let Some(session) = self.kernel.slots.get_mut(&crate::line_comments::LINE_COMMENTS).sessions.get_mut(&sid)
         {

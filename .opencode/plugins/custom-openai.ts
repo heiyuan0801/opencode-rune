@@ -1,5 +1,7 @@
-import { randomBytes } from "node:crypto"
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs"
+// WeiLai bundled: custom-openai.ts
+import { createHash, createHmac, randomBytes } from "node:crypto"
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { Integration, Model, Plugin, Provider, Rpc } from "@opencode/plugin"
@@ -8,24 +10,37 @@ const integrationID = Integration.ID.make("custom-openai")
 const INTEGRATION_NAME = "自定义 OpenAI 兼容"
 const PREFIX = "custom-openai-"
 
+type Protocol = "compatible" | "openai-images" | "gemini"
+const protocolSchema = { enum: ["compatible", "openai-images", "gemini"] } as const
+const imageModelID = /(?:^|[-_/. :])(?:image|dall-e|banana|grok-imagine|flux|sdxl|seedream|recraft|ideogram|jimeng)(?=$|[-_/. :0-9])|生图|画图|绘图/i
+const geminiID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,159}$/
+
 type StoredProvider = {
+  protocol: Protocol
   id: string
+  revision: string
   name: string
   baseURL: string
   apiKey: string
   models: string[]
 }
 
-type ProviderRuntime = {
-  entry: StoredProvider
-  info: Provider.Info
+type Discovery = {
+  state: "ready" | "empty" | "unsupported" | "unauthorized" | "timeout" | "offline" | "invalid" | "changed"
   models: readonly Model.Info[]
+  remote: readonly string[]
+  manual: readonly string[]
+  stale: readonly string[]
+  warning?: string
   error?: string
 }
+type ProviderRuntime = Discovery & { entry: StoredProvider }
 
 type RemoteModel = {
   id?: string
   name?: string
+  supportedGenerationMethods?: string[]
+  supported_generation_methods?: string[]
   context_length?: number
   max_output_tokens?: number
 }
@@ -36,8 +51,16 @@ const providerItemSchema = {
     id: { type: "string" },
     name: { type: "string" },
     baseURL: { type: "string" },
+    protocol: protocolSchema,
+    imageModels: { type: "array", items: { type: "string" } },
     hasKey: { type: "boolean" },
     maskedKey: { type: "string" },
+    revision: { type: "string" },
+    discovery: { type: "string" },
+    remoteModels: { type: "array", items: { type: "string" } },
+    unverifiedModels: { type: "array", items: { type: "string" } },
+    staleModels: { type: "array", items: { type: "string" } },
+    warning: { type: ["string", "null"] },
     manualModels: { type: "array", items: { type: "string" } },
     modelCount: { type: "number" },
     error: { type: ["string", "null"] },
@@ -83,6 +106,8 @@ const customRPC = Rpc.define({
           name: { type: "string" },
           baseURL: { type: "string" },
           apiKey: { type: ["string", "null"] },
+          protocol: protocolSchema,
+          revision: { type: ["string", "null"] },
           models: { type: ["array", "null"], items: { type: "string" } },
         },
         required: ["name", "baseURL"],
@@ -93,7 +118,7 @@ const customRPC = Rpc.define({
     remove: {
       input: {
         type: "object",
-        properties: { id: { type: "string" } },
+        properties: { id: { type: "string" }, revision: { type: "string" } },
         required: ["id"],
         additionalProperties: false,
       },
@@ -143,7 +168,7 @@ function customLimitFor(overrides: Record<string, number>, pid: string, modelID:
   return overrides[pid + ":" + modelID] ?? overrides[modelID]
 }
 
-function normalizeBaseURL(raw: string, legacy = false): { ok: true; url: string } | { ok: false; error: string } {
+function normalizeBaseURL(raw: string, legacy = false, protocol: Protocol = "compatible"): { ok: true; url: string } | { ok: false; error: string } {
   const trimmed = raw.trim().replace(/\/+$/, "")
   if (!trimmed) return { ok: false, error: "请输入接口地址（Base URL）" }
   let parsed: URL
@@ -158,11 +183,13 @@ function normalizeBaseURL(raw: string, legacy = false): { ok: true; url: string 
   if (!legacy && (parsed.username || parsed.password || trimmed.includes("?") || trimmed.includes("#"))) {
     return { ok: false, error: "Base URL 不可包含用户名、密码、查询参数或片段，请仅填写接口根地址" }
   }
-  const pathname = parsed.pathname.replace(/\/+$/, "")
+  let pathname = parsed.pathname.replace(/\/+$/, "")
+  if (protocol === "openai-images") pathname = pathname.replace(/\/images\/(?:generations|edits)$/i, "")
+  if (protocol === "gemini") pathname = pathname.replace(/\/models(?:\/[^/]+:generateContent)?$/i, "")
   if (!legacy && /\/(?:chat\/completions|responses|models)$/i.test(pathname)) {
     return { ok: false, error: "请填写接口根地址（例如 /v1），无需附加 /chat/completions、/responses 或 /models" }
   }
-  const normalized = pathname === "" ? `${parsed.origin}/v1` : `${parsed.origin}${pathname}`
+  const normalized = parsed.origin + (pathname || (protocol === "gemini" ? "/v1beta" : "/v1"))
   return { ok: true, url: normalized }
 }
 
@@ -175,14 +202,17 @@ function slugify(text: string): string {
   return slug || "provider"
 }
 
-function makeProviderId(name: string, existing: readonly StoredProvider[]): string {
-  const base = PREFIX + slugify(name)
-  if (!existing.some((p) => p.id === base)) return base
-  for (let i = 2; i < 1000; i++) {
-    const candidate = `${base}-${i}`
-    if (!existing.some((p) => p.id === candidate)) return candidate
-  }
-  return PREFIX + randomBytes(4).toString("hex")
+// Recreating the same display name must never re-authorize an old draft or queue.
+function makeProviderId(name: string): string {
+  return PREFIX + slugify(name) + "-" + randomBytes(8).toString("hex")
+}
+
+// Expose only an opaque version. A manual change to the credential in the
+// config file must invalidate queued work even when its stored revision is unchanged.
+// Keep the tuple in sync with resolveCustomImage in the standalone image plugin.
+function publicRevision(entry: StoredProvider) {
+  return createHmac("sha256", entry.revision)
+    .update(JSON.stringify([entry.id, entry.protocol, entry.baseURL, entry.apiKey.trim()])).digest("hex")
 }
 
 function maskKey(key: string): string {
@@ -192,14 +222,14 @@ function maskKey(key: string): string {
   return `${k.slice(0, 4)}••••${k.slice(-4)}`
 }
 
-function parseModelList(raw: unknown): string[] {
+function parseModelList(raw: unknown, protocol: Protocol): string[] {
   if (!Array.isArray(raw)) return []
   const seen = new Set<string>()
   const out: string[] = []
   for (const item of raw) {
     if (typeof item !== "string") continue
     for (const part of item.split(/[\n,;]+/)) {
-      const id = part.trim()
+      const id = protocol === "gemini" ? part.trim().replace(/^models\//, "") : part.trim()
       if (id && !seen.has(id)) {
         seen.add(id)
         out.push(id)
@@ -209,28 +239,42 @@ function parseModelList(raw: unknown): string[] {
   return out
 }
 
+// A JSON syntax error may include a snippet containing a secret. Only expose
+// known validation messages over RPC, never the contents of the settings file.
+class ConfigError extends Error {}
+
+function configFailure(error: unknown) {
+  if (error instanceof ConfigError) return error.message
+  if (error instanceof SyntaxError) return "供应商配置格式无效，已保留原文件"
+  return "无法读写供应商配置，请检查目录权限及磁盘空间"
+}
+
 function loadStore(): StoredProvider[] {
   try {
     const raw = JSON.parse(readFileSync(storeFilePath(), "utf8")) as unknown
-    if (!Array.isArray(raw)) throw new Error("供应商配置格式无效")
+    if (!Array.isArray(raw)) throw new ConfigError("供应商配置格式无效")
     const out: StoredProvider[] = []
     const seen = new Set<string>()
     for (const item of raw) {
-      if (!item || typeof item !== "object") continue
+      if (!item || typeof item !== "object") throw new ConfigError("供应商配置不完整，保留原文件")
       const rec = item as Record<string, unknown>
       const id = typeof rec.id === "string" && rec.id.startsWith(PREFIX) ? rec.id.trim() : ""
       const name = typeof rec.name === "string" ? rec.name.trim() : ""
-      const baseURL = normalizeBaseURL(typeof rec.baseURL === "string" ? rec.baseURL : "", true)
+      const protocol = rec.protocol ?? "compatible"
+      if (protocol !== "compatible" && protocol !== "openai-images" && protocol !== "gemini") throw new ConfigError("接口协议不受支持，已保留原文件")
+      const baseURL = normalizeBaseURL(typeof rec.baseURL === "string" ? rec.baseURL : "", true, protocol)
       const apiKey = typeof rec.apiKey === "string" ? rec.apiKey : ""
-      const models = parseModelList(rec.models)
-      if (!id || !name || !baseURL.ok || seen.has(id)) continue
+      const models = parseModelList(rec.models, protocol)
+      if (!id || !name || !baseURL.ok || seen.has(id)) throw new ConfigError("供应商配置重复或无效，保留原文件")
       seen.add(id)
-      out.push({ id, name, baseURL: baseURL.url, apiKey, models })
+      const revision = typeof rec.revision === "string" && /^[a-f0-9]{32}$/.test(rec.revision)
+        ? rec.revision : createHash("sha256").update(id + storeStamp(storeFilePath())).digest("hex").slice(0, 32)
+      out.push({ id, name, baseURL: baseURL.url, apiKey, models, revision, protocol })
     }
     return out
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
-    throw error
+    throw new ConfigError(configFailure(error))
   }
 }
 
@@ -248,8 +292,8 @@ function saveStore(entries: readonly StoredProvider[]) {
 }
 
 function sameEntry(left: StoredProvider, right: StoredProvider): boolean {
-  return left.id === right.id && left.name === right.name && left.baseURL === right.baseURL
-    && left.apiKey === right.apiKey && left.models.length === right.models.length
+  return left.id === right.id && left.revision === right.revision && left.name === right.name && left.baseURL === right.baseURL
+    && left.protocol === right.protocol && left.apiKey === right.apiKey && left.models.length === right.models.length
     && left.models.every((model, index) => model === right.models[index])
 }
 
@@ -263,28 +307,38 @@ function storeStamp(file: string) {
   }
 }
 
-async function storeTransaction<T>(apply: (current: StoredProvider[]) => [StoredProvider[], T]): Promise<T> {
+// Keep the existing JSON store. SQLite holds only an OS-backed write lock,
+// never credentials. A killed process cannot permanently block future edits.
+async function storeTransaction(apply: (current: StoredProvider[]) => StoredProvider[]) {
   const file = storeFilePath()
-  const lock = file + ".lock"
-  mkdirSync(dirname(file), { recursive: true })
-  for (let attempt = 0; ; attempt++) {
-    let fd: number
-    try {
-      fd = openSync(lock, "wx", 0o600)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      if (attempt >= 12) throw new Error("供应商配置正在由另一个进程更新，请稍后重试")
-      await new Promise<void>((resolve) => setTimeout(resolve, 75))
-      continue
+  const driver = process.versions.bun ? "bun:sqlite" : "node:sqlite"
+  const sqlite = await import(driver)
+  const Driver = sqlite.DatabaseSync ?? sqlite.Database
+  const path = file + ".sqlite3"
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  try { closeSync(openSync(path, "wx", 0o600)) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+  }
+  if (!lstatSync(path).isFile()) throw new ConfigError("供应商配置锁必须是本地文件")
+  const lock: { exec(sql: string): unknown; close(): void } = new Driver(path)
+  try {
+    lock.exec("PRAGMA busy_timeout=2500")
+    try { lock.exec("BEGIN IMMEDIATE") }
+    catch (error) {
+      const code = error as { code?: string; errcode?: number }
+      if (code.code === "SQLITE_BUSY" || code.errcode === 5) throw new ConfigError("供应商配置正在由另一个进程更新，请稍后重试")
+      throw error
     }
+    // The atomic rename commits the JSON. Explicitly end the empty SQLite
+    // transaction before close so the next process can acquire its lock now.
     try {
-      // Synchronous read/merge/write only. Discovery and registry reload run outside the lock.
-      const [next, result] = apply(loadStore())
-      saveStore(next)
-      return result
+      saveStore(apply(loadStore()))
     } finally {
-      try { closeSync(fd) } finally { rmSync(lock, { force: true }) }
+      try { lock.exec("ROLLBACK") } catch { console.warn("Custom OpenAI store lock could not be released.") }
     }
+  } finally {
+    try { lock.close() } catch { console.warn("Custom OpenAI store lock could not be closed.") }
   }
 }
 
@@ -333,14 +387,14 @@ function defaultVariants(modelID: string): Model.Info["variants"] {
 function buildModelInfo(
   pid: Provider.ID,
   item: RemoteModel | null | undefined,
-  overrides: Record<string, number>,
 ): Model.Info | undefined {
   const id = typeof item?.id === "string" ? item.id.trim() : ""
   if (!item || !id) return undefined
   const base = Model.Info.default(pid, Model.ID.make(id))
   const defaults = defaultLimits(id)
-  const custom = customLimitFor(overrides, pid, id)
-  const context = custom ?? tokenLimit(item.context_length, defaults.context)
+  // Apply user limits only in provider.transform so removing one also
+  // restores the original provider limit without rediscovering the models.
+  const context = tokenLimit(item.context_length, defaults.context)
   const output = Math.min(tokenLimit(item.max_output_tokens, defaults.output), context)
   return {
     ...base,
@@ -354,23 +408,33 @@ function buildModelInfo(
 async function discoverModels(
   entry: StoredProvider,
   signal: AbortSignal,
-  overrides: Record<string, number>,
-): Promise<{ models: Model.Info[]; warning?: string; error?: string }> {
+  previous?: ProviderRuntime,
+): Promise<Discovery> {
   const pid = Provider.ID.make(entry.id)
   const discovered = new Map<string, Model.Info>()
   let fetchError: string | undefined
+  let state: Discovery["state"] = "ready"
 
   try {
     const headers: Record<string, string> = { Accept: "application/json" }
-    if (entry.apiKey.trim()) headers.Authorization = "Bearer " + entry.apiKey.trim()
-    const response = await fetch(entry.baseURL + "/models", {
+    const gemini = entry.protocol === "gemini"
+    if (entry.apiKey.trim()) {
+      if (gemini) headers["x-goog-api-key"] = entry.apiKey.trim()
+      else headers.Authorization = "Bearer " + entry.apiKey.trim()
+    }
+    const response = await fetch(entry.baseURL + (gemini ? "/models?pageSize=1000" : "/models"), {
       headers,
       redirect: "error",
       signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
     })
     if (response.status === 401 || response.status === 403) {
+      state = "unauthorized"
       fetchError = `API Key 无效或无权限 (HTTP ${response.status})`
+    } else if (response.status === 404 || response.status === 405 || response.status === 501) {
+      state = "unsupported"
+      fetchError = "接口不支持模型发现，请手动填写模型 ID"
     } else if (!response.ok) {
+      state = "offline"
       fetchError = `拉取模型列表失败 (HTTP ${response.status})`
     } else {
       const payload = (await response.json()) as { data?: RemoteModel[]; models?: RemoteModel[] } | RemoteModel[]
@@ -380,42 +444,70 @@ async function discoverModels(
           ? payload.data
           : Array.isArray(payload?.models)
             ? payload.models
-            : []
+            : null
+      if (!list) throw new SyntaxError("无效的模型列表")
       for (const raw of list) {
-        const built = buildModelInfo(pid, raw, overrides)
+        // Native Gemini uses a resource name. Compatible proxies may return an
+        // OpenAI-style id and a separate, human-readable name.
+        const resource = typeof raw?.name === "string" ? raw.name.trim() : ""
+        const rawID = gemini ? (resource.startsWith("models/") ? resource : raw?.id ?? resource) : raw?.id
+        if (typeof rawID !== "string") continue
+        const id = gemini ? rawID.trim().replace(/^models\//, "") : rawID.trim()
+        if (!id || (gemini && !geminiID.test(id))) continue
+        const methods = raw.supportedGenerationMethods ?? raw.supported_generation_methods
+        if (gemini && Array.isArray(methods) && !methods.includes("generateContent")) continue
+        if (entry.protocol !== "compatible" && !imageModelID.test(id) && !entry.models.includes(id)) continue
+        const built = buildModelInfo(pid, gemini ? { id, name: id } : raw)
         if (built && !discovered.has(built.id)) discovered.set(built.id, built)
       }
-      if (discovered.size === 0 && entry.models.length === 0) {
-        fetchError = "接口未返回可用模型，请手动填写至少一个模型 ID"
+      if (discovered.size === 0) {
+        state = list.length && entry.protocol === "compatible" ? "invalid" : "empty"
+        fetchError = entry.protocol !== "compatible" ? "没有发现生图模型，可手动填写模型 ID"
+          : list.length ? "接口未返回有效的模型 ID" : "接口返回空列表，请检查权限或手动填写模型 ID"
       }
     }
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err)
-    fetchError = `无法连接接口地址（${detail}），请检查 Base URL 或手动填写模型 ID`
+    state = err instanceof SyntaxError ? "invalid"
+      : err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError") ? "timeout" : "offline"
+    fetchError = state === "timeout" ? "获取模型超时" : state === "invalid" ? "模型列表格式无效" : "无法连接接口，请检查地址"
+  }
+
+  if (state === "unauthorized") {
+    return { state, models: [], remote: [], manual: [], stale: [], error: fetchError }
   }
 
   // Always merge manually specified models (preserving user order first when specified).
   const merged = new Map<string, Model.Info>()
   for (const manualId of entry.models) {
+    if (entry.protocol === "gemini" && !geminiID.test(manualId)) continue
     const existing = discovered.get(manualId)
     if (existing) {
       merged.set(manualId, existing)
     } else {
-      const built = buildModelInfo(pid, { id: manualId, name: manualId }, overrides)
-      if (built) merged.set(manualId, built)
+      const built = buildModelInfo(pid, { id: manualId, name: manualId })
+      if (built) merged.set(manualId, { ...built, name: built.name + "（手填，未验证）" })
     }
   }
   for (const [id, model] of discovered) {
     if (!merged.has(id)) merged.set(id, model)
   }
 
-  const models = [...merged.values()]
-  if (models.length === 0) {
-    return { models: [], error: fetchError ?? "未发现可用模型，请填写模型 ID" }
+  const manual = entry.models.filter((id) => !discovered.has(id) && merged.has(id))
+  const stale: string[] = []
+  if ((state === "timeout" || state === "offline") && previous && sameEntry(entry, previous.entry)) {
+    for (const model of previous.models) {
+      if (merged.has(model.id) || previous.manual.includes(model.id)) continue
+      stale.push(model.id)
+      merged.set(model.id, previous.stale.includes(model.id) ? model : { ...model, name: model.name + "（目录已过期）" })
+    }
   }
+  const models = [...merged.values()]
+  const warning = [fetchError, manual.length ? "手填 " + manual.length + " 个模型未验证，可手动选择后发送" : "",
+    stale.length ? "上次目录中 " + stale.length + " 个模型已过期，仅供查看" : ""].filter(Boolean).join("。")
   return {
-    models,
-    warning: fetchError ? `${fetchError}，已使用手动填写的 ${models.length} 个模型` : undefined,
+    state, models, manual, stale, remote: [...discovered.keys()],
+    warning: warning || undefined,
+    error: !models.length ? fetchError ?? "未发现可用模型，请填写模型 ID" : undefined,
   }
 }
 
@@ -431,7 +523,38 @@ function makeProviderInfo(entry: StoredProvider): Provider.Info {
   }
 }
 
-export default Plugin.define({
+// Local server plugins are standalone files. Discovery loads both scopes before deduplicating
+// IDs (packages/core/src/plugin/supervisor.ts). Only one managed copy may own the hooks.
+function usesGlobalCopy() {
+  const history = [
+    "fa5b2e81a3e8d71e20695ce87398cb1b255e98f3a7db06c1ebf936b92852f42d",
+    "e6fa509aeb288deb97eb1bd696bdf8beefa82857c7196c165392dc48ff03903c"
+  ]
+  for (const suffix of ["", ".disabled"]) {
+    const path = join(configDir(), "plugins", "custom-openai.ts" + suffix)
+    try {
+      const stat = lstatSync(path)
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) continue
+      if (realpathSync(fileURLToPath(import.meta.url)) === realpathSync(path)) return false
+      const source = readFileSync(path, "utf8").replaceAll("\r\n", "\n")
+      const digest = createHash("sha256").update(source).digest("hex")
+      if (history.includes(digest)) return true
+      const receipts = join(configDir(), ".weilai-bundled")
+      if (lstatSync(receipts, { throwIfNoEntry: false })?.isDirectory()
+        && lstatSync(join(receipts, "custom-openai.ts." + digest), { throwIfNoEntry: false })?.isFile()) return true
+      // Uninstalled source copies have no receipts. Match the actual entry, as the manager does.
+      if (source.startsWith("// WeiLai bundled: custom-openai.ts\n")
+        && source.includes('Plugin.define({\n  id: "custom-openai",')
+        && source.includes("\n    await ctx.rpc.register(customRPC,")) return true
+    } catch { /* This file can also be installed without a global copy. */ }
+  }
+  return false
+}
+
+export default usesGlobalCopy() ? Plugin.define({
+  id: "custom-openai.project",
+  async setup() {},
+}) : Plugin.define({
   id: "custom-openai",
   async setup(ctx) {
     const controller = new AbortController()
@@ -442,23 +565,38 @@ export default Plugin.define({
     let entries: StoredProvider[] = []
     const runtimes = new Map<string, ProviderRuntime>()
 
-    const syncRuntimeEntry = async (entry: StoredProvider) => {
-      const overrides = loadCustomLimits()
-      const result = await discoverModels(entry, signal, overrides)
-      if (!entries.includes(entry)) return result
-      const runtime: ProviderRuntime = {
-        entry,
-        info: makeProviderInfo(entry),
-        models: result.models,
-        error: result.error,
+    const discoveries = new Map<string, Promise<Discovery>>()
+    const syncRuntimeEntry = async (entry: StoredProvider): Promise<Discovery> => {
+      const request = discoverModels(entry, signal, runtimes.get(entry.id))
+      discoveries.set(entry.id, request)
+      try {
+        const result = await request
+        // A write by another process might affect a different provider. Reconcile
+        // the file before deciding whether this particular reply is obsolete.
+        if (!signal.aborted && discoveries.get(entry.id) === request) syncFromDisk()
+        if (signal.aborted || !entries.includes(entry) || discoveries.get(entry.id) !== request) {
+          return { state: "changed", models: [], remote: [], manual: [], stale: [], error: "配置或刷新请求已变更，请重新加载" }
+        }
+        runtimes.set(entry.id, { entry, ...result })
+        return result
+      } finally {
+        if (discoveries.get(entry.id) === request) discoveries.delete(entry.id)
       }
-      runtimes.set(entry.id, runtime)
-      return result
+    }
+
+    const reload = async () => {
+      if (signal.aborted) return
+      try { await ctx.provider.reload() }
+      catch {
+        // Leave the file eligible for reconciliation on the next list/refresh.
+        revision = undefined
+        throw new ConfigError("模型目录重载失败，请重新加载")
+      }
     }
 
     const syncAll = async () => {
       await Promise.all(entries.map(syncRuntimeEntry))
-      if (!signal.aborted) await ctx.provider.reload()
+      await reload()
     }
 
     const syncFromDisk = (seed?: ProviderRuntime) => {
@@ -468,7 +606,10 @@ export default Plugin.define({
       const changed: StoredProvider[] = []
       const next = loadStore().map((entry) => {
         const old = previous.get(entry.id)
-        if (old && sameEntry(old, entry)) return old
+        if (old && sameEntry(old, entry)) {
+          if (!runtimes.has(old.id) && !discoveries.has(old.id)) changed.push(old)
+          return old
+        }
         changed.push(entry)
         return entry
       })
@@ -476,10 +617,14 @@ export default Plugin.define({
       for (const id of runtimes.keys()) {
         if (!active.has(id)) runtimes.delete(id)
       }
+      for (const id of discoveries.keys()) {
+        if (!active.has(id)) discoveries.delete(id)
+      }
       entries = next
       revision = stamp
       const discovery = changed.flatMap((entry) => {
         runtimes.delete(entry.id)
+        discoveries.delete(entry.id)
         if (seed && sameEntry(entry, seed.entry)) {
           runtimes.set(entry.id, { ...seed, entry })
           return []
@@ -487,9 +632,7 @@ export default Plugin.define({
         return [syncRuntimeEntry(entry)]
       })
       if (discovery.length) {
-        void Promise.all(discovery).then(async () => {
-          if (!signal.aborted) await ctx.provider.reload()
-        }).catch(() => {
+        void Promise.all(discovery).then(reload).catch(() => {
           if (!signal.aborted) console.warn("Custom OpenAI provider discovery failed.")
         })
       }
@@ -497,7 +640,16 @@ export default Plugin.define({
     }
 
     const sync = async (seed?: ProviderRuntime) => {
-      if (syncFromDisk(seed) && !signal.aborted) await ctx.provider.reload()
+      if (syncFromDisk(seed)) await reload()
+    }
+
+    // Never ask the user to add the same provider twice after a successful write.
+    const publish = async (action: "保存" | "删除", seed?: ProviderRuntime) => {
+      try {
+        await sync(seed)
+        if (!signal.aborted) return null
+      } catch { /* The write is durable even if the catalog is unavailable. */ }
+      return "配置已" + action + "，模型目录尚未更新，请重新加载"
     }
 
     const diskChanged = () => {
@@ -514,10 +666,16 @@ export default Plugin.define({
           id: entry.id,
           name: entry.name,
           baseURL: entry.baseURL,
+          protocol: entry.protocol,
+          imageModels: (rt?.models ?? []).filter((m) => !rt?.stale.includes(m.id) &&
+            (entry.protocol !== "compatible" || imageModelID.test(m.id))).map((m) => m.id),
           hasKey: Boolean(entry.apiKey.trim()),
           maskedKey: maskKey(entry.apiKey),
           manualModels: entry.models,
-          modelCount: rt?.models.length ?? 0,
+          revision: publicRevision(entry),
+          remoteModels: rt?.remote ?? [], unverifiedModels: rt?.manual ?? [], staleModels: rt?.stale ?? [],
+          discovery: rt?.state ?? "loading", warning: rt?.warning ?? null,
+          modelCount: (rt?.models.length ?? 0) - (rt?.stale.length ?? 0),
           error: rt?.error ?? null,
         }
       })
@@ -525,8 +683,10 @@ export default Plugin.define({
     await ctx.provider.transform((editor) => {
       const overrides = loadCustomLimits()
       for (const entry of entries) {
+        // Dedicated image transports never register as conversational providers.
+        if (entry.protocol !== "compatible") continue
         const rt = runtimes.get(entry.id)
-        const models = (rt?.models ?? []).map((m) => {
+        const models = (rt?.models ?? []).filter((m) => !imageModelID.test(m.id)).map((m) => {
           const override = customLimitFor(overrides, entry.id, m.id)
           if (!override) return m
           return { ...m, limit: { context: override, output: Math.min(m.limit.output, override) } }
@@ -551,13 +711,18 @@ export default Plugin.define({
         return
       }
       const entry = entries.find((item) => item.id === pid)
-      if (!entry) {
+      if (!entry || entry.protocol !== "compatible" || imageModelID.test(event.model.id)) {
         event.response = new Response("Custom OpenAI provider not found", { status: 404 })
         return
       }
       const reqUrl = new URL(event.request.url)
       const targetUrl = new URL(entry.baseURL)
-      if (reqUrl.origin !== targetUrl.origin) {
+      const rt = runtimes.get(entry.id)
+      if (!rt || rt.entry !== entry || rt.stale.includes(event.model.id) || !rt.models.some((model) => model.id === event.model.id)) {
+        event.response = new Response("模型未确认，请刷新或手动切换", { status: 409 })
+        return
+      }
+      if (reqUrl.origin !== targetUrl.origin || !reqUrl.pathname.startsWith(targetUrl.pathname.replace(/\/+$/, "") + "/")) {
         event.response = new Response("Custom OpenAI provider origin mismatch", { status: 403 })
         return
       }
@@ -576,8 +741,10 @@ export default Plugin.define({
       save: async (raw) => {
         await sync()
         const input = (raw ?? {}) as {
+          revision?: string
           id?: string | null
           name?: string
+          protocol?: Protocol
           baseURL?: string
           apiKey?: string | null
           models?: string[] | null
@@ -586,26 +753,33 @@ export default Plugin.define({
         if (!name) {
           return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "请输入供应商名称" }
         }
-        const normalized = normalizeBaseURL(input.baseURL ?? "")
+        const editId = input.id?.trim() ?? ""
+        const existing = editId ? entries.find((entry) => entry.id === editId) : undefined
+        const protocol = input.protocol ?? existing?.protocol ?? "compatible"
+        const normalized = normalizeBaseURL(input.baseURL ?? "", false, protocol)
         if (!normalized.ok) {
           return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: normalized.error }
         }
-        const editId = input.id?.trim() ?? ""
-        const existing = editId ? entries.find((entry) => entry.id === editId) : undefined
         if (editId && !existing) {
           return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "供应商已删除或不存在，请重新加载配置" }
         }
-        const id = existing ? existing.id : makeProviderId(name, entries)
+        if (existing && input.revision && input.revision !== publicRevision(existing)) {
+          return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "配置已被修改，已保留当前输入，请核对后再保存" }
+        }
+        const id = existing ? existing.id : makeProviderId(name)
         const rawKey = typeof input.apiKey === "string" ? input.apiKey.trim() : ""
-        if (!rawKey && existing?.apiKey && new URL(existing.baseURL).origin !== new URL(normalized.url).origin) {
-          return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "接口域名已变更，请填写新地址对应的 API Key；若新地址无需 Key，请新建供应商" }
+        if (!rawKey && existing?.apiKey && (existing.baseURL !== normalized.url || existing.protocol !== protocol)) {
+          return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "接口地址或协议已变更，请重新填写对应的 API Key。无需密钥时可新建供应商" }
         }
         const apiKey = rawKey || existing?.apiKey || ""
-        const models = parseModelList(input.models)
-        const candidate: StoredProvider = { id, name, baseURL: normalized.url, apiKey, models }
+        const models = parseModelList(input.models, protocol)
+        if (protocol === "gemini" && models.some((id) => !geminiID.test(id))) {
+          return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "请填写 Gemini 模型 ID，不要包含接口路径" }
+        }
+        const candidate: StoredProvider = { id, name, protocol, baseURL: normalized.url, apiKey, models, revision: randomBytes(16).toString("hex") }
 
-        const discovery = await discoverModels(candidate, signal, loadCustomLimits())
-        if (discovery.models.length === 0) {
+        const discovery = await discoverModels(candidate, signal)
+        if (discovery.models.length === 0 || signal.aborted) {
           return {
             ok: false,
             providers: serializeList(),
@@ -616,32 +790,26 @@ export default Plugin.define({
         }
 
         try {
-          const saved = await storeTransaction((latest) => {
+          await storeTransaction((latest) => {
             if (existing && !latest.some((entry) => sameEntry(entry, existing))) {
-              throw new Error("配置已变更，请重新加载后保存")
+              throw new ConfigError("配置已变更，请重新加载后保存")
             }
-            const saved = existing ? candidate : { ...candidate, id: makeProviderId(name, latest) }
-            const next = existing ? latest.map((entry) => entry.id === existing.id ? saved : entry) : [...latest, saved]
-            return [next, saved]
-          })
-          const info = makeProviderInfo(saved)
-          await sync({
-            entry: saved,
-            info,
-            models: discovery.models.map((model) => ({ ...model, providerID: info.id })),
+            if (signal.aborted) throw new ConfigError("插件已重载，请重新保存")
+            return existing ? latest.map((entry) => entry.id === existing.id ? candidate : entry) : [...latest, candidate]
           })
         } catch (error) {
           diskChanged()
           return {
             ok: false, providers: serializeList(), modelCount: 0, warning: null,
-            error: `保存配置失败：${error instanceof Error ? error.message : String(error)}`,
+            error: "保存配置失败：" + configFailure(error),
           }
         }
+        const warning = await publish("保存", { entry: candidate, ...discovery })
         return {
           ok: true,
           providers: serializeList(),
           modelCount: discovery.models.length,
-          warning: discovery.warning ?? null,
+          warning: [warning, discovery.warning].filter(Boolean).join("。") || null,
           error: null,
         }
       },
@@ -650,16 +818,20 @@ export default Plugin.define({
         try {
           await sync()
           await storeTransaction((latest) => {
-            if (!id || !latest.some((entry) => entry.id === id)) throw new Error("未找到该自定义供应商")
-            return [latest.filter((entry) => entry.id !== id), undefined]
+            const version = (raw as { revision?: string }).revision
+            const existing = latest.find((entry) => entry.id === id)
+            if (!existing) throw new ConfigError("未找到该自定义供应商")
+            if (version && version !== publicRevision(existing)) throw new ConfigError("供应商已变更，请重新加载后删除")
+            if (signal.aborted) throw new ConfigError("插件已重载，请重新核对后删除")
+            return latest.filter((entry) => entry.id !== id)
           })
-          await sync()
         } catch (error) {
           diskChanged()
           return { ok: false, providers: serializeList(), modelCount: 0, warning: null,
-            error: error instanceof Error ? error.message : String(error) }
+            error: configFailure(error) }
         }
-        return { ok: true, providers: serializeList(), modelCount: 0, warning: null, error: null }
+        const warning = await publish("删除")
+        return { ok: true, providers: serializeList(), modelCount: 0, warning, error: null }
       },
       refresh: async (raw) => {
         await sync()
@@ -670,18 +842,22 @@ export default Plugin.define({
             return { ok: false, providers: serializeList(), modelCount: 0, warning: null, error: "未找到该自定义供应商" }
           }
           const res = await syncRuntimeEntry(entry)
-          await ctx.provider.reload()
+          await reload()
           return {
-            ok: res.models.length > 0,
+            ok: res.models.length > res.stale.length,
             providers: serializeList(),
-            modelCount: res.models.length,
+            modelCount: res.models.length - res.stale.length,
             warning: res.warning ?? null,
-            error: res.error ?? null,
+            error: res.error ?? (res.models.length === res.stale.length ? res.warning : undefined) ?? null,
           }
         }
         await syncAll()
-        const total = [...runtimes.values()].reduce((acc, r) => acc + r.models.length, 0)
-        return { ok: true, providers: serializeList(), modelCount: total, warning: null, error: null }
+        const results = [...runtimes.values()]
+        const total = results.reduce((acc, r) => acc + r.models.length - r.stale.length, 0)
+        const issues = results.filter((r) => r.error || r.warning).map((r) => r.entry.name + "：" + (r.error || r.warning))
+        const warning = issues.join("。") || null
+        return { ok: total > 0 || !entries.length, providers: serializeList(), modelCount: total, warning,
+          error: total || !entries.length ? null : warning ?? "未取得可用模型" }
       },
     })
 

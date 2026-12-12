@@ -2,6 +2,9 @@
 //! each with a switch that shows or hides it in the model list, a search over them, and each
 //! provider folding shut.
 
+pub mod context;
+pub mod orchestrate;
+
 use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};

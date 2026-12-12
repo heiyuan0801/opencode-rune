@@ -17,6 +17,10 @@ use session_view::composer::history::Entry;
 use crate::{App, Route, Source};
 
 impl SendFailedHost for App {
+    fn allow_delivery(&mut self, id: &str, manual: bool) -> bool {
+        self.authorize_delivery(id, manual)
+    }
+
     fn unsent(&self) -> &Log {
         &self.unsent
     }
@@ -119,8 +123,31 @@ impl SendFailedHost for App {
         self.composer_ext.attach.any() || self.has_any_draft_blobs()
     }
 
-    fn composer_has_context_or_uploads(&self) -> bool {
-        !self.composer_ext.attach.context.is_empty() || !self.composer_ext.attach.uploads.is_empty()
+    fn draft_context(&self) -> &[opencode_runtime::ContextFile] {
+        &self.composer_ext.attach.context
+    }
+
+    fn add_draft_context(&mut self, context: Vec<opencode_runtime::ContextFile>) {
+        for file in context {
+            if !self.composer_ext.attach.context.contains(&file) {
+                self.composer_ext.attach.context.push(file);
+            }
+        }
+    }
+
+    fn draft_busy(&self) -> bool {
+        !self.composer_ext.attach.uploads.is_empty() || self.has_any_draft_blobs()
+            || crate::session::composer::secrets::has_open_draft(self)
+            || self.active_session_id().and_then(|id| self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(id))
+                .is_some_and(|q| q.editing().is_some())
+    }
+
+    fn composer_secrets(&self) -> Vec<opencode_kit::model::AttachedSecret> {
+        crate::session::composer::secrets::draft_refs(self)
+    }
+
+    fn can_edit_secrets(&self, items: &[opencode_kit::model::AttachedSecret]) -> bool {
+        crate::session::composer::secrets::can_edit(self, items)
     }
 
     fn composer_quotes(&self) -> Vec<PromptComment> {
@@ -134,6 +161,8 @@ impl SendFailedHost for App {
     fn clear_composer_attachments_and_quotes(&mut self) {
         self.composer_ext.attach.files.clear();
         self.composer_ext.attach.paths.clear();
+        self.composer_ext.attach.context.clear();
+        crate::session::composer::secrets::clear_attached(self);
         let _ = self.kernel.slots.get_mut(&crate::quote::QUOTE).take();
     }
 
@@ -161,10 +190,35 @@ impl SendFailedHost for App {
         self.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).remove(entry, false);
     }
 
-    fn restore_inactive_draft(&mut self, session: &str, entry: Entry, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<PromptComment>) {
-        if self.capture_draft(session).is_empty() {
-            let caret = entry.text.len();
-            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, dehydrated: Vec::new(), paths, context: Vec::new(), quotes });
+    fn restore_inactive_draft(&mut self, sent: Sent) -> bool {
+        // Parked servers run the same callback. A same-ID composer belongs to the
+        // visible route and must not receive another server's text or secret refs.
+        if self.composer_holds(&sent.session) && crate::servers::runtime::desired(self) != *crate::servers::runtime::active(self) {
+            return false;
+        }
+        let draft = self.capture_draft(&sent.session);
+        if !draft.is_empty() || !draft.entry.text.is_empty() { return false; }
+        let (quotes, secrets) = sent.prompt.map(|p| (p.comments, p.secrets)).unwrap_or_default();
+        if !crate::session::composer::secrets::restore_inactive(self, &sent.session, secrets) { return false; }
+        let caret = sent.draft.text.len();
+        self.apply_draft(&sent.session, crate::rewind::SavedDraft {
+            entry: sent.draft, caret, files: sent.files, dehydrated: Vec::new(), paths: sent.paths, context: sent.context, quotes,
+        });
+        true
+    }
+
+    fn clear_inactive_draft(&mut self, sent: Sent) {
+        let Some(prompt) = sent.prompt else { return };
+        if self.composer_holds(&sent.session) { return; }
+        let draft = self.capture_draft(&sent.session);
+        if draft.entry != sent.draft || draft.files != sent.files || !draft.dehydrated.is_empty()
+            || draft.paths != sent.paths || draft.context != sent.context || draft.quotes != prompt.comments
+        {
+            return;
+        }
+        let scope = crate::session::composer::secrets::session_scope(self, &sent.session);
+        if crate::session::composer::secrets::clear_sent(self, &scope, &prompt.secrets) {
+            self.apply_draft(&sent.session, crate::rewind::SavedDraft::default());
         }
     }
 
@@ -227,8 +281,8 @@ impl App {
         judge_sends_by_inbox(self, session, ids)
     }
 
-    pub(crate) fn admitted_send(&mut self, id: &str) -> bool {
-        admitted_send(self, id)
+    pub(crate) fn admitted_send(&mut self, session: &str, id: &str) -> bool {
+        admitted_send(self, session, id)
     }
 
     pub(crate) fn open_outbox(&mut self) {

@@ -17,10 +17,10 @@ const ACTION_BTN: TextStyle = TextStyle::new(11.0, 530.0).lh(14.0);
 
 pub(crate) fn status_color(p: &Pal, status: WorkerStatus) -> Color {
     match status {
-        WorkerStatus::Busy => p.warning,
+        WorkerStatus::Busy | WorkerStatus::Stopping | WorkerStatus::Paused => p.warning,
         WorkerStatus::Idle => p.success,
         WorkerStatus::Queued => p.info,
-        WorkerStatus::Error => p.danger,
+        WorkerStatus::Error | WorkerStatus::Review => p.danger,
         WorkerStatus::Archived => p.faint,
     }
 }
@@ -30,6 +30,9 @@ pub(crate) fn status_dot(p: &Pal, status: WorkerStatus) -> El {
 }
 
 pub(crate) fn short_worker_meta(s: &App, w: &TeamWorkerView) -> String {
+    if matches!(w.status, WorkerStatus::Paused | WorkerStatus::Review | WorkerStatus::Stopping) {
+        return w.status.label().to_owned();
+    }
     if !w.role.trim().is_empty() {
         return w.role.trim().to_owned();
     }
@@ -97,6 +100,7 @@ fn worker_row(s: &App, p: &Pal, w: &TeamWorkerView, active_sid: Option<&str>) ->
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_session_by_id(&sid, tx))
         .child(status_dot(p, w.status))
         .child(text(w.label.clone()).font(ROW_LABEL).color(if selected { p.text } else { p.muted }).shrink().truncate());
+    if let Some(note) = w.queue.help() { r = r.help(note); }
     if !meta.is_empty() {
         r = r.child(text(meta).font(ROW_META).color(p.faint).grow(1.0).shrink().min_w(0.0).truncate());
     } else {
@@ -124,7 +128,8 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
     let teams = s.active_teams();
     let active_sid = s.active_session_id();
 
-    if teams.is_empty() {
+    let notice = s.team_sync_notice();
+    if teams.is_empty() && notice.is_none() {
         return None;
     }
 
@@ -173,7 +178,7 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
         .child(icon(&ic::PLUS, 11.0).color(p.icon_muted))
         .child(text("Worker").font(ACTION_BTN).color(p.text));
 
-    let header = row()
+    let mut header = row()
         .key("sidebar-team-header")
         .w_full()
         .h(22.0)
@@ -192,10 +197,15 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
                 .child(text(teams.len().to_string()).font(COUNT_FONT).color(p.muted)),
         )
         .child(spacer())
-        .child(refresh_btn)
-        .child(add_btn);
+        .child(refresh_btn);
+    if !teams.is_empty() && notice.is_none() {
+        header = header.child(add_btn);
+    }
 
     let mut tree = col().key("sidebar-team-tree").w_full().gap(2.0);
+    if let Some(label) = notice {
+        tree = tree.child(text(label).key("sidebar-team-status").role("status").font(ROW_META).color(p.warning).wrap());
+    }
     for team in &teams {
         tree = tree.child(lead_row(p, team, active_sid));
         let workers: Vec<El> = team.visible_workers().map(|w| worker_row(s, p, w, active_sid)).collect();

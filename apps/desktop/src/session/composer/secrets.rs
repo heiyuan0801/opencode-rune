@@ -20,8 +20,8 @@ struct ScopedEntry {
     attached: Vec<AttachedSecret>,
 }
 
-/// Per-scope composer secret state stored in `App::kernel.slots`, keyed by the app's own
-/// `session:`/`dir:` scope keys (trusted internal strings, so `Fx` hashing).
+/// Per-composer memory only. Two draft tabs can share a directory, and servers can
+/// share directory names or session IDs. Never let them share attached credentials.
 #[derive(Default)]
 pub(crate) struct ComposerSecrets {
     entries: FxHashMap<String, ScopedEntry>,
@@ -30,6 +30,15 @@ pub(crate) struct ComposerSecrets {
 pub(crate) static COMPOSER_SECRETS: opencode_kernel::Slot<ComposerSecrets> = opencode_kernel::Slot::new();
 
 impl ComposerSecrets {
+    fn discard_empty(&mut self, key: &str) {
+        if self.entries.get(key).is_some_and(|e| e.draft.is_none() && e.attached.is_empty()) {
+            self.entries.remove(key);
+            if self.entries.capacity() > 32 && self.entries.len() < self.entries.capacity() / 4 {
+                self.entries.shrink_to(16);
+            }
+        }
+    }
+
     fn draft(&self, scope_key: &str) -> Option<&BarState> {
         self.entries.get(scope_key).and_then(|e| e.draft.as_ref())
     }
@@ -55,6 +64,7 @@ impl ComposerSecrets {
         {
             old.clear_secret();
         }
+        self.discard_empty(scope_key);
     }
 
     fn attach(&mut self, scope_key: String, secret: AttachedSecret) {
@@ -67,12 +77,14 @@ impl ComposerSecrets {
         if let Some(entry) = self.entries.get_mut(scope_key) {
             entry.attached.retain(|item| item.name != name);
         }
+        self.discard_empty(scope_key);
     }
 
     fn clear_attached(&mut self, scope_key: &str) {
         if let Some(entry) = self.entries.get_mut(scope_key) {
             entry.attached.clear();
         }
+        self.discard_empty(scope_key);
     }
 
     fn restore(&mut self, scope_key: String, items: Vec<AttachedSecret>) {
@@ -84,11 +96,20 @@ impl ComposerSecrets {
     }
 }
 
-/// Scope key matching upstream `secretScopeKey(sessionID, directory)`.
+pub(crate) fn session_scope(s: &App, id: &str) -> String {
+    [crate::servers::runtime::active(s).as_str(), "\0session:", id].concat()
+}
+
+fn draft_scope(s: &App, id: &str, directory: &str) -> String {
+    [crate::servers::runtime::active(s).as_str(), "\0draft:", id, "\0dir:", directory].concat()
+}
+
+/// Scope the upstream session/directory key to its Rune server and draft tab.
 pub(crate) fn scope_key(s: &App) -> String {
     match &*s.route {
-        Route::Session { id, .. } => ["session:", id.as_str()].concat(),
-        _ => ["dir:", s.composer_directory().as_str()].concat(),
+        Route::Session { id, .. } => session_scope(s, id),
+        Route::Draft(id) => draft_scope(s, id, s.draft_dir()),
+        _ => draft_scope(s, "", s.draft_dir()),
     }
 }
 
@@ -256,6 +277,12 @@ pub(crate) fn capture(s: &App) -> Vec<AttachedSecret> {
     if !crate::session::meta::flags::env_secrets_for_composer(s) {
         return Vec::new();
     }
+    draft_refs(s)
+}
+
+/// Recovery compares the in-memory references even when a reconnect temporarily
+/// hides the chips. Actual submission must still use the capability-gated capture.
+pub(crate) fn draft_refs(s: &App) -> Vec<AttachedSecret> {
     let key = scope_key(s);
     s.kernel.slots.get(&COMPOSER_SECRETS).attached(&key).to_vec()
 }
@@ -266,6 +293,16 @@ pub(crate) fn clear_attached(s: &mut App) {
     s.kernel.slots.get_mut(&COMPOSER_SECRETS).clear_attached(&key);
 }
 
+/// A new session changes route before the original composer gets cleared.
+pub(crate) fn clear_sent(s: &mut App, key: &str, sent: &[AttachedSecret]) -> bool {
+    let state = s.kernel.slots.get(&COMPOSER_SECRETS);
+    if state.draft(key).is_some() || state.attached(key) != sent { return false; }
+    if !sent.is_empty() {
+        s.kernel.slots.get_mut(&COMPOSER_SECRETS).clear_attached(key);
+    }
+    true
+}
+
 /// Restores attached secrets into the active composer scope (e.g. on failed send).
 pub(crate) fn restore(s: &mut App, items: Vec<AttachedSecret>) {
     if items.is_empty() {
@@ -273,6 +310,44 @@ pub(crate) fn restore(s: &mut App, items: Vec<AttachedSecret>) {
     }
     let key = scope_key(s);
     s.kernel.slots.get_mut(&COMPOSER_SECRETS).restore(key, items);
+}
+
+/// Restore only references, in the failed prompt's own in-memory scope
+/// (`packages/app/src/secrets/composer-secret-state.ts`). A newer draft wins.
+pub(crate) fn restore_inactive(s: &mut App, session: &str, items: Vec<AttachedSecret>) -> bool {
+    let key = session_scope(s, session);
+    let state = s.kernel.slots.get(&COMPOSER_SECRETS);
+    if state.draft(&key).is_some() || !state.attached(&key).is_empty() { return false; }
+    if !items.is_empty() {
+        s.kernel.slots.get_mut(&COMPOSER_SECRETS).restore(key, items);
+    }
+    true
+}
+
+fn compatible(state: &ComposerSecrets, key: &str, items: &[AttachedSecret]) -> bool {
+    let attached = state.attached(key);
+    state.draft(key).is_none() && (attached.is_empty() || attached == items)
+}
+
+/// Check the actual slot, including hidden references while env_secrets is disabled.
+pub(crate) fn can_edit(s: &App, items: &[AttachedSecret]) -> bool {
+    compatible(s.kernel.slots.get(&COMPOSER_SECRETS), &scope_key(s), items)
+        && (items.is_empty() || crate::session::meta::flags::env_secrets_for_composer(s))
+}
+
+/// A rollback may be for a parked tab. Move matching references to the demoted
+/// draft's own scope before consuming its outbox row, without touching another tab.
+pub(crate) fn rollback_start(s: &mut App, session: &str, draft: &str, directory: &str, items: Vec<AttachedSecret>) -> bool {
+    let from = session_scope(s, session);
+    let to = draft_scope(s, draft, directory);
+    let state = s.kernel.slots.get(&COMPOSER_SECRETS);
+    if !compatible(state, &from, &items) || !compatible(state, &to, &items) { return false; }
+    if !items.is_empty() {
+        let state = s.kernel.slots.get_mut(&COMPOSER_SECRETS);
+        state.restore(to, items);
+        state.entries.remove(&from);
+    }
+    true
 }
 
 fn bar_mut(s: &mut App) -> Option<&mut BarState> {

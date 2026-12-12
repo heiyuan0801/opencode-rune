@@ -608,7 +608,6 @@ pub fn run_native() {
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`), unless the
     // local server is disabled via CLI/env override or the synchronized boot marker.
     if !headless() && !drive && !servers::local_server_disabled() {
-        servers::sidecar::ensure_weilai_plugin(None);
         servers::sidecar::start();
         launch::head_start();
     }

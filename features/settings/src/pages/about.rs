@@ -64,6 +64,17 @@ fn credit_line<H: SettingsHost + 'static>(p: &Pal, key: &str, words: String, ent
     el.on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx))
 }
 
+fn external_link<H: SettingsHost + 'static>(p: &Pal, key: &'static str, label: &'static str, url: &'static str) -> El {
+    let hover = LinkPaint::new().color(p.text).underline(p.text);
+    text(label)
+        .key(key)
+        .dir(rune::Direction::Ltr)
+        .font(BODY)
+        .color(p.faint)
+        .link(Link::new(0..label.len(), url).role("link").label(label).hover(hover))
+        .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx))
+}
+
 pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
     let info = s.about_info();
     let version = if info.version.is_empty() { crate::build_version().to_owned() } else { info.version };
@@ -91,22 +102,13 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
         .on_press(move |s: &mut H, tx: &mut Tx| copy_version(s, &copy, tx))
         .child(text(label).font(BODY).color(p.muted).group_color(p.text));
     let link_hover = LinkPaint::new().color(p.text).underline(p.text);
-    let site_words = t!("settings.about.website");
-    let site = text(site_words)
-        .key("settings-about-site")
-        .dir(rune::Direction::Ltr)
-        .font(BODY)
-        .color(p.faint)
-        .link(Link::new(0..site_words.len(), "https://weilai.chat").role("link").label(site_words).hover(link_hover))
-        .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
-    let repo_label = "github.com/heiyuan0801/opencode-rune";
-    let repo_link = text(repo_label)
-        .key("settings-about-repo")
-        .dir(rune::Direction::Ltr)
-        .font(BODY)
-        .color(p.faint)
-        .link(Link::new(0..repo_label.len(), "https://github.com/heiyuan0801/opencode-rune").role("link").label(repo_label).hover(link_hover))
-        .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
+    let site = external_link::<H>(p, "settings-about-site", t!("settings.about.website"), "https://weilai.chat");
+    let repo_link = external_link::<H>(
+        p,
+        "settings-about-repo",
+        "github.com/heiyuan0801/opencode-rune",
+        "https://github.com/heiyuan0801/opencode-rune",
+    );
     let notices_words = t!("settings.about.notices.title");
     let notices = text(notices_words)
         .key("settings-about-notices")

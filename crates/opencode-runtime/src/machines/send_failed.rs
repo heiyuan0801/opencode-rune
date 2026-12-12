@@ -118,6 +118,8 @@ pub enum Phase {
     /// Saved, not sent: the outbox's next pump sends it. `why` says what it waits for (empty:
     /// only its turn).
     Waiting { why: String },
+    /// This row fences only its session until the user reviews its target or receipts.
+    Held { why: String },
     /// On its way through the writer of window `by` (`windows::peer::token`; 0 is a window of
     /// its own, a fixture or story), as hand-off number `handoff`: its row commits, then the
     /// storage thread gives the write to the writer (`NotSaved` when the commit failed and the
@@ -141,7 +143,7 @@ pub enum Phase {
 /// How a failed write ended, as far as its error proves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// A 4xx other than 408, 425 or 429: the server refused this very prompt.
+    /// A 4xx other than 408, 409, 425 or 429: the server refused this very prompt.
     Rejected,
     /// It never reached the server (connection refused before a start began, say).
     Unsent,
@@ -156,6 +158,8 @@ pub enum Found {
     Arrived,
     /// The session exists and has neither.
     Missing,
+    /// A command can issue its own messages without the local prompt ID.
+    CommandUnknown,
     /// The session itself isn't there (404).
     NoSession,
     /// The server couldn't answer; `why` is its error in words.
@@ -163,6 +167,11 @@ pub enum Found {
 }
 
 pub enum Event {
+    /// Admission failed before the writer saw this hand-off.
+    Hold(&'static str),
+    /// The draft cannot take a failed start's credentials. Keep the original
+    /// available for review without replaying a pending create on the next pump.
+    RollbackBlocked(&'static str),
     /// The outbox's pump hands it to window `by`'s writer at `now`.
     Send { by: u64, now: f64 },
     /// Clock tick at `now`: anchors an unstamped `Sending` phase or marks it slow past [`SLOW_SEND`].
@@ -208,6 +217,8 @@ pub enum Effect {
     ShowFailed,
     /// Put its words back where the user will see them (`App::restore_rejection`).
     Restore,
+    /// A late receipt or an authorized retry retires an untouched restored copy.
+    ClearRestored,
     /// Carry out an Edit or Delete the user asked for.
     Run(AfterCheck),
     /// Accepted: reset the backoff; `late` when an Edit or Delete waited on it, which the server
@@ -241,6 +252,11 @@ pub fn step(s: &mut SendState, event: Event) -> Effects<Effect> {
 pub fn step_fields(phase: &mut Phase, operation: &mut Operation, handoffs: &mut u32, journaled: bool, event: Event) -> Effects<Effect> {
     match (&mut *phase, event) {
         (Phase::Accepted, _) => Effects::none(),
+        (_, Event::RollbackBlocked(why)) => {
+            if matches!(operation, Operation::Worktree { .. }) { *operation = Operation::Send; }
+            *phase = Phase::Held { why: why.to_owned() };
+            Effects::two(Effect::ShowFailed, Effect::Save)
+        }
         (Phase::Preparing, Event::Prepared) => {
             *phase = Phase::Waiting { why: String::new() };
             Effects::one(Effect::Save)
@@ -248,10 +264,17 @@ pub fn step_fields(phase: &mut Phase, operation: &mut Operation, handoffs: &mut 
         (Phase::Preparing, _) => Effects::none(),
         (_, Event::Admitted) => {
             let late = matches!(&*phase, Phase::Sending { then: Some(_), .. } | Phase::Unconfirmed { then: Some(_), .. });
+            let restored = matches!(&*phase, Phase::Failed { restored: true, .. });
             *phase = Phase::Accepted;
-            Effects::two(Effect::Save, Effect::Accepted { late })
+            let mut effects = Effects::two(Effect::Save, Effect::Accepted { late });
+            if restored { effects.push(Effect::ClearRestored); }
+            effects
         }
         // The pump commits its row, and the storage thread hands the write over once it's durable.
+        (Phase::Waiting { .. }, Event::Hold(why)) => {
+            *phase = Phase::Held { why: why.to_owned() };
+            Effects::two(Effect::ShowFailed, Effect::Save)
+        }
         (Phase::Waiting { .. }, Event::Send { by, now }) => {
             *handoffs += 1;
             *phase = Phase::Sending { by, then: None, handoff: *handoffs, slow: SlowSend::Waiting { since: now } };
@@ -295,11 +318,14 @@ pub fn step_fields(phase: &mut Phase, operation: &mut Operation, handoffs: &mut 
             let then = then.take();
             checked(phase, operation, journaled, found, then)
         }
-        (Phase::Failed { .. }, Event::Retry) => {
+        // A manual review may change the model while an earlier row still blocks this one.
+        (Phase::Waiting { .. }, Event::Retry) => Effects::one(Effect::Save),
+        (Phase::Held { .. } | Phase::Failed { .. }, Event::Retry) => {
+            let restored = matches!(&*phase, Phase::Failed { restored: true, .. });
             *phase = Phase::Waiting { why: String::new() };
-            Effects::one(Effect::Save)
+            if restored { Effects::two(Effect::Save, Effect::ClearRestored) } else { Effects::one(Effect::Save) }
         }
-        (Phase::Waiting { .. } | Phase::Failed { .. }, Event::Act(action)) => Effects::one(Effect::Run(action)),
+        (Phase::Waiting { .. } | Phase::Held { .. } | Phase::Failed { .. }, Event::Act(action)) => Effects::one(Effect::Run(action)),
         (Phase::Sending { then, .. }, Event::Act(action)) => {
             *then = Some(action);
             Effects::one(Effect::Save)
@@ -308,7 +334,7 @@ pub fn step_fields(phase: &mut Phase, operation: &mut Operation, handoffs: &mut 
             *then = Some(action);
             Effects::two(Effect::Save, Effect::Check)
         }
-        (Phase::Waiting { .. } | Phase::Failed { .. }, Event::Parked) => {
+        (Phase::Waiting { .. } | Phase::Held { .. } | Phase::Failed { .. }, Event::Parked) => {
             *phase = Phase::Failed { why: "Ready to edit".into(), restored: false };
             Effects::one(Effect::Save)
         }
@@ -362,6 +388,13 @@ fn checked(phase: &mut Phase, operation: &mut Operation, journaled: bool, found:
             *phase = Phase::Accepted;
             Effects::two(Effect::Save, Effect::Accepted { late: then.is_some() })
         }
+        Found::CommandUnknown => {
+            if operation.creates() || matches!(operation, Operation::Revert) {
+                *operation = Operation::Send;
+            }
+            *phase = Phase::Held { why: "命令执行结果待核对，请先检查会话记录".into() };
+            Effects::two(Effect::ShowFailed, Effect::Save)
+        }
         Found::Missing if !journaled => reject(phase, journaled, String::new(), then),
         // A revert commit isn't idempotent: never replay that destructive step.
         Found::Missing if matches!(operation, Operation::Revert) => {
@@ -377,8 +410,14 @@ fn checked(phase: &mut Phase, operation: &mut Operation, journaled: bool, found:
         }
         Found::NoSession if matches!(operation, Operation::Start(_)) => waiting(phase, then),
         Found::NoSession if journaled => {
-            let why = if operation.creates() { "Couldn't confirm the new worktree" } else { "Session not found" };
-            reject(phase, journaled, why.into(), then)
+            if matches!(operation, Operation::Worktree { .. }) {
+                // A missing session says nothing about a preceding worktree creation.
+                *operation = Operation::Send;
+                *phase = Phase::Held { why: "工作树创建结果待核对，请检查目录再编辑消息".into() };
+                return Effects::two(Effect::ShowFailed, Effect::Save);
+            }
+            if matches!(operation, Operation::Revert) { *operation = Operation::Send; }
+            reject(phase, journaled, "Session not found".into(), then)
         }
         Found::NoSession => {
             *phase = Phase::Unconfirmed { why: String::new(), then };

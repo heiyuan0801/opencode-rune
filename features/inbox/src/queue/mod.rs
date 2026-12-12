@@ -21,7 +21,7 @@ pub mod run;
 pub mod view;
 
 pub use edit::{ConfirmedEdit, base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, park_edit, resume_edit, rows};
-pub use restore::{Removed, RestoreTask, execute_restore, unwithdraw};
+pub use restore::{QueueOrigin, Removed, RestoreTask, execute_restore, unwithdraw};
 pub use run::{QueueJob, QueueReply, RewriteTask, Run, Runs, apply_reply, execute_rewrite};
 pub use view::{alternate_hint, alternate_hint_for_room, launch_row_steer, panel, pending_label, row_key};
 
@@ -57,6 +57,15 @@ pub enum Offered {
 /// `&dyn QueueHost` / `&mut dyn QueueHost`. Generic `H: QueueHost + 'static` bounds appear
 /// strictly on `rune::El` view wrappers in [`view`].
 pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
+    /// Remember the server and folder even if Undo is clicked from another tab.
+    fn queue_origin(&self, session: &str) -> QueueOrigin;
+    /// Keep an unconfirmed copy available for manual inspection without mixing
+    /// it into the next prompt or retrying it under a new ID.
+    fn preserve_queue_copy(&mut self, origin: QueueOrigin, draft: machine::Draft);
+    /// A window has just one visible composer, even across server checkouts.
+    fn mark_queue_editor(&mut self, session: &str, shown: bool);
+    /// Check the original model before editing a queue or promoting a row.
+    fn allow_queue_change(&mut self, session: &str, id: &str, edit: Option<bool>) -> bool;
     /// Per-session server inbox items and waiting notices.
     fn inboxes(&self) -> &HashMap<String, Inbox>;
     /// Mutable per-session inbox map.
@@ -180,6 +189,10 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
         let _ = (session, text, files, paths);
     }
+    /// A failed edit also carries typed mentions, selected lines and quotes.
+    fn merge_parked_edit(&mut self, session: &str, draft: machine::Draft) {
+        self.merge_parked_draft(session, draft.entry.text, draft.files, draft.paths);
+    }
     /// Encodes current composer mentions into wire fields for confirming an edited queued prompt.
     fn edit_wire(&self) -> EditWire;
 
@@ -266,7 +279,8 @@ pub fn admit_with(host: &mut dyn QueueHost, session: &str, mut prompt: Prompt, d
         delivery,
         files: files.clone(),
     };
-    let sent = Sent::new(session, &id, Entry::of(host.composer()), files, prompt.attachments.clone(), true).with_prompt(&prompt);
+    let mut sent = Sent::new(session, &id, Entry::of(host.composer()), files, prompt.attachments.clone(), true).with_prompt(&prompt);
+    sent.context = host.composer_context().to_vec();
     let write = host.send_write(session, prompt);
     let journaled = host.can_write() && host.send_failed().is_some();
     if host.can_write() {
@@ -282,12 +296,14 @@ pub fn admit_with(host: &mut dyn QueueHost, session: &str, mut prompt: Prompt, d
         }
     } else {
         if !inbox_write(host, write) {
+            host.extend_composer_paths(sent.paths);
             return false;
         }
         if let Some(sf) = host.send_failed_mut() {
             sf.unsent_mut().note(sent);
         }
     }
+    host.set_composer_context(Vec::new());
     let taken_files = host.take_composer_files();
     model::set_user_files(&id, taken_files);
     let taken_comments = host.take_composer_comments();
@@ -326,6 +342,7 @@ pub fn steer_first(host: &mut dyn QueueHost, session: &str) {
     let Some(first) = first_steerable(host, session) else {
         return;
     };
+    if !host.allow_queue_change(session, &first.id, None) { return; }
     let promoted_waiting = host
         .send_failed_mut()
         .is_some_and(|sf| send_failed::steer_waiting_outbox(sf, session, &first.id));
@@ -349,6 +366,12 @@ pub fn first_steerable(host: &dyn QueueHost, session: &str) -> Option<machine::R
 
 /// Steers a queued prompt (sends it now when the turn has stopped).
 pub fn steer_queued(host: &mut dyn QueueHost, session: &str, id: &str) {
+    if !host.allow_queue_change(session, id, None) { return; }
+    if host.send_failed_mut().is_some_and(|sf| send_failed::steer_waiting_outbox(sf, session, id)) {
+        host.on_steered(session, id);
+        host.on_peer_touch();
+        return;
+    }
     queue_op(host, session, Operation::Steer { id: id.to_owned() });
 }
 
@@ -395,11 +418,6 @@ fn queue_op(host: &mut dyn QueueHost, session: &str, operation: Operation) {
 
 /// Steps `session`'s queue state machine and applies every resulting effect.
 pub fn step_queue(host: &mut dyn QueueHost, session: &str, event: Event) {
-    if let Event::Moved { moved, .. } = &event
-        && let Some(sf) = host.send_failed_mut()
-    {
-        send_failed::remap_first_after(sf, session, moved);
-    }
     let was_busy = host.queue_ops().get(session).is_some_and(machine::Queue::busy);
     let current = edit::rows(host, session);
     let base = edit::base_rows(host, session);
@@ -421,7 +439,7 @@ pub fn step_queue(host: &mut dyn QueueHost, session: &str, event: Event) {
             ),
             Effect::Reverted => host.toast_say(opencode_i18n::t!("session.queue.reverted").into(), String::new()),
             Effect::UndoShell => host.toast_say(opencode_i18n::t!("session.queue.undoShell").into(), String::new()),
-            Effect::Load(_) | Effect::Park(_) | Effect::Resume(_) | Effect::Restore(_) | Effect::Merge { .. } => {}
+            Effect::Load(_) | Effect::Park(_) | Effect::Resume(_) | Effect::Restore(_) | Effect::Merge { .. } | Effect::MergeEdit(_) => {}
         }
     }
     let now_busy = host.queue_ops().get(session).is_some_and(machine::Queue::busy);
@@ -431,6 +449,13 @@ pub fn step_queue(host: &mut dyn QueueHost, session: &str, event: Event) {
     {
         send_failed::pump_outbox(sf);
     }
+}
+
+/// A late successful receipt beats a lost admission response. Never use an
+/// optimistic inbox row as evidence that the server accepted its replacement.
+fn confirmed_replacement(host: &dyn QueueHost, session: &str, id: &str, listed: Option<&[serde_json::Value]>) -> bool {
+    listed.is_some_and(|items| items.iter().any(|item| opencode_kit::client::rewrite::exact_user_message(item, session, id)))
+        || host.transcripts().get(session).is_some_and(|t| t.messages.iter().any(|m| matches!(m, Message::User { id: user, .. } if user == id)))
 }
 
 /// `Incoming::Settled` for a queue change of `session`. A change the server took shows at
@@ -463,14 +488,15 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
                         let files = model::user_files(&item.id);
                         let files = if files.is_empty() { item.files } else { files.to_vec() };
                         let payload = model::inbox_payload(&item.id);
-                        removed_for_undo = Some(Removed { text: item.text, files, delivery: item.delivery, payload, at });
+                        removed_for_undo = Some((item.text, files, item.delivery, payload, at));
                     }
                 }
                 Operation::Edit(_) | Operation::First { .. } | Operation::Reorder { .. } => {}
             }
         }
-        if let Some(removed) = removed_for_undo {
-            host.offer_undo_removed(session, removed);
+        if let Some((text, files, delivery, payload, at)) = removed_for_undo {
+            let origin = host.queue_origin(session);
+            host.offer_undo_removed(session, Removed { text, files, delivery, payload, at, origin });
         }
         // Gone from the queue either way: an offer keeps its own copy of the files.
         if let Operation::Remove { id } | Operation::Undo { id, .. } | Operation::Delete { id } = &active {
@@ -608,8 +634,8 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
 pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value, sid: &str) -> bool {
     let id = data["inboxID"].as_str().unwrap_or("");
     let admitted = match (ty, host.send_failed_mut()) {
-        ("session.inbox.enqueued", Some(sf)) => send_failed::admitted_send(sf, id),
-        ("session.inbox.delivered", Some(sf)) => send_failed::accept_send(sf, id),
+        ("session.inbox.enqueued", Some(sf)) if data["item"]["type"] == "user" => send_failed::admitted_send(sf, sid, id),
+        ("session.inbox.delivered", Some(sf)) => send_failed::accept_send(sf, sid, id),
         _ => false,
     };
     let queued_now = !id.is_empty()
@@ -664,7 +690,9 @@ pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Val
     }
     finish_inbox(host, sid, InboxChange::Changed);
     host.on_peer_touch();
-    let ids: Vec<_> = rows.iter().filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
+    let ids: Vec<_> = rows.iter()
+        .filter(|item| item["type"] == "user" && item.get("sessionID").is_none_or(|id| id == sid))
+        .filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
     if let Some(sf) = host.send_failed_mut() {
         send_failed::judge_sends_by_inbox(sf, sid, &ids);
         send_failed::check_sends(sf);

@@ -106,13 +106,19 @@ mod web_revoke {
 /// [`save_download`] in a browser: the page downloads it, where the browser puts downloads.
 #[cfg(target_arch = "wasm32")]
 pub fn save_download(name: &str, json: &str) -> Result<String, String> {
+    save_binary_download(name, json.as_bytes(), "application/json")
+}
+
+/// Downloads arbitrary bytes without lossy conversion through a JavaScript string.
+#[cfg(target_arch = "wasm32")]
+pub fn save_binary_download(name: &str, bytes: &[u8], mime: &str) -> Result<String, String> {
     let safe_name = safe_download_filename(name)?;
     use wasm_bindgen::JsCast;
     let failed = |_| "The browser refused the download".to_owned();
-    let parts = js_sys::Array::of1(&json.into());
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
     let options = web_sys::BlobPropertyBag::new();
-    options.set_type("application/json");
-    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options).map_err(failed)?;
+    options.set_type(mime);
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options).map_err(failed)?;
     let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(failed)?;
     let link_res = web_sys::window()
         .and_then(|w| w.document())

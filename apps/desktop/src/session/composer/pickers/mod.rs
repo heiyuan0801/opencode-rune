@@ -39,10 +39,12 @@ impl PickerHost for App {
     fn picker_running(&self) -> Option<Selection> {
         let Route::Session { id, .. } = &*self.route else { return None };
         self.session_untracked(id).map(|i| Selection {
-            model: i.model.as_deref().cloned().unwrap_or_default(),
+            model: i.model.as_deref().cloned().filter(|m| !m.id.is_empty()).or_else(|| self.team_model(id)).unwrap_or_default(),
             agent: i.agent.as_str().to_owned(),
             effort: Effort::Chosen,
-        })
+        }).or_else(|| self.team_model(id).map(|model| Selection {
+            model, agent: String::new(), effort: Effort::Chosen,
+        }))
     }
     fn picker_reverted(&self) -> bool {
         let Route::Session { id, .. } = &*self.route else { return false };

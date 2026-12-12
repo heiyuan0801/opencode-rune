@@ -31,10 +31,53 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub(super) fn returned(text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<PromptComment>) -> Self {
+        let mut entry = Entry { text, pills: Vec::new() };
+        add_path_pills(&mut entry, &paths);
+        Self { caret: entry.text.len(), entry, files, paths, quotes, ..Self::default() }
+    }
+
     /// Nothing to send: no words, files or paths.
     pub fn is_empty(&self) -> bool {
         self.entry.text.trim().is_empty() && self.files.is_empty() && self.paths.is_empty()
     }
+
+    /// Preserve pills at their UTF-8 byte ranges even when the earlier draft
+    /// contained multibyte text (`packages/app/src/session/composer/queue.ts`).
+    pub fn append_edit(&mut self, prompt: Draft) {
+        let text = merged_text(&self.entry.text, &prompt.entry.text);
+        if !prompt.entry.text.trim().is_empty() {
+            let offset = text.len() - prompt.entry.text.len();
+            let kept = self.entry.text.trim_end().len();
+            self.entry.pills.retain(|(r, _)| r.end <= kept);
+            self.entry.pills.extend(prompt.entry.pills.into_iter().map(|(r, id)| (r.start + offset..r.end + offset, id)));
+        }
+        self.entry.text = text;
+        self.caret = self.entry.text.len();
+        self.files.extend(prompt.files);
+        self.paths.extend(prompt.paths);
+        for item in prompt.context {
+            if !self.context.contains(&item) { self.context.push(item); }
+        }
+        for item in prompt.quotes {
+            if !self.quotes.contains(&item) { self.quotes.push(item); }
+        }
+    }
+}
+
+fn add_path_pills(entry: &mut Entry, paths: &[PathAttachment]) {
+    for path in paths {
+        let key = opencode_kit::prompt::path_attachment_key(&path.path);
+        for m in &path.mentions {
+            if let (Some(a), Some(b)) = (
+                opencode_kit::mention::utf16_to_byte(&entry.text, m.start),
+                opencode_kit::mention::utf16_to_byte(&entry.text, m.end),
+            ) && a < b && entry.text.get(a..b) == Some(m.text.as_str()) {
+                entry.pills.push((a..b, format!("attachment:{key}")));
+            }
+        }
+    }
+    entry.pills.sort_by_key(|(r, _)| r.start);
 }
 
 /// The queued prompt open in the composer (`ActiveEdit`). `stash` is the draft the composer held
@@ -50,10 +93,7 @@ pub struct Edit {
 
 /// A failed edit's words join the draft an open edit stashed (`mergePrompt`).
 pub(super) fn merge(into: &mut Draft, prompt: Draft) {
-    into.entry.text = merged_text(&into.entry.text, &prompt.entry.text);
-    into.caret = into.entry.text.len();
-    into.files.extend(prompt.files);
-    into.paths.extend(prompt.paths);
+    into.append_edit(prompt);
 }
 
 /// `appendPrompt`: a paragraph break between two prompts with words; a prompt of only files adds
@@ -92,6 +132,7 @@ pub fn base_rows(host: &dyn QueueHost, session: &str) -> Vec<Row> {
 
 /// A row's words: the queued prompt goes into the composer (`edit.start`).
 pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
+    if !host.composer_holds_session(session) { return false; }
     if host.has_pending_draft_blobs(session) {
         host.toast_say(
             opencode_i18n::t!("rune.send.loadingAttachments.title").into(),
@@ -107,7 +148,10 @@ pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
             let mut pills: Vec<(std::ops::Range<usize>, String)> = Vec::new();
             let mut by_key: std::collections::HashMap<(String, String, String), String> = std::collections::HashMap::new();
             for f in payload["files"].as_array().into_iter().flatten().filter(|f| is_composer_file(f)) {
-                let Some(att) = model::parse_attachment(f) else { continue };
+                let Some(att) = model::parse_attachment(f) else {
+                    host.toast_say("暂时无法编辑排队消息".into(), "原附件读取失败，已保留队列中的原消息".into());
+                    return false;
+                };
                 let payload_key = f["uri"]
                     .as_str()
                     .or_else(|| f["source"]["uri"].as_str())
@@ -136,21 +180,9 @@ pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
                 }
             }
             let paths = opencode_kit::mention::path_attachments(&payload["metadata"]).unwrap_or_default();
-            for path_att in &paths {
-                let att_key = opencode_kit::prompt::path_attachment_key(&path_att.path);
-                for m in &path_att.mentions {
-                    if let (Some(a), Some(b)) = (
-                        opencode_kit::mention::utf16_to_byte(&text, m.start),
-                        opencode_kit::mention::utf16_to_byte(&text, m.end),
-                    ) && a < b
-                        && text.get(a..b) == Some(m.text.as_str())
-                    {
-                        pills.push((a..b, format!("attachment:{att_key}")));
-                    }
-                }
-            }
-            pills.sort_by_key(|(r, _)| r.start);
-            Draft { caret: text.len(), entry: Entry { text, pills }, files, paths, ..Default::default() }
+            let mut entry = Entry { text, pills };
+            add_path_pills(&mut entry, &paths);
+            Draft { caret: entry.text.len(), entry, files, paths, ..Default::default() }
         }
         None => {
             let files = model::user_files(id);
@@ -189,6 +221,7 @@ pub fn confirm_edit(host: &mut dyn QueueHost, alternate: bool) -> ConfirmedEdit 
     let Some(original) = host.queue_ops().get(&session).and_then(|q| q.editing()).map(str::to_owned) else {
         return ConfirmedEdit::None;
     };
+    if !host.allow_queue_change(&session, &original, Some(alternate)) { return ConfirmedEdit::None; }
     let origin = host
         .queue_ops()
         .get(&session)
@@ -212,11 +245,18 @@ pub fn confirm_edit(host: &mut dyn QueueHost, alternate: bool) -> ConfirmedEdit 
         attachments: refs,
         ..Default::default()
     };
-    let payload = model::inbox_payload(&original).unwrap_or_else(|| {
-        serde_json::json!({
+    let payload = match model::inbox_payload(&original) {
+        Some(payload) if payload["text"].is_string() => payload,
+        _ if host.is_fixture() => serde_json::json!({
             "text": host.inboxes().get(&session).and_then(|i| i.items.iter().find(|i| i.id == original)).map(|i| i.text.clone()).unwrap_or_default()
-        })
-    });
+        }),
+        // A display-only row lacks the model, original comments and file metadata
+        // that editedPromptInput (packages/app/src/session/composer/queue.ts) preserves.
+        _ => {
+            host.toast_say("暂时无法修改排队消息".into(), "原消息尚未同步，已保留编辑内容，请稍后重试".into());
+            return ConfirmedEdit::None;
+        }
+    };
     let ids: Vec<String> = (0..host.inboxes().get(&session).map_or(0, |i| i.queued().count()).max(1))
         .map(|_| message_id())
         .collect();
@@ -270,6 +310,7 @@ pub fn park_edit(host: &mut dyn QueueHost, session: &str) {
     let Some(queue) = host.queue_ops_mut().get_mut(session) else { return };
     for effect in queue.step(Event::EditPark { draft }, &[], &[]) {
         if let Effect::Park(stash) = effect {
+            host.mark_queue_editor(session, false);
             put_draft(host, stash, false);
         }
     }
@@ -284,6 +325,7 @@ pub fn resume_edit(host: &mut dyn QueueHost, session: &str) {
     let Some(queue) = host.queue_ops_mut().get_mut(session) else { return };
     for effect in queue.step(Event::EditResume { stash }, &[], &[]) {
         if let Effect::Resume(draft) = effect {
+            host.mark_queue_editor(session, true);
             put_draft(host, draft, false);
         }
     }
@@ -355,33 +397,52 @@ fn put_draft(host: &mut dyn QueueHost, draft: Draft, focus: bool) {
     }
 }
 
-fn restored_draft(stash: Draft, current: Draft, keep: Option<Draft>) -> Draft {
+fn restored_draft(mut stash: Draft, current: Draft, keep: Option<Draft>) -> Draft {
     let changed = keep.is_some_and(|k| {
         current.entry.text.trim() != k.entry.text.trim()
+            || current.entry.pills != k.entry.pills
             || current.files != k.files
             || current.paths != k.paths
+            || current.context != k.context
+            || current.quotes != k.quotes
     });
     if changed {
-        let text = merged_text(&stash.entry.text, &current.entry.text);
-        Draft {
-            caret: text.len(),
-            entry: Entry { text, pills: Vec::new() },
-            files: [stash.files, current.files].concat(),
-            paths: [stash.paths, current.paths].concat(),
-            context: stash.context,
-            quotes: stash.quotes,
-            shell: stash.shell,
-        }
-    } else {
-        stash
+        stash.append_edit(current);
     }
+    stash
+}
+
+/// A route switch can keep the same bare session ID on another server. The
+/// old visible editor still belongs to its original queue. Return its unsent
+/// changes and stash together without submitting or cancelling the source row.
+pub fn detach_editor(host: &mut dyn QueueHost, session: &str) -> Option<Draft> {
+    let current = composer_draft(host);
+    let queue = host.queue_ops_mut().get_mut(session)?;
+    let loaded = queue.edit()?.loaded.clone();
+    for effect in queue.step(Event::Leave, &[], &[]) {
+        if let Effect::Restore(r) = effect {
+            host.mark_queue_editor(session, false);
+            put_draft(host, Draft::default(), false);
+            return Some(restored_draft(r.stash, current, Some(loaded)));
+        }
+    }
+    None
 }
 
 /// Carries out the queue's composer effects for `session`; the others go back to the caller.
 pub(super) fn apply_draft_effect(host: &mut dyn QueueHost, session: &str, effect: Effect) -> Option<Effect> {
     let shown = host.composer_holds_session(session);
+    let effect = match effect {
+        Effect::Merge { id, text, files } => {
+            let paths = opencode_kit::mention::user_path_attachments(&id).to_vec();
+            let quotes = model::user_comments(&id).to_vec();
+            Effect::MergeEdit(Box::new(Draft::returned(text, files, paths, quotes)))
+        }
+        other => other,
+    };
     match effect {
         Effect::Load(draft) if shown => {
+            host.mark_queue_editor(session, true);
             put_draft(host, draft, true);
         }
         Effect::Park(stash) if shown => {
@@ -391,27 +452,24 @@ pub(super) fn apply_draft_effect(host: &mut dyn QueueHost, session: &str, effect
             put_draft(host, draft, false);
         }
         Effect::Restore(r) if shown => {
+            host.mark_queue_editor(session, false);
             let current = composer_draft(host);
             put_draft(host, restored_draft(r.stash, current, r.keep), r.focus);
         }
         Effect::Restore(r) => {
             host.set_parked_draft(session, restored_draft(r.stash, r.edited, r.keep));
         }
-        Effect::Merge { text, files, paths } if shown => {
-            let merged = merged_text(&host.composer().text, &text);
-            let caret = merged.len();
-            let composer = host.composer_mut();
-            composer.replace_text(merged);
-            composer.set_caret(caret);
-            if !opencode_ui::style::touch_controls() {
-                composer.focused = true;
-            }
-            host.extend_composer_attachments(files, paths);
+        Effect::MergeEdit(prompt) if shown => {
+            let mut current = composer_draft(host);
+            let old_quotes = current.quotes.len();
+            current.append_edit(*prompt);
+            current.entry.put(host.composer_mut(), current.caret);
+            host.set_composer_attachments(current.files, current.paths);
+            host.set_composer_context(current.context);
+            if old_quotes != current.quotes.len() { host.set_composer_quotes(current.quotes); }
+            if !opencode_ui::style::touch_controls() { host.composer_mut().focused = true; }
         }
-        // Another page shows: the words land in the session's saved draft.
-        Effect::Merge { text, files, paths } => {
-            host.merge_parked_draft(session, text, files, paths);
-        }
+        Effect::MergeEdit(prompt) => host.merge_parked_edit(session, *prompt),
         Effect::Load(_) | Effect::Park(_) | Effect::Resume(_) => {}
         other => return Some(other),
     }
