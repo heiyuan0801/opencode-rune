@@ -158,7 +158,7 @@ impl FormState {
         self.name.focused = true;
         self.base_url = TextEdit::new(&item.base_url);
         self.api_key = TextEdit::new("");
-        self.models = TextEdit::new(&item.manual_models.join(", "));
+        self.models = TextEdit::new(item.manual_models.join(", "));
         self.warning = None;
         self.phase = Phase::Idle;
     }
@@ -762,8 +762,8 @@ impl Feature<App> for CustomProviderFeature {
                     view(s, p, cx)
                 })
                 .above(crate::connect::OVERLAY_ID)
-                .with_key(|s, ev, tx| key(s, ev, tx))
-                .with_dismiss(|s, tx| close(s, tx)),
+                .with_key(key)
+                .with_dismiss(close),
         );
     }
 }

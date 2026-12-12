@@ -397,7 +397,9 @@ fn run_refresh(srv: &Server, dir: Option<&str>) -> Result<Catalog, String> {
 
 fn run_sign_out(srv: &Server, dir: Option<&str>, credential_id: &str) -> Result<(), String> {
     srv.credential_remove(credential_id).map_err(|e| friendly_error(&e))?;
-    let _ = refresh_weilai(srv, dir, "");
+    // Invalidate the plugin catalog after removal. Losing the last credential can
+    // itself yield needs_auth, which must not turn a completed sign-out into a failure.
+    drop(refresh_weilai(srv, dir, ""));
     Ok(())
 }
 
@@ -761,8 +763,8 @@ impl Feature<App> for WeiLaiAuthFeature {
                     view(s, p, cx)
                 })
                 .above(crate::connect::OVERLAY_ID)
-                .with_key(|s, ev, tx| key(s, ev, tx))
-                .with_dismiss(|s, tx| close(s, tx)),
+                .with_key(key)
+                .with_dismiss(close),
         );
     }
 }

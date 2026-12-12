@@ -7,12 +7,6 @@ use rustc_hash::FxHashMap;
 
 use super::ModelPrefs;
 
-/// Whether two entries belong to the same provider and share a display name (an alias and its
-/// version, as Claude's `opus` and `claude-opus-5-5`).
-pub(super) fn same_name(a: &Model, b: &Model) -> bool {
-    a.provider() == b.provider() && a.name == b.name
-}
-
 /// The row to keep when a provider lists one model under two ids: the session's model, then a
 /// favorite, then a recent pick, then the better search match.
 fn row_pref(m: &Model, score: i64, current: &str, prefs: &ModelPrefs) -> (u8, i64) {

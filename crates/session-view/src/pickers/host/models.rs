@@ -189,10 +189,11 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
         group_by_provider(rest.into_iter().map(|(_, m)| m))
     };
 
-    raw_groups
+    let items = raw_groups
         .into_iter()
         .flat_map(|(_, models)| models.into_iter().map(item))
-        .collect()
+        .collect();
+    crate::pickers::workspace::apply_workspace_grouping(pk, items)
 }
 
 /// Desktop's `popularProviders` (`providers/catalog/order.ts`), with WeiLai.Chat pinned first.

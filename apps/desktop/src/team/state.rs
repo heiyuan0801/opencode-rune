@@ -145,7 +145,7 @@ pub struct CreateWorkerDraft {
 
 impl CreateWorkerDraft {
     pub fn new(lead_session_id: String, next_index: usize) -> Self {
-        let mut label = TextEdit::new(&format!("worker-{next_index}"));
+        let mut label = TextEdit::new(format!("worker-{next_index}"));
         label.focused = true;
         Self {
             lead_session_id,

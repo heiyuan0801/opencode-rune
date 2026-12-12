@@ -22,7 +22,7 @@ fn active_session_info<'a>(s: &'a App, server: &ServerKey, id: &str) -> Option<&
 /// Opens `(server, id)` in a brand-new WeiLai desktop window.
 pub(crate) fn open_in_new_window(s: &mut App, server: &ServerKey, id: &str) {
     if crate::windows::open_session_window(s, server, id).is_none() {
-        s.toast_fail("无法打开新窗口".into(), "当前环境不支持创建独立窗口".into());
+        s.toast_fail("无法打开新窗口", "当前环境不支持创建独立窗口");
     }
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn run_section_menu(s: &mut App, server: &ServerKey, id: &str, uid: O
 pub(crate) fn fork_latest(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) {
     crate::servers::runtime::with_server(s, server, |a| {
         if !a.fork_full(id, tx) {
-            a.toast_fail("无法创建分支".into(), "当前会话暂无可分叉的消息或正在分叉中".into());
+            a.toast_fail("无法创建分支", "当前会话暂无可分叉的消息或正在分叉中");
         }
     });
 }
@@ -144,7 +144,7 @@ pub(crate) fn fork_pick(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) 
     crate::servers::runtime::with_server(s, server, |a| {
         a.open(id, tx);
         if !a.open_fork_dialog(tx) {
-            a.toast_fail("无法创建分支".into(), "当前会话暂无可选择的历史消息节点".into());
+            a.toast_fail("无法创建分支", "当前会话暂无可选择的历史消息节点");
         }
     });
 }
@@ -154,7 +154,7 @@ pub(crate) fn fork_pick(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) 
 pub(crate) fn share_session(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) {
     let markdown = crate::servers::runtime::with_server(s, server, |a| {
         a.unpack_all_cold(id);
-        let title = a.session(id).map(|i| crate::session_menu::title_of(i)).unwrap_or_else(|| id.to_owned());
+        let title = a.session(id).map(crate::session_menu::title_of).unwrap_or_else(|| id.to_owned());
         let transcript = a.transcript(id)?;
         if transcript.messages.is_empty() {
             return None;
@@ -198,7 +198,7 @@ pub(crate) fn share_session(s: &mut App, server: &ServerKey, id: &str, tx: &mut 
 
     if let Some(md) = markdown {
         tx.copy(md);
-        s.toast_succeed("已复制分享内容".into(), "Markdown 对话内容已复制到剪贴板".into());
+        s.toast_succeed("已复制分享内容", "Markdown 对话内容已复制到剪贴板");
     } else {
         crate::session_menu::export_session_on(s, server, id);
     }
