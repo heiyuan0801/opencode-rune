@@ -1,5 +1,5 @@
 //! RPC orchestration, local/RPC image loading, lightbox, save, clipboard, and prompt reuse
-//! for the WeiLai.Chat online image generation Studio.
+//! for image conversations. All results are scoped to the requesting server and catalog epoch.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,18 +12,16 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::jobs::Apply;
 
-use super::{CachedImageState, CatalogState, GenPhase, GeneratedImage, HistoryOp, IMAGE_GEN, ImageModel};
+use super::{CachedImageState, CatalogState, GenPhase, GeneratedImage, HistoryOp, IMAGE_GEN, ImageModel, chat};
 
 const LIST_PATH: &str = "/api/rpc/rune.weilai-chat/listImageModels";
-const GENERATE_PATH: &str = "/api/rpc/rune.weilai-chat/generateImage";
 const READ_PATH: &str = "/api/rpc/rune.weilai-chat/readImage";
 const DELETE_PATH: &str = "/api/rpc/rune.weilai-chat/deleteImageHistory";
 
-const GENERATE_TIMEOUT: Duration = Duration::from_secs(240);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
-const PRELOAD_GALLERY_COUNT: usize = super::MAX_CACHED_IMAGES;
+const PRELOAD_GALLERY_COUNT: usize = 4;
 
-fn active_dir(s: &App) -> Option<String> {
+pub(super) fn active_dir(s: &App) -> Option<String> {
     let dir = match &*s.route {
         crate::Route::Session { id, .. } => s.session_untracked(id).map(|se| se.directory.as_str()).unwrap_or_default(),
         _ => s.draft_dir(),
@@ -31,11 +29,11 @@ fn active_dir(s: &App) -> Option<String> {
     (!dir.is_empty()).then(|| dir.to_owned())
 }
 
-fn rpc_path(base: &str, dir: Option<&str>) -> String {
+pub(super) fn rpc_path(base: &str, dir: Option<&str>) -> String {
     format!("{base}{}", location_query(dir))
 }
 
-fn friendly_error(raw: &str) -> String {
+pub(super) fn friendly_error(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("connection refused") || lower.contains("failed to connect") {
@@ -47,11 +45,14 @@ fn friendly_error(raw: &str) -> String {
     if lower.contains("not found") && lower.contains("weilai-chat") {
         return "WeiLai.Chat 插件尚未就绪，请稍后点击刷新".into();
     }
-    if trimmed.is_empty() {
-        "操作失败，请稍后重试".into()
-    } else {
-        trimmed.to_owned()
+    // Wire errors can include the response body, request fields or the workspace path.
+    if lower.contains("413") {
+        return "请求内容过大，请缩小参考图后重试。".into();
     }
+    if lower.contains("401") || lower.contains("403") {
+        return "服务拒绝访问，请检查登录状态和连接权限。".into();
+    }
+    "暂时无法确认操作结果，请刷新历史并检查服务状态。".into()
 }
 
 fn parse_model(v: &Value) -> Option<ImageModel> {
@@ -68,6 +69,8 @@ fn parse_model(v: &Value) -> Option<ImageModel> {
         .map(str::to_owned)
         .unwrap_or_else(|| model_id.clone());
     Some(ImageModel {
+        protocol: v["protocol"].as_str().unwrap_or("weilai").to_owned(),
+        binding: v["binding"].as_str().unwrap_or_default().to_owned(),
         key: key.to_owned(),
         provider_id: v.get("providerID").and_then(Value::as_str).unwrap_or_default().to_owned(),
         group_name: v.get("groupName").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -77,12 +80,20 @@ fn parse_model(v: &Value) -> Option<ImageModel> {
     })
 }
 
-fn parse_image(v: &Value) -> Option<GeneratedImage> {
+pub(super) fn parse_image(v: &Value) -> Option<GeneratedImage> {
     let id = v.get("id")?.as_str()?.trim();
     if id.is_empty() {
         return None;
     }
     Some(GeneratedImage {
+        imported: v["origin"].as_str() == Some("local"),
+        thread: v["threadID"].as_str().unwrap_or(id).to_owned(),
+        turn: v["turnID"].as_str().unwrap_or(id).to_owned(),
+        parent: v["parentID"].as_str().map(str::to_owned),
+        model_key: v["modelKey"].as_str().unwrap_or_default().to_owned(),
+        binding: v["binding"].as_str().unwrap_or_default().to_owned(),
+        quality: v["quality"].as_str().unwrap_or("auto").to_owned(),
+        response: v["responseText"].as_str().map(str::to_owned),
         id: id.to_owned(),
         created_at: v.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
         prompt: v.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -102,6 +113,9 @@ fn parse_image(v: &Value) -> Option<GeneratedImage> {
 }
 
 struct ListReply {
+    can_import: bool,
+    total: usize,
+    version: Option<String>,
     status: String,
     models: Vec<ImageModel>,
     history: Vec<GeneratedImage>,
@@ -112,96 +126,99 @@ struct ListReply {
 fn parse_list_reply(reply: &Value) -> ListReply {
     let out = reply.get("output").unwrap_or(reply);
     let status = out.get("status").and_then(Value::as_str).unwrap_or("unavailable").to_owned();
-    let models = out
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(parse_model).collect())
-        .unwrap_or_default();
-    let history = out
-        .get("history")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(parse_image).collect())
-        .unwrap_or_default();
-    let storage_dir = out
-        .get("storageDir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let message = out
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    ListReply { status, models, history, storage_dir, message }
+    let models =
+        out.get("models").and_then(Value::as_array).map(|arr| arr.iter().filter_map(parse_model).collect()).unwrap_or_default();
+    let history: Vec<GeneratedImage> =
+        out.get("history").and_then(Value::as_array).map(|arr| arr.iter().filter_map(parse_image).collect()).unwrap_or_default();
+    let storage_dir = out.get("storageDir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let message = out.get("message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let total = out["archiveTotal"].as_u64().map(|n| n as usize).unwrap_or(history.len());
+    let version = out["archiveVersion"].as_str().map(str::to_owned);
+    ListReply { can_import: out["canImport"] == true, status, models, history, storage_dir, message, total, version }
 }
 
-struct GenerateReply {
-    ok: bool,
-    status: String,
-    images: Vec<GeneratedImage>,
-    message: Option<String>,
+pub(super) fn server_key(s: &App) -> Option<String> {
+    s.live_server_ref().map(|srv| format!("{}\0{}", srv.project_scope(), srv.base))
 }
 
-fn parse_generate_reply(reply: &Value) -> GenerateReply {
-    let out = reply.get("output").unwrap_or(reply);
-    let ok = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let status = out.get("status").and_then(Value::as_str).unwrap_or("error").to_owned();
-    let images = out
-        .get("images")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(parse_image).collect())
-        .unwrap_or_default();
-    let message = out
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    GenerateReply { ok, status, images, message }
+pub(super) fn owns(s: &App, server: &str) -> bool {
+    s.kernel.slots.untracked(&IMAGE_GEN).catalog.server() == Some(server) && server_key(s).as_deref() == Some(server)
+}
+
+/// Keep the gallery, downloads and pending requests on the server that owns them.
+/// Do not schedule a request every frame on a failed or disconnected service.
+pub(super) fn observe(s: &mut App, _: f64, tx: &mut Tx) -> bool {
+    if *s.route != crate::Route::ImageGen || crate::servers::runtime::desired(s) != *crate::servers::runtime::active(s) {
+        return false;
+    }
+    let scope = s.kernel.slots.untracked(&IMAGE_GEN).catalog.server();
+    let same = match s.live_server_ref() {
+        Some(srv) => scope.and_then(|key| key.split_once('\0')) == Some((srv.project_scope(), srv.base.as_str())),
+        None => scope == Some(""),
+    };
+    if same {
+        return false;
+    }
+    refresh(s, tx);
+    true
+}
+
+fn reset_if_changed(st: &mut super::State, server: &str) {
+    if st.catalog.server().is_none_or(|current| current == server) {
+        return;
+    }
+    let (next, revision, epoch) = (st.next_req_id, st.revision, st.chat.catalog_epoch);
+    *st = super::State::default();
+    st.next_req_id = next;
+    st.revision = revision;
+    st.chat.catalog_epoch = epoch.wrapping_add(1);
 }
 
 /// Ensures the catalog & history are loaded when entering `Route::ImageGen`.
 pub fn ensure_loaded(s: &mut App, tx: &mut Tx) {
-    let Some(server) = s.live_server_ref().map(|srv| srv.base.clone()) else { return };
+    let Some(server) = server_key(s) else { return };
     let needs = s.kernel.slots.untracked(&IMAGE_GEN).catalog.needs_refresh_on_open(&server);
     if needs {
         refresh(s, tx);
     }
 }
 
-/// Refreshes available WeiLai image models and generation history from the backend plugin.
+/// Refreshes available image models and generation history from the backend plugin.
 pub fn refresh(s: &mut App, tx: &mut Tx) {
-    let Some(server) = s.live_server_ref().map(|srv| srv.base.clone()) else {
+    let Some(server) = server_key(s) else {
         let st = s.kernel.slots.get_mut(&IMAGE_GEN);
+        reset_if_changed(st, "");
         st.catalog = CatalogState::Unavailable {
-            server: String::new(),
-            message: Some("尚未连接到本地服务，请稍候重试".into()),
+            server: String::new(), message: Some("尚未连接到本地服务，请稍候重试".into())
         };
         st.bump();
         tx.instant();
         return;
     };
     let dir = active_dir(s);
-    {
+    let (epoch, limit) = {
         let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-        if st.catalog.is_loading() && st.catalog.server() == Some(server.as_str()) {
+        reset_if_changed(st, &server);
+        if st.phase.is_generating() || st.history_op.is_busy() {
             return;
         }
-        if st.catalog.models().is_empty() || st.catalog.server() != Some(server.as_str()) {
-            st.catalog = CatalogState::Loading { server: server.clone() };
-            st.bump();
-        }
-    }
+        st.chat.catalog_epoch = st.chat.catalog_epoch.wrapping_add(1);
+        st.catalog = CatalogState::Loading { server: server.clone() };
+        st.bump();
+        (st.chat.catalog_epoch, st.chat.history_limit)
+    };
     tx.instant();
     s.job(move |srv| {
         let path = rpc_path(LIST_PATH, dir.as_deref());
+        let input = if limit > 60 { json!({"limit": limit}) } else { json!({}) };
         let res = srv
-            .write("POST", &path, Some(json!({ "input": {} })))
+            .write_with_timeout("POST", &path, Some(json!({ "input": input })), Duration::from_secs(45))
             .map(|v| parse_list_reply(&v))
             .map_err(|e| friendly_error(&e.to_string()));
         Box::new(move |s: &mut App, tx: &mut Tx| {
+            if !owns(s, &server) || s.kernel.slots.untracked(&IMAGE_GEN).chat.catalog_epoch != epoch {
+                return;
+            }
             let preload_ids = apply_list_reply(s, server, res);
             for id in preload_ids {
                 ensure_image_loaded(s, &id, tx);
@@ -212,21 +229,49 @@ pub fn refresh(s: &mut App, tx: &mut Tx) {
 }
 
 fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>) -> Vec<String> {
+    let local = s.live_server_ref().is_some_and(|v| v.is_local());
     let st = s.kernel.slots.get_mut(&IMAGE_GEN);
     match res {
         Ok(reply) => {
+            st.chat.can_import = local && reply.can_import && reply.version.is_some();
             st.history = reply.history;
-            if reply.storage_dir.is_some() {
-                st.storage_dir = reply.storage_dir;
+            st.storage_dir = reply.storage_dir;
+            st.chat.archive_total = reply.total;
+            st.chat.archive_version = reply.version;
+            st.chat.notice = None;
+            st.images.retain(|id, _| st.history.iter().any(|i| &i.id == id));
+            if let Some(pending) = &st.chat.unconfirmed
+                && let Some(item) = st.history.iter().find(|i| i.turn == pending.turn)
+            {
+                if st.prompt.text.trim() == item.prompt
+                    && st.selected_model.as_ref() == Some(&item.model_key)
+                    && st.chat.binding == item.binding
+                    && st.chat.reference == pending.reference
+                    && st.chat.reference.archive() == item.parent.as_deref()
+                {
+                    st.selected_id = Some(item.id.clone());
+                    st.prompt = rune::TextEdit::new("");
+                    st.chat.reference = if item.format_tag() != "GIF" {
+                        chat::Reference::Archive(item.id.clone())
+                    } else {
+                        chat::Reference::None
+                    };
+                }
+                st.chat.unconfirmed = None;
+                st.chat.attempt = None;
+                st.phase = GenPhase::Idle;
+                st.chat.notice = Some("已找回上一轮生成结果，无需重发。".to_owned());
             }
             match reply.status.as_str() {
                 "ready" => {
-                    let keep = st
-                        .selected_model
-                        .as_deref()
-                        .filter(|key| reply.models.iter().any(|m| m.key == *key))
-                        .map(str::to_owned);
-                    st.selected_model = keep.or_else(|| reply.models.first().map(|m| m.key.clone()));
+                    if st.selected_model.is_none()
+                        && let Some(model) = reply.models.first()
+                    {
+                        chat::choose_model(st, model);
+                    }
+                    if st.chat.notice.is_none() {
+                        st.chat.notice = reply.message;
+                    }
                     if let Some(group) = st.model_group.as_deref()
                         && !reply.models.iter().any(|m| {
                             let g = if m.group_name.is_empty() { "默认分组" } else { m.group_name.as_str() };
@@ -244,25 +289,33 @@ fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>)
                     st.catalog = CatalogState::Unavailable { server, message: reply.message };
                 }
             }
-            let keep_sel = st
-                .selected_id
-                .as_deref()
-                .filter(|id| st.history.iter().any(|item| item.id == *id))
-                .map(str::to_owned);
-            st.selected_id = keep_sel.or_else(|| st.history.first().map(|item| item.id.clone()));
+            let keep_sel = st.selected_id.as_deref().filter(|id| st.history.iter().any(|item| item.id == *id)).map(str::to_owned);
+            st.selected_id = keep_sel;
             let mut preload = Vec::with_capacity(PRELOAD_GALLERY_COUNT + 1);
             if let Some(sel) = st.selected_id.clone() {
                 preload.push(sel);
             }
-            for item in st.history.iter().take(PRELOAD_GALLERY_COUNT) {
-                if !preload.contains(&item.id) {
-                    preload.push(item.id.clone());
+            if let Some(thread) = st.thread() {
+                for item in st.history.iter().filter(|i| i.thread == thread).take(PRELOAD_GALLERY_COUNT) {
+                    if !preload.contains(&item.id) {
+                        preload.push(item.id.clone());
+                    }
+                }
+            } else if local && !cfg!(target_arch = "wasm32") {
+                // The welcome screen shows one cover per recent conversation.
+                // Don't fetch a remote gallery or predecode large originals just to show a list.
+                let mut seen = std::collections::HashSet::new();
+                for item in st.history.iter().filter(|i| seen.insert(&i.thread)).take(PRELOAD_GALLERY_COUNT) {
+                    if !item.file_path.is_empty() && (1..=2 << 20).contains(&item.bytes_size) && item.format_tag() != "GIF" {
+                        preload.push(item.id.clone());
+                    }
                 }
             }
             st.bump();
             preload
         }
         Err(msg) => {
+            st.chat.can_import = false;
             st.catalog = CatalogState::Unavailable { server, message: Some(msg) };
             st.bump();
             Vec::new()
@@ -270,136 +323,13 @@ fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>)
     }
 }
 
-/// Submits an image generation request to `generateImage` (240 s timeout).
-pub fn generate(s: &mut App, tx: &mut Tx) {
-    let (req_id, model_key, prompt, size, n, quality, reference_path, server) = {
-        let Some(server) = s.live_server_ref().map(|srv| srv.base.clone()) else {
-            let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-            st.phase = GenPhase::Failed("当前未连接到本地服务，无法生图".into());
-            st.bump();
-            tx.instant();
-            return;
-        };
-        let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-        if st.phase.is_generating() {
-            return;
-        }
-        let prompt = st.prompt.text.trim().to_owned();
-        if prompt.is_empty() {
-            st.phase = GenPhase::Failed("请先输入画面提示词再开始生成".into());
-            st.bump();
-            tx.instant();
-            return;
-        }
-        let Some(model) = st.active_model().cloned() else {
-            st.phase = GenPhase::Failed("请先登录 WeiLai.Chat 并确认有可用的生图模型".into());
-            st.bump();
-            tx.instant();
-            return;
-        };
-        let req_id = st.next_req_id;
-        st.next_req_id = st.next_req_id.wrapping_add(1);
-        let preview: String = prompt.chars().take(60).collect();
-        let size = st.size;
-        let quality = st.quality;
-        let n = st.count;
-        let ref_path = st.reference_path.clone();
-        let model_label = if model.group_name.is_empty() {
-            model.name.clone()
-        } else {
-            format!("{} · {}", model.group_name, model.name)
-        };
-        st.phase = GenPhase::Generating {
-            req_id,
-            model_label,
-            size_label: size.label().to_owned(),
-            prompt_preview: preview,
-        };
-        st.bump();
-        (req_id, model.key, prompt, size, n, quality, ref_path, server)
-    };
-    let dir = active_dir(s);
-    tx.instant();
-    s.job(move |srv| {
-        let path = rpc_path(GENERATE_PATH, dir.as_deref());
-        let payload = json!({
-            "input": {
-                "modelKey": model_key,
-                "prompt": prompt,
-                "size": size.as_str(),
-                "n": n,
-                "quality": quality.as_str(),
-                "referenceImagePath": reference_path,
-            }
-        });
-        let res = srv
-            .write_with_timeout("POST", &path, Some(payload), GENERATE_TIMEOUT)
-            .map(|v| parse_generate_reply(&v))
-            .map_err(|e| friendly_error(&e.to_string()));
-        Box::new(move |s: &mut App, tx: &mut Tx| {
-            apply_generate_reply(s, req_id, server, res, tx);
-        }) as Apply
-    });
-}
-
-fn apply_generate_reply(
-    s: &mut App,
-    req_id: u64,
-    server: String,
-    res: Result<GenerateReply, String>,
-    tx: &mut Tx,
-) {
-    let mut to_load = Vec::new();
-    let mut toast_ok: Option<usize> = None;
-    {
-        let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-        let active_match = matches!(st.phase, GenPhase::Generating { req_id: cur, .. } if cur == req_id);
-        if !active_match {
-            return;
-        }
-        match res {
-            Ok(reply) if reply.ok && !reply.images.is_empty() => {
-                let count = reply.images.len();
-                let first_id = reply.images[0].id.clone();
-                for img in reply.images.into_iter().rev() {
-                    st.history.retain(|old| old.id != img.id);
-                    to_load.push(img.id.clone());
-                    st.history.insert(0, img);
-                }
-                st.selected_id = Some(first_id);
-                st.phase = GenPhase::Idle;
-                st.bump();
-                toast_ok = Some(count);
-            }
-            Ok(reply) if reply.status == "needs_auth" => {
-                let msg = reply.message.unwrap_or_else(|| "WeiLai.Chat 登录已失效，请重新登录".into());
-                st.catalog = CatalogState::NeedsAuth { server, message: Some(msg.clone()) };
-                st.phase = GenPhase::Failed(msg);
-                st.bump();
-            }
-            Ok(reply) => {
-                let msg = reply.message.unwrap_or_else(|| "生图失败，未返回图片结果".into());
-                st.phase = GenPhase::Failed(msg);
-                st.bump();
-            }
-            Err(msg) => {
-                st.phase = GenPhase::Failed(msg);
-                st.bump();
-            }
-        }
-    }
-    if let Some(count) = toast_ok {
-        crate::status_toast::succeed(s, format!("已生成 {count} 张图片"), "");
-    }
-    for id in to_load {
-        ensure_image_loaded(s, &id, tx);
-    }
-    tx.instant();
-}
-
 /// Loads encoded image bytes (preferring local `filePath` on native, falling back to `readImage`
 /// RPC) and decodes them into Rune's shared `ImageCache`.
 pub fn ensure_image_loaded(s: &mut App, id: &str, tx: &mut Tx) {
+    let Some(server) = server_key(s) else { return };
+    if !owns(s, &server) {
+        return;
+    }
     let (file_path, fallback_mime) = {
         let st = s.kernel.slots.get_mut(&IMAGE_GEN);
         let tick = st.next_tick();
@@ -425,6 +355,9 @@ pub fn ensure_image_loaded(s: &mut App, id: &str, tx: &mut Tx) {
     s.job(move |srv| {
         let loaded = load_image_bytes(srv, dir.as_deref(), &id_owned, &file_path, &fallback_mime);
         Box::new(move |s: &mut App, tx: &mut Tx| {
+            if !owns(s, &server) || !s.kernel.slots.untracked(&IMAGE_GEN).history.iter().any(|item| item.id == id_owned) {
+                return;
+            }
             let cache = s.composer_ext.attach.store.image_cache();
             let st = s.kernel.slots.get_mut(&IMAGE_GEN);
             let tick = st.next_tick();
@@ -432,10 +365,7 @@ pub fn ensure_image_loaded(s: &mut App, id: &str, tx: &mut Tx) {
                 Ok((raw_bytes, mime)) => {
                     let bytes: Arc<[u8]> = Arc::from(raw_bytes);
                     let image = cache.load(bytes.clone());
-                    st.images.insert(
-                        id_owned,
-                        CachedImageState::Ready { bytes, image, mime, last_used: tick },
-                    );
+                    st.images.insert(id_owned, CachedImageState::Ready { bytes, image, mime, last_used: tick });
                     st.evict_image_cache();
                 }
                 Err(err) => {
@@ -456,16 +386,14 @@ fn load_image_bytes(
     fallback_mime: &str,
 ) -> Result<(Vec<u8>, String), String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if !file_path.trim().is_empty() {
-        if let Ok(meta) = std::fs::metadata(file_path)
-            && meta.is_file()
-            && meta.len() > 0
-            && meta.len() <= super::MAX_LOCAL_IMAGE_BYTES
-            && let Ok(bytes) = std::fs::read(file_path)
-            && !bytes.is_empty()
-        {
-            return Ok((bytes, fallback_mime.to_owned()));
-        }
+    if srv.is_local() && !file_path.trim().is_empty()
+        && let Ok(meta) = std::fs::symlink_metadata(file_path)
+        && meta.is_file()
+        && (1..=super::MAX_IMAGE_FILE_BYTES).contains(&meta.len())
+        && let Ok(bytes) = std::fs::read(file_path)
+        && bytes.len() as u64 == meta.len()
+    {
+        return Ok((bytes, fallback_mime.to_owned()));
     }
     #[cfg(target_arch = "wasm32")]
     let _ = file_path;
@@ -477,30 +405,25 @@ fn load_image_bytes(
     let out = reply.get("output").unwrap_or(&reply);
     if out.get("ok").and_then(Value::as_bool) == Some(false) {
         let msg = out.get("message").and_then(Value::as_str).unwrap_or("读取图片失败");
-        return Err(friendly_error(msg));
+        return Err(msg.chars().take(160).collect());
     }
-    let b64 = out
-        .get("dataBase64")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "图片数据为空".to_owned())?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|_| "图片数据解码失败".to_owned())?;
-    let mime = out
-        .get("mime")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_mime)
-        .to_owned();
+    let b64 = out.get("dataBase64").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| "图片数据为空".to_owned())?;
+    if b64.len() as u64 > super::MAX_IMAGE_FILE_BYTES.div_ceil(3) * 4 {
+        return Err("远程图片过大，无法预览".to_owned());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| "图片数据解码失败".to_owned())?;
+    let mime = out.get("mime").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(fallback_mime).to_owned();
     Ok((bytes, mime))
 }
 
 /// Deletes a single generated image record from backend history and local state.
 pub fn delete_history_item(s: &mut App, id: String, tx: &mut Tx) {
+    let Some(server) = server_key(s) else { return };
+    let epoch = s.kernel.slots.untracked(&IMAGE_GEN).chat.catalog_epoch;
     {
         let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-        if st.history_op.is_busy() {
+        if st.catalog.server() != Some(&server) || st.phase.is_generating() || st.catalog.is_loading() || st.history_op.is_busy()
+        {
             return;
         }
         st.history_op = HistoryOp::Deleting(id.clone());
@@ -512,18 +435,27 @@ pub fn delete_history_item(s: &mut App, id: String, tx: &mut Tx) {
         let path = rpc_path(DELETE_PATH, dir.as_deref());
         let res = srv
             .write("POST", &path, Some(json!({ "input": { "id": id } })))
-            .map(|v| v.get("output").and_then(|o| o.get("ok")).and_then(Value::as_bool).unwrap_or(true))
+            .map(|v| v.get("output").and_then(|o| o.get("ok")).and_then(Value::as_bool).unwrap_or(false))
             .map_err(|e| friendly_error(&e.to_string()));
         Box::new(move |s: &mut App, tx: &mut Tx| {
+            if !owns(s, &server) || s.kernel.slots.untracked(&IMAGE_GEN).chat.catalog_epoch != epoch {
+                return;
+            }
             let next_to_load = {
                 let st = s.kernel.slots.get_mut(&IMAGE_GEN);
                 st.history_op = HistoryOp::Idle;
                 match res {
                     Ok(true) => {
+                        let thread = st.thread().map(str::to_owned);
                         st.history.retain(|it| it.id != id);
+                        st.chat.archive_total = st.chat.archive_total.saturating_sub(1);
+                        if st.chat.reference.archive() == Some(id.as_str()) {
+                            st.chat.reference = chat::Reference::None;
+                        }
                         st.images.remove(&id);
                         if st.selected_id.as_deref() == Some(id.as_str()) {
-                            st.selected_id = st.history.first().map(|it| it.id.clone());
+                            st.selected_id =
+                                st.history.iter().find(|it| Some(&it.thread) == thread.as_ref()).map(|it| it.id.clone());
                         }
                         st.bump();
                         Ok(st.selected_id.clone())
@@ -541,6 +473,7 @@ pub fn delete_history_item(s: &mut App, id: String, tx: &mut Tx) {
             match next_to_load {
                 Ok(next) => {
                     crate::status_toast::succeed(s, "已删除作品", "");
+                    refresh(s, tx);
                     if let Some(next_id) = next {
                         ensure_image_loaded(s, &next_id, tx);
                     }
@@ -554,29 +487,49 @@ pub fn delete_history_item(s: &mut App, id: String, tx: &mut Tx) {
 
 /// Clears all image generation history on backend and local cache.
 pub fn clear_history(s: &mut App, tx: &mut Tx) {
+    let Some(server) = server_key(s) else { return };
+    let epoch = s.kernel.slots.untracked(&IMAGE_GEN).chat.catalog_epoch;
     {
         let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-        if st.history_op.is_busy() || st.history.is_empty() {
+        if st.catalog.server() != Some(&server)
+            || st.phase.is_generating()
+            || st.catalog.is_loading()
+            || st.history_op.is_busy()
+            || st.history.is_empty()
+        {
             return;
         }
         st.history_op = HistoryOp::Clearing;
         st.bump();
     }
     let dir = active_dir(s);
+    let version = s.kernel.slots.untracked(&IMAGE_GEN).chat.archive_version.clone();
     tx.instant();
     s.job(move |srv| {
         let path = rpc_path(DELETE_PATH, dir.as_deref());
+        let mut input = json!({ "clearAll": true });
+        if let Some(version) = version {
+            input["archiveVersion"] = version.into();
+        }
         let res = srv
-            .write("POST", &path, Some(json!({ "input": { "clearAll": true } })))
-            .map(|v| v.get("output").and_then(|o| o.get("ok")).and_then(Value::as_bool).unwrap_or(true))
+            .write("POST", &path, Some(json!({ "input": input })))
+            .map(|v| v.get("output").and_then(|o| o.get("ok")).and_then(Value::as_bool).unwrap_or(false))
             .map_err(|e| friendly_error(&e.to_string()));
         Box::new(move |s: &mut App, tx: &mut Tx| {
+            if !owns(s, &server) || s.kernel.slots.untracked(&IMAGE_GEN).chat.catalog_epoch != epoch {
+                return;
+            }
             let err = {
                 let st = s.kernel.slots.get_mut(&IMAGE_GEN);
                 st.history_op = HistoryOp::Idle;
                 match res {
                     Ok(true) => {
                         st.history.clear();
+                        st.chat.archive_total = 0;
+                        st.chat.archive_version = None;
+                        if st.chat.reference.archive().is_some() {
+                            st.chat.reference = chat::Reference::None;
+                        }
                         st.images.clear();
                         st.images.shrink_to_fit();
                         st.selected_id = None;
@@ -585,7 +538,7 @@ pub fn clear_history(s: &mut App, tx: &mut Tx) {
                     }
                     Ok(false) => {
                         st.bump();
-                        Some("清空历史失败，请稍后重试".to_owned())
+                        Some("图库可能已变化，请刷新后重新确认。".to_owned())
                     }
                     Err(e) => {
                         st.bump();

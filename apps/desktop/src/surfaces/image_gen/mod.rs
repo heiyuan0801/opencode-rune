@@ -1,4 +1,4 @@
-//! Native WeiLai.Chat online image generation Studio screen (`Route::ImageGen`).
+//! Native, threaded online image generation (`Route::ImageGen`).
 //!
 //! All state lives in `opencode_kernel::Slot<State>` (zero fields added to `App`), driven by
 //! explicit state machines (`CatalogState`, `GenPhase`, `CachedImageState`, `HistoryOp`) and
@@ -7,7 +7,10 @@
 #![forbid(unsafe_code)]
 
 mod actions;
+mod chat;
+mod composer;
 mod controls;
+mod request;
 pub mod source;
 pub mod view;
 
@@ -29,10 +32,9 @@ pub static ICON: Icon = Icon {
 /// Upper bounds for decoded + encoded image bytes kept in `State::images`.
 pub(super) const MAX_CACHED_IMAGES: usize = 24;
 pub(super) const MAX_CACHED_BYTES: usize = 48 << 20;
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) const MAX_LOCAL_IMAGE_BYTES: u64 = 64 << 20;
+pub(super) const MAX_IMAGE_FILE_BYTES: u64 = 64 << 20;
 
-/// Explicit state machine for the left-rail model selector disclosure panel.
+/// Disclosure state inside the model picker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModelPickerState {
     #[default]
@@ -77,6 +79,8 @@ pub fn format_bytes(bytes: u64) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageModel {
+    pub protocol: String,
+    pub binding: String,
     pub key: String,
     pub provider_id: String,
     pub group_name: String,
@@ -87,6 +91,14 @@ pub struct ImageModel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedImage {
+    pub imported: bool,
+    pub thread: String,
+    pub turn: String,
+    pub parent: Option<String>,
+    pub model_key: String,
+    pub binding: String,
+    pub quality: String,
+    pub response: Option<String>,
     pub id: String,
     pub created_at: i64,
     pub prompt: String,
@@ -99,6 +111,15 @@ pub struct GeneratedImage {
     pub bytes_size: u64,
 }
 
+impl ImageModel {
+    pub fn gemini(&self) -> bool {
+        self.protocol == "gemini"
+    }
+    pub fn title(&self) -> String {
+        if self.group_name.is_empty() { self.name.clone() } else { format!("{} · {}", self.group_name, self.name) }
+    }
+}
+
 impl GeneratedImage {
     pub fn format_tag(&self) -> &'static str {
         let m = self.mime.to_ascii_lowercase();
@@ -106,7 +127,8 @@ impl GeneratedImage {
             "GIF"
         } else if m.contains("webp") || self.file_path.ends_with(".webp") {
             "WEBP"
-        } else if m.contains("jpeg") || m.contains("jpg") || self.file_path.ends_with(".jpg") || self.file_path.ends_with(".jpeg") {
+        } else if m.contains("jpeg") || m.contains("jpg") || self.file_path.ends_with(".jpg") || self.file_path.ends_with(".jpeg")
+        {
             "JPG"
         } else {
             "PNG"
@@ -167,16 +189,18 @@ impl SizePreset {
 pub enum QualityPreset {
     #[default]
     Auto,
+    Low,
     Medium,
     High,
 }
 
 impl QualityPreset {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Medium, Self::High];
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Low, Self::Medium, Self::High];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
         }
@@ -185,6 +209,7 @@ impl QualityPreset {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Auto => "自动",
+            Self::Low => "草图",
             Self::Medium => "标准",
             Self::High => "高清",
         }
@@ -196,10 +221,21 @@ impl QualityPreset {
 pub enum CatalogState {
     #[default]
     Unloaded,
-    Loading { server: String },
-    Ready { server: String, models: Vec<ImageModel> },
-    NeedsAuth { server: String, message: Option<String> },
-    Unavailable { server: String, message: Option<String> },
+    Loading {
+        server: String,
+    },
+    Ready {
+        server: String,
+        models: Vec<ImageModel>,
+    },
+    NeedsAuth {
+        server: String,
+        message: Option<String>,
+    },
+    Unavailable {
+        server: String,
+        message: Option<String>,
+    },
 }
 
 impl CatalogState {
@@ -239,28 +275,33 @@ pub enum GenPhase {
     Idle,
     Generating {
         req_id: u64,
+        turn: String,
         model_label: String,
         size_label: String,
         prompt_preview: String,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Importing {
+        req_id: u64,
+        turn: String,
+    },
+    Stopping {
+        req_id: u64,
+        turn: String,
     },
     Failed(String),
 }
 
 impl GenPhase {
     pub fn is_generating(&self) -> bool {
-        matches!(self, Self::Generating { .. })
+        !matches!(self, Self::Idle | Self::Failed(_))
     }
 }
 
 /// Explicit per-image byte & decoded-pixel load state.
 pub enum CachedImageState {
     Loading,
-    Ready {
-        bytes: Arc<[u8]>,
-        image: Image,
-        mime: String,
-        last_used: u64,
-    },
+    Ready { bytes: Arc<[u8]>, image: Image, mime: String, last_used: u64 },
     Failed(String),
 }
 
@@ -294,7 +335,7 @@ pub struct State {
     pub size: SizePreset,
     pub count: u8,
     pub quality: QualityPreset,
-    pub reference_path: Option<String>,
+    chat: chat::Chat,
     pub images: HashMap<String, CachedImageState>,
     pub next_req_id: u64,
     pub use_tick: u64,
@@ -311,14 +352,14 @@ impl Default for State {
             storage_dir: None,
             selected_id: None,
             selected_model: None,
-            model_picker: ModelPickerState::Expanded,
+            model_picker: ModelPickerState::Collapsed,
             model_query: TextEdit::new(""),
             model_group: None,
             prompt: TextEdit::new(""),
             size: SizePreset::Square,
             count: 1,
             quality: QualityPreset::Auto,
-            reference_path: None,
+            chat: chat::Chat::default(),
             images: HashMap::new(),
             next_req_id: 1,
             use_tick: 1,
@@ -338,13 +379,12 @@ impl State {
     }
 
     pub fn active_model(&self) -> Option<&ImageModel> {
-        let models = self.catalog.models();
-        if let Some(key) = self.selected_model.as_deref()
-            && let Some(found) = models.iter().find(|m| m.key == key)
-        {
-            return Some(found);
-        }
-        models.first()
+        let key = self.selected_model.as_deref()?;
+        self.catalog.models().iter().find(|m| m.key == key && m.binding == self.chat.binding)
+    }
+
+    pub fn thread(&self) -> Option<&str> {
+        self.selected_item().map(|it| it.thread.as_str())
     }
 
     pub fn selected_item(&self) -> Option<&GeneratedImage> {
@@ -365,10 +405,7 @@ impl State {
                 if p.is_empty() {
                     return None;
                 }
-                std::path::Path::new(p)
-                    .parent()
-                    .map(|parent| parent.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
+                std::path::Path::new(p).parent().map(|parent| parent.to_string_lossy().into_owned()).filter(|s| !s.is_empty())
             })
             .next()
     }
@@ -421,6 +458,66 @@ impl State {
 
 pub(crate) static IMAGE_GEN: Slot<State> = Slot::new();
 
+pub(crate) fn retained_bytes(s: &App) -> usize {
+    let st = s.kernel.slots.untracked(&IMAGE_GEN);
+    let archive = st
+        .history
+        .iter()
+        .map(|i| {
+            [
+                &i.id,
+                &i.thread,
+                &i.turn,
+                &i.model_key,
+                &i.binding,
+                &i.quality,
+                &i.model_id,
+                &i.group_name,
+                &i.size,
+                &i.mime,
+                &i.file_path,
+                &i.prompt,
+            ]
+            .iter()
+            .map(|v| v.capacity())
+            .sum::<usize>()
+                + i.revised_prompt.as_ref().map_or(0, String::capacity)
+                + i.response.as_ref().map_or(0, String::capacity)
+                + i.parent.as_ref().map_or(0, String::capacity)
+        })
+        .sum::<usize>();
+    let images = st
+        .images
+        .values()
+        .map(|entry| match entry {
+            CachedImageState::Ready { bytes, .. } => bytes.len(),
+            CachedImageState::Failed(message) => message.capacity(),
+            CachedImageState::Loading => 0,
+        })
+        .sum::<usize>();
+    let models = st
+        .catalog
+        .models()
+        .iter()
+        .map(|m| {
+            size_of::<ImageModel>()
+                + m.name.capacity()
+                + m.model_id.capacity()
+                + m.key.capacity()
+                + m.provider_id.capacity()
+                + m.binding.capacity()
+                + m.protocol.capacity()
+                + m.group_name.capacity()
+        })
+        .sum::<usize>();
+    st.history.capacity() * size_of::<GeneratedImage>()
+        + archive
+        + images
+        + models
+        + st.chat.retained_bytes()
+        + st.prompt.text.capacity()
+}
+
 pub(crate) fn slot_version(s: &App) -> u64 {
     s.kernel.slots.untracked(&IMAGE_GEN).revision
 }
@@ -466,9 +563,18 @@ impl Feature<App> for ImageGenFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&IMAGE_GEN);
+        builder.schedule(crate::tick::stage::REACT_STATUS, "image_gen.scope", source::observe);
+        builder.register_escape_layer(opencode_kernel::EscapeLayer::<App>::new(
+            "escape.image_gen",
+            crate::overlays::escape_band::PAGE_POPOVER,
+            |s| *s.route == Route::ImageGen && s.kernel.slots.get(&IMAGE_GEN).chat.pane != chat::Pane::Thread,
+            |s, _, tx| {
+                tx.blur();
+                chat::dispatch(s, chat::Event::Reset, tx);
+            },
+        ));
         builder.add_command(
-            CommandEntry::<App>::new("image_gen.open", "在线生图", crate::commands::order::IMAGE_GEN, toggle)
-                .section("view"),
+            CommandEntry::<App>::new("image_gen.open", "在线生图", crate::commands::order::IMAGE_GEN, toggle).section("view"),
         );
     }
 }

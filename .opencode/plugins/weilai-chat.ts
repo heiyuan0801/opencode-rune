@@ -1,5 +1,5 @@
 // WeiLai bundled: weilai-chat.ts
-import { createHash, randomBytes } from "node:crypto"
+import { createHash, createHmac, randomBytes } from "node:crypto"
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { lookup } from "node:dns/promises"
 import { createServer } from "node:http"
@@ -131,6 +131,8 @@ function balanceResult(status: Balance["status"], method: Balance["method"] = nu
 }
 
 type ImageModel = {
+  protocol: "weilai" | "openai" | "gemini"
+  binding: string
   key: string
   providerID: string
   groupName: string
@@ -138,7 +140,9 @@ type ImageModel = {
   name: string
   dedicated: boolean
 }
-type ImageRecord = {
+type ImageRecord = ImageTurn & {
+  modelKey: string
+  binding: string
   id: string
   createdAt: number
   prompt: string
@@ -158,33 +162,49 @@ function rpcObject<const P, const K extends readonly (keyof P & string)[]>(prope
   return { type: "object", properties, required, additionalProperties: false } as const
 }
 const imageModelSchema = rpcObject({
+  protocol: rpcString, binding: rpcString,
   key: rpcString, providerID: rpcString, groupName: rpcString, modelID: rpcString, name: rpcString, dedicated: rpcBool,
 }, ["key", "providerID", "groupName", "modelID", "name", "dedicated"])
 const imageRecordSchema = rpcObject({
+  threadID: rpcString, turnID: rpcString, parentID: nullableText, quality: rpcString, origin: { enum: ["local"] },
+  modelKey: rpcString, binding: rpcString, responseText: nullableText,
   id: rpcString, createdAt: rpcNumber, prompt: rpcString, revisedPrompt: nullableText, modelID: rpcString,
   groupName: rpcString, size: rpcString, mime: rpcString, filePath: rpcString, bytesSize: rpcNumber,
 }, ["id", "createdAt", "prompt", "revisedPrompt", "modelID", "groupName", "size", "mime", "filePath", "bytesSize"])
 const imageHistorySchema = { type: "array", items: imageRecordSchema } as const
+const imageResultSchema = rpcObject({
+  ok: rpcBool, status: { enum: ["ready", "needs_auth", "error"] }, images: imageHistorySchema, message: nullableText,
+  unconfirmed: rpcBool, archiveVersion: rpcString, archiveTotal: rpcNumber,
+}, ["ok", "status", "images", "message"])
 
 const modelRPC = Rpc.define({
   id: "rune.weilai-chat",
   methods: {
     listImageModels: {
-      input: { type: "object", additionalProperties: false },
+      input: rpcObject({ limit: { type: "integer" } }, []),
       output: rpcObject({
         status: { enum: ["ready", "needs_auth", "unavailable"] },
         models: { type: "array", items: imageModelSchema }, history: imageHistorySchema, message: nullableText,
-        storageDir: nullableText,
+        storageDir: nullableText, archiveTotal: rpcNumber, archiveVersion: rpcString, canImport: rpcBool,
       }, ["status", "models", "history", "message", "storageDir"]),
     },
     generateImage: {
       input: rpcObject({
         modelKey: rpcString, prompt: rpcString, size: rpcString, n: { type: "integer" },
-        quality: rpcString, referenceImagePath: nullableText,
+        quality: rpcString, referenceImagePath: nullableText, referenceBase64: nullableText,
+        binding: nullableText, threadID: nullableText, turnID: rpcString, referenceID: nullableText, allowTransfer: rpcBool,
       }, ["modelKey", "prompt"]),
-      output: rpcObject({
-        ok: rpcBool, status: { enum: ["ready", "needs_auth", "error"] }, images: imageHistorySchema, message: nullableText,
-      }, ["ok", "status", "images", "message"]),
+      output: imageResultSchema,
+    },
+    importImage: {
+      input: rpcObject({
+        turnID: rpcString, threadID: nullableText, referenceBase64: rpcString, label: rpcString,
+      }, ["turnID", "referenceBase64", "label"]),
+      output: imageResultSchema,
+    },
+    cancelImage: {
+      input: rpcObject({ turnID: rpcString }, ["turnID"]),
+      output: rpcObject({ ok: rpcBool }, ["ok"]),
     },
     readImage: {
       input: rpcObject({ id: rpcString }, ["id"]),
@@ -193,7 +213,7 @@ const modelRPC = Rpc.define({
       }, ["ok", "mime", "dataBase64", "filePath", "message"]),
     },
     deleteImageHistory: {
-      input: rpcObject({ id: nullableText, clearAll: rpcBool }, []),
+      input: rpcObject({ id: nullableText, clearAll: rpcBool, archiveVersion: rpcString }, []),
       output: rpcObject({ ok: rpcBool }, ["ok"]),
     },
     getBalance: {
@@ -853,7 +873,7 @@ const IMAGE_SIZES = new Set(["1024x1024", "1536x1024", "1024x1536", "1792x1024",
 const IMAGE_QUALITIES = new Set(["auto", "low", "medium", "high"])
 const IMAGE_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" } as const
 const IMAGE_LIMIT = 30 * 1024 * 1024
-const IMAGE_READ_LIMIT = 20 * 1024 * 1024
+const REFERENCE_LIMIT = 20 * 1024 * 1024
 const IMAGE_HISTORY_LIMIT = 60
 const BASE64_LIMIT = Math.ceil(IMAGE_LIMIT / 3) * 4
 const IMAGE_FLAGSHIPS = ["gpt-image-2.5-flare", "gpt-image-2.6-flare", "gpt-image-2.5", "gpt-image-2.6-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2"]
@@ -861,10 +881,10 @@ type ImageMime = keyof typeof IMAGE_EXT
 type ImageBytes = { bytes: Buffer; mime: ImageMime; frames: number }
 type ImageData = ImageBytes & { revisedPrompt: string | null }
 
-function imageModel(model: Model.Info, groupName: string): ImageModel | undefined {
+function imageModel(model: Model.Info, groupName: string, binding: string): ImageModel | undefined {
   const dedicated = IMAGE_GROUP.test(groupName)
   if (!dedicated && !IMAGE_MODEL.test(model.id) && !IMAGE_MODEL.test(model.name)) return undefined
-  return { key: modelKeyFor(model), providerID: model.providerID, groupName, modelID: model.id, name: model.name, dedicated }
+  return { key: modelKeyFor(model), protocol: "weilai", binding, providerID: model.providerID, groupName, modelID: model.id, name: model.name, dedicated }
 }
 
 function imageRank(id: string) {
@@ -876,6 +896,165 @@ function compareImageModels(a: ImageModel, b: ImageModel) {
   return Number(b.dedicated) - Number(a.dedicated) || Number(b.groupName.includes("请选择")) - Number(a.groupName.includes("请选择"))
     || a.groupName.localeCompare(b.groupName, "zh-CN") || imageRank(a.modelID) - imageRank(b.modelID)
     || a.name.localeCompare(b.name, "zh-CN") || a.key.localeCompare(b.key)
+}
+
+// The list RPC is the authority for discovery, including explicit manual models.
+// Read the credential only on dispatch, on the server, for that exact version
+// of the local settings. Neither a user prompt nor a client can supply an origin.
+const customImageRPC = Rpc.define({
+  id: "rune.custom-openai",
+  methods: {
+    list: {
+      input: rpcObject({}, []),
+      output: rpcObject({ providers: { type: "array", items: { type: "object" } } }, ["providers"]),
+    },
+  },
+  events: {},
+})
+
+type ImageProvider = {
+  id: string
+  name: string
+  baseURL: string
+  revision: string
+  protocol: "compatible" | "openai-images" | "gemini"
+  imageModels: string[]
+  discovery: string
+  unverifiedModels: string[]
+}
+
+function providerModels(providers: ImageProvider[]): ImageModel[] {
+  const result: ImageModel[] = []
+  for (const entry of providers) {
+    if (!entry.id?.startsWith("custom-openai-") || !entry.revision || !Array.isArray(entry.imageModels)
+      || ["loading", "unauthorized", "changed"].includes(entry.discovery)) continue
+    const protocol = entry.protocol === "gemini" ? "gemini" : "openai"
+    const groupName = (protocol === "gemini" ? "Gemini" : "OpenAI") + " · " + entry.name
+    // A manual edit can change the destination without rotating the revision.
+    const binding = createHash("sha256").update(JSON.stringify([entry.id, entry.revision, entry.protocol, entry.baseURL])).digest("hex")
+    for (const modelID of entry.imageModels) {
+      const key = entry.id + ":" + modelID
+      if (!isModelKey(key) || modelID.length > 512) continue
+      const manual = entry.unverifiedModels?.includes(modelID)
+      result.push({ key, modelID, name: modelID + (manual ? "（手填，未验证）" : ""), providerID: entry.id,
+        groupName, protocol, binding, dedicated: entry.protocol !== "compatible" })
+    }
+  }
+  return result
+}
+
+type ImageTarget = { model: ImageModel; url: string; key: string }
+function resolveCustomImage(model: ImageModel, provider: ImageProvider): ImageTarget | undefined {
+  const file = join(configDir(), "weilai-custom-providers.json")
+  const stat = lstatSync(file)
+  const rows: unknown = JSON.parse(readImageFile(file, 4 * 1024 * 1024).toString("utf8"))
+  if (!Array.isArray(rows)) return
+  const entries = rows.filter((entry) => entry?.id === model.providerID)
+  if (entries.length !== 1) return
+  const row = fields(entries[0])
+  const stamp = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":")
+  const revision = typeof row.revision === "string" && /^[a-f0-9]{32}$/.test(row.revision)
+    ? row.revision : createHash("sha256").update(model.providerID + stamp).digest("hex").slice(0, 32)
+  if ((row.protocol ?? "compatible") !== provider.protocol
+    || typeof row.baseURL !== "string" || (row.apiKey != null && typeof row.apiKey !== "string")) return
+  const url = new URL(row.baseURL.trim())
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return
+  let pathname = url.pathname.replace(/\/+$/, "")
+  if (provider.protocol === "openai-images") pathname = pathname.replace(/\/images\/(?:generations|edits)$/i, "")
+  if (provider.protocol === "gemini") pathname = pathname.replace(/\/models(?:\/[^/]+:generateContent)?$/i, "")
+  const root = url.origin + (pathname || (model.protocol === "gemini" ? "/v1beta" : "/v1"))
+  if (root !== provider.baseURL) return
+  const key = typeof row.apiKey === "string" ? row.apiKey.trim() : ""
+  const publicRevision = createHmac("sha256", revision)
+    .update(JSON.stringify([model.providerID, provider.protocol, root, key])).digest("hex")
+  if (provider.revision !== publicRevision) return
+  return { model, url: root, key }
+}
+
+type ImageRequest = { prompt: string; size: string; n: number; quality: string; reference?: ImageBytes }
+
+// https://developers.openai.com/api/reference/resources/images/methods/generate
+// https://developers.openai.com/api/reference/resources/images/methods/edit
+function openAIImages(target: ImageTarget, input: ImageRequest, signal: AbortSignal) {
+  const { prompt, size, n, quality, reference } = input
+  const headers = new Headers({ Accept: "application/json" })
+  if (target.key) headers.set("Authorization", "Bearer " + target.key)
+  const data = {
+    model: target.model.modelID, prompt, n,
+    ...(size === "auto" ? {} : { size }),
+    ...(quality === "auto" ? {} : { quality }),
+    // GPT Image always responds with b64_json. Only ask older compatible
+    // transports for a response format when they accept that parameter.
+    ...(target.model.protocol === "weilai" && !/gpt-image/i.test(target.model.modelID) ? { response_format: "b64_json" } : {}),
+  }
+  let body: string | FormData
+  if (reference) {
+    const form = new FormData()
+    for (const [key, value] of Object.entries(data)) form.append(key, String(value))
+    form.append("image", new Blob([Uint8Array.from(reference.bytes)], { type: reference.mime }),
+      "reference." + IMAGE_EXT[reference.mime])
+    body = form
+  } else {
+    headers.set("Content-Type", "application/json")
+    body = JSON.stringify(data)
+  }
+  return fetch(target.url + (reference ? "/images/edits" : "/images/generations"), {
+    method: "POST", headers, body, redirect: "error", signal,
+  })
+}
+
+// https://ai.google.dev/api/generate-content · Gemini Developer API.
+// Send a fresh multimodal turn with the selected image. Do not replay private
+// responses, model thought parts or a different provider's conversation.
+function geminiImages(target: ImageTarget, input: ImageRequest, signal: AbortSignal) {
+  const { prompt, size, reference } = input
+  const id = target.model.modelID
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/.test(id)) throw new Error("Invalid Gemini model")
+  const parts: unknown[] = []
+  if (reference) parts.push({ inlineData: { mimeType: reference.mime, data: reference.bytes.toString("base64") } })
+  parts.push({ text: prompt })
+  const ratio = size === "1024x1024" ? "1:1" : size === "1536x1024" ? "3:2" : size === "1024x1536" ? "2:3"
+    : size === "1792x1024" ? "16:9" : size === "1024x1792" ? "9:16" : undefined
+  const headers = new Headers({ "Content-Type": "application/json", Accept: "application/json" })
+  if (target.key) headers.set("x-goog-api-key", target.key)
+  const body = JSON.stringify({
+    contents: [{ role: "user", parts }],
+    generationConfig: { responseModalities: ["TEXT", "IMAGE"], ...(ratio ? { imageConfig: { aspectRatio: ratio } } : {}) },
+  })
+  return fetch(target.url + "/models/" + encodeURIComponent(id) + ":generateContent", {
+    method: "POST", headers, body, redirect: "error", signal,
+  })
+}
+
+function responseText(value: string, key: string, limit: number) {
+  return key ? value.slice(0, limit + key.length).replaceAll(key, "••••").slice(0, limit) : value.slice(0, limit)
+}
+
+function geminiResult(payload: unknown, key: string) {
+  const root = fields(payload)
+  const data: { b64_json: string }[] = []
+  const text: string[] = []
+  const feedback = fields(root.promptFeedback ?? root.prompt_feedback)
+  let blocked = Boolean(feedback.blockReason ?? feedback.block_reason)
+  for (const item of Array.isArray(root.candidates) ? root.candidates : []) {
+    const candidate = fields(item)
+    if (["SAFETY", "IMAGE_SAFETY", "PROHIBITED_CONTENT", "IMAGE_PROHIBITED_CONTENT", "BLOCKLIST", "RECITATION"].includes(
+      String(candidate.finishReason ?? candidate.finish_reason),
+    )) {
+      blocked = true
+      continue
+    }
+    const parts = fields(candidate.content).parts
+    for (const item of Array.isArray(parts) ? parts : []) {
+      const part = fields(item)
+      if (part.thought === true) continue
+      const inline = fields(part.inlineData ?? part.inline_data)
+      if (typeof inline.data === "string" && String(inline.mimeType ?? inline.mime_type).startsWith("image/")) {
+        data.push({ b64_json: inline.data })
+      } else if (typeof part.text === "string" && text.length < 4) text.push(responseText(part.text, key, 500))
+    }
+  }
+  return { data, text: text.join("\n").trim().slice(0, 1000), blocked }
 }
 
 function gifFrames(bytes: Buffer) {
@@ -975,7 +1154,7 @@ function readImageFile(path: string, sizeLimit: number) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.size <= 0 || stat.size > sizeLimit) throw new Error("图片文件必须小于或等于 20 MB。")
+    if (!stat.isFile() || stat.size <= 0 || stat.size > sizeLimit) throw new Error("文件为空、过大或无法读取。")
     // Bound the read even when another process changes the file while it is open.
     const bytes = Buffer.alloc(stat.size + 1)
     let offset = 0
@@ -1052,12 +1231,12 @@ async function imageResponseJSON(response: Response, maxSize: number): Promise<u
   const chunks: Uint8Array[] = []
   let length = 0
   try {
-    if (Number(response.headers.get("content-length")) > maxSize) throw new Error("WeiLai.Chat 返回的图片数据过大。")
+    if (Number(response.headers.get("content-length")) > maxSize) throw new Error("接口返回的图片数据过大。")
     for (;;) {
       const next = await reader.read()
       if (next.done) break
       length += next.value.length
-      if (length > maxSize) throw new Error("WeiLai.Chat 返回的图片数据过大。")
+      if (length > maxSize) throw new Error("接口返回的图片数据过大。")
       chunks.push(next.value)
     }
     try { return JSON.parse(Buffer.concat(chunks, length).toString("utf8")) as unknown }
@@ -1067,7 +1246,7 @@ async function imageResponseJSON(response: Response, maxSize: number): Promise<u
   }
 }
 
-async function extractImages(payload: unknown, n: number, animation: boolean, signal: AbortSignal) {
+async function extractImages(payload: unknown, n: number, animation: boolean, signal: AbortSignal, key: string) {
   const data = fields(payload).data
   const found: ImageData[] = []
   const animationRank = (image: ImageData) => Number(image.frames > 1) * 2 + Number(image.mime === "image/gif")
@@ -1081,14 +1260,14 @@ async function extractImages(payload: unknown, n: number, animation: boolean, si
       && /^[A-Za-z0-9+/]+={0,2}$/.test(encoded) && encoded.length % 4 !== 1) {
       image = identifyImage(Buffer.from(encoded, "base64"))
     }
-    if (!image && typeof row.url === "string") {
+    if (!image && typeof row.url === "string" && !(key && (row.url.includes(key) || row.url.includes(encodeURIComponent(key))))) {
       try { image = identifyImage(await imageFromURL(row.url, signal)) }
       catch { signal.throwIfAborted() }
     }
     if (!image) continue
     found.push({
       ...image,
-      revisedPrompt: typeof row.revised_prompt === "string" ? row.revised_prompt.slice(0, 8000) : null,
+      revisedPrompt: typeof row.revised_prompt === "string" ? responseText(row.revised_prompt, key, 8000) : null,
     })
     if (animation) {
       found.sort((a, b) => animationRank(b) - animationRank(a))
@@ -1099,6 +1278,69 @@ async function extractImages(payload: unknown, n: number, animation: boolean, si
     }
   }
   return found
+}
+
+const TURN_ID = /^(?:turn-|msg_)[a-zA-Z0-9_-]{8,80}$/
+type ImageTurn = {
+  origin?: "local"
+  turnID: string
+  threadID: string
+  parentID: string | null
+  quality: string
+  responseText: string | null
+}
+class ArchiveError extends Error {
+  constructor(message: string, readonly unconfirmed = false) {
+    super(message)
+  }
+}
+type ArchiveDB = {
+  exec(sql: string): unknown
+  prepare(sql: string): {
+    get(id: string): { fingerprint: string } | null | undefined
+    run(id: string, fingerprint: string): unknown
+  }
+  close(): void
+}
+
+// The running CLI exposes node:sqlite or bun:sqlite. An OS-backed lock serializes
+// the short history.json read/merge/rename across services. Never hold it during
+// inference. A killed process cannot leave a permanent lock file.
+async function withArchive<T>(operation: (db: ArchiveDB) => T): Promise<T> {
+  const driver = process.versions.bun ? "bun:sqlite" : "node:sqlite"
+  const sqlite = await import(driver)
+  const Lock = sqlite.DatabaseSync ?? sqlite.Database
+  const file = join(imageDirectory(true), "archive.sqlite3")
+  if (lstatSync(file, { throwIfNoEntry: false })?.isFile() === false) throw new ArchiveError("图库锁必须是本地文件。")
+  const lock: ArchiveDB = new Lock(file)
+  try {
+    lock.exec("PRAGMA busy_timeout = 2500")
+    lock.exec("BEGIN IMMEDIATE")
+    try {
+      const result = operation(lock)
+      lock.exec("COMMIT")
+      return result
+    } catch (error) {
+      // Bun may defer close while a statement still exists. Do not hold the
+      // write lock until GC after a duplicate, stale reference or write error.
+      try { lock.exec("ROLLBACK") } catch { /* already rolled back by SQLite */ }
+      throw error
+    }
+  } finally {
+    lock.close()
+  }
+}
+
+function turnMetadata(row: Record<string, unknown>, id: string) {
+  const field = (key: string) => typeof row[key] === "string" ? row[key] as string : ""
+  return {
+    ...(row.origin === "local" ? { origin: "local" as const } : {}),
+    threadID: IMAGE_ID.test(field("threadID")) ? field("threadID") : id,
+    turnID: TURN_ID.test(field("turnID")) ? field("turnID") : id,
+    parentID: IMAGE_ID.test(field("parentID")) ? field("parentID") : null,
+    quality: IMAGE_QUALITIES.has(field("quality")) ? field("quality") : "auto",
+    modelKey: field("modelKey"), binding: field("binding"), responseText: field("responseText").slice(0, 1000) || null,
+  }
 }
 
 function imageStoragePath() {
@@ -1122,13 +1364,12 @@ function imageHistory(directory: string): ImageRecord[] {
   const file = join(directory, "history.json")
   let raw: unknown
   try {
-    const stat = lstatSync(file)
-    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return []
-    raw = JSON.parse(readFileSync(file, "utf8"))
-  } catch {
-    return []
+    raw = JSON.parse(readImageFile(file, 8 * 1024 * 1024).toString("utf8"))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
+    throw new ArchiveError("图片索引无法读取，已保留原文件。")
   }
-  if (!Array.isArray(raw)) return []
+  if (!Array.isArray(raw)) throw new ArchiveError("图片索引格式不正确，已保留原文件。")
   const found = new Map<string, ImageRecord>()
   for (const item of raw) {
     const row = fields(item)
@@ -1142,14 +1383,69 @@ function imageHistory(directory: string): ImageRecord[] {
     try {
       const stat = lstatSync(filePath)
       if (stat.isFile() && stat.size === bytesSize) {
-        found.set(id, { id, createdAt, prompt, revisedPrompt, modelID, groupName, size, mime, bytesSize, filePath })
+        found.set(id, { id, createdAt, prompt, revisedPrompt, modelID, groupName, size, mime, bytesSize, filePath, ...turnMetadata(row, id) })
       }
     } catch { /* The image may have been removed outside the editor. */ }
   }
   return [...found.values()].sort((a, b) => b.createdAt - a.createdAt)
 }
 
-function imageArchiveView() {
+function archiveVersion(history: ImageRecord[]) {
+  return createHash("sha256").update(history.map((i) => i.id).join("\n")).digest("hex")
+}
+
+function imageResult(images: ImageRecord[], history: ImageRecord[]) {
+  return { ok: true, status: "ready" as const, images, message: null,
+    archiveVersion: archiveVersion(history), archiveTotal: history.length }
+}
+
+function imageFailure(message: string, unconfirmed = false) {
+  return { ok: false, status: "error" as const, images: [], message, unconfirmed }
+}
+
+function decodeReference(encoded: string) {
+  if (encoded.length > Math.ceil(REFERENCE_LIMIT / 3) * 4) throw new ArchiveError("参考图超过 20 MB。")
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 === 1 ||
+    (encoded.endsWith("=") && encoded.length % 4 !== 0)) throw new ArchiveError("参考图数据无效。")
+  const bytes = Buffer.from(encoded, "base64")
+  if (bytes.length > REFERENCE_LIMIT) throw new ArchiveError("参考图超过 20 MB。")
+  const image = identifyImage(bytes)
+  if (!image || image.mime === "image/gif") throw new ArchiveError("参考图仅支持有效的 PNG、JPEG 或 WebP 文件。")
+  return image
+}
+
+type ArchiveModel = Pick<ImageModel, "key" | "binding" | "modelID" | "groupName">
+
+// Reserve before dispatch, across all windows and service processes. A crash,
+// cancellation or missing local image is never permission to bill the same
+// turn again. Only digests survive a history deletion, never prompts or keys.
+function claimImage(db: ArchiveDB, turn: ImageTurn, model: ArchiveModel, input: ImageRequest, history = imageHistory(imageDirectory())) {
+  const previous = history.filter((item) => item.turnID === turn.turnID)
+  const id = createHash("sha256").update(turn.turnID).digest("hex")
+  const hash = createHash("sha256").update(JSON.stringify([turn, model.key, model.binding, input.prompt, input.size, input.n]))
+  if (input.reference) hash.update(input.reference.bytes)
+  const fingerprint = hash.digest("hex")
+  db.exec("CREATE TABLE IF NOT EXISTS image_requests (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)")
+  const claim = db.prepare("SELECT fingerprint FROM image_requests WHERE id = ?").get(id)
+  if ((claim && claim.fingerprint !== fingerprint) || previous.some((item) =>
+    item.origin !== turn.origin || item.modelKey !== model.key || item.binding !== model.binding || item.prompt !== input.prompt ||
+    item.size !== input.size || item.quality !== turn.quality || item.parentID !== turn.parentID ||
+    (turn.threadID && item.threadID !== turn.threadID))) {
+    if (turn.origin === "local") throw new ArchiveError("本轮已用于其他图片，请核对历史记录后重新导入。")
+    throw new ArchiveError("同一轮的生图参数已变化，请核对历史记录后重新发送。", true)
+  }
+  if (previous.length) return imageResult(previous, history)
+  if (claim && turn.origin === "local") throw new ArchiveError("这张图片已导入过，记录已移除，请重新选择。")
+  if (claim) throw new ArchiveError("这一轮已提交，结果尚无法确认。请先检查历史或供应商记录，不会重复发送。", true)
+  if (turn.threadID && !history.some((item) => item.threadID === turn.threadID)) throw new ArchiveError("原对话已被移除，请新建对话。")
+  if (turn.parentID && !history.some((item) => item.id === turn.parentID && item.threadID === turn.threadID)) {
+    throw new ArchiveError("参考图已失效，请在当前对话重新选择。")
+  }
+  db.prepare("INSERT INTO image_requests (id, fingerprint) VALUES (?, ?)").run(id, fingerprint)
+}
+
+function imageArchiveView(limit: unknown) {
+  const count = typeof limit === "number" ? Math.min(360, Math.max(IMAGE_HISTORY_LIMIT, limit)) : IMAGE_HISTORY_LIMIT
   let storageDir: string | null = null
   let history: ImageRecord[] = []
   try {
@@ -1158,10 +1454,11 @@ function imageArchiveView() {
       if (!lstatSync(path).isDirectory()) return { storageDir, history }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-      return { storageDir: path, history }
+      return { storageDir: path, history, archiveTotal: 0, archiveVersion: archiveVersion(history) }
     }
     storageDir = path
-    history = imageHistory(path).slice(0, IMAGE_HISTORY_LIMIT)
+    history = imageHistory(path)
+    return { storageDir, history: history.slice(0, count), archiveTotal: history.length, archiveVersion: archiveVersion(history) }
   } catch { /* An unavailable local archive cannot provide a usable directory. */ }
   return { storageDir, history }
 }
@@ -1177,12 +1474,15 @@ function atomicImageWrite(file: string, contents: string | Buffer) {
 }
 
 function writeImageHistory(directory: string, history: ImageRecord[]) {
-  atomicImageWrite(join(directory, "history.json"), JSON.stringify(history, null, 2) + "\n")
+  const encoded = JSON.stringify(history, null, 2) + "\n"
+  if (Buffer.byteLength(encoded) > 8 * 1024 * 1024) throw new ArchiveError("图库索引已满，请整理本地历史记录。")
+  atomicImageWrite(join(directory, "history.json"), encoded)
 }
 
-function storeImages(data: ImageData[], model: ImageModel, prompt: string, size: string) {
-  const directory = imageDirectory(true)
-  const existing = imageHistory(directory)
+function storeImages(data: ImageData[], model: ArchiveModel, prompt: string, size: string, turn: ImageTurn,
+  existing = imageHistory(imageDirectory())) {
+  const directory = imageDirectory()
+  if (existing.some((image) => image.turnID === turn.turnID)) throw new ArchiveError("此轮结果已经保存，请刷新对话。")
   const saved: ImageRecord[] = []
   try {
     for (const image of data) {
@@ -1191,22 +1491,57 @@ function storeImages(data: ImageData[], model: ImageModel, prompt: string, size:
       const filePath = storedImagePath(directory, id, image.mime)
       if (!filePath) throw new Error("图片存储路径无效。")
       atomicImageWrite(filePath, image.bytes)
+      if (!turn.threadID) turn.threadID = id
       saved.push({
+        ...turn, modelKey: model.key, binding: model.binding,
         id, createdAt, prompt, revisedPrompt: image.revisedPrompt, size, mime: image.mime, filePath,
         bytesSize: image.bytes.length, modelID: model.modelID, groupName: model.groupName,
       })
     }
     const combined = [...saved, ...existing].sort((a, b) => b.createdAt - a.createdAt)
-    writeImageHistory(directory, combined.slice(0, IMAGE_HISTORY_LIMIT))
-    for (const old of combined.slice(IMAGE_HISTORY_LIMIT)) {
-      try { rmSync(old.filePath, { force: true }) } catch { /* A retired file no longer appears in history. */ }
-    }
-    return saved
+    // Only bound the visible gallery. Older originals must not be silently unlinked.
+    writeImageHistory(directory, combined)
+    return imageResult(saved, combined)
   } catch (error) {
     for (const image of saved) {
       try { rmSync(image.filePath, { force: true }) } catch { /* Preserve the original error. */ }
     }
     throw error
+  }
+}
+
+// The client reads its own file. Never resolve a path, URL or provider in this RPC.
+async function importImage(raw: unknown, signal: AbortSignal) {
+  const input = fields(raw)
+  const { turnID, threadID, referenceBase64, label } = input
+  if (Object.keys(input).some((key) => !["turnID", "threadID", "referenceBase64", "label"].includes(key))) {
+    return imageFailure("仅支持导入图片数据，不能指定文件路径。")
+  }
+  if (typeof turnID !== "string" || !TURN_ID.test(turnID)) return imageFailure("导入轮次无效。")
+  if (threadID != null && (typeof threadID !== "string" || !IMAGE_ID.test(threadID))) return imageFailure("生图对话无效。")
+  if (typeof label !== "string" || typeof referenceBase64 !== "string") return imageFailure("请选择本地图片。")
+  const name = label.slice(Math.max(label.lastIndexOf("/"), label.lastIndexOf("\\")) + 1)
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^[a-z]:/i, "").trim()
+  const prompt = !name || /^\.+$/.test(name) ? "本地图片" : Array.from(name.slice(0, 320)).slice(0, 160).join("")
+  const model: ArchiveModel = { key: "", binding: "", modelID: "本地图片", groupName: "本地导入" }
+  const turn: ImageTurn = {
+    origin: "local", turnID, threadID: typeof threadID === "string" ? threadID : "",
+    parentID: null, quality: "auto", responseText: null,
+  }
+  try {
+    signal.throwIfAborted()
+    const reference = decodeReference(referenceBase64)
+    const request = { prompt, size: "auto", quality: "auto", n: 1, reference }
+    return await withArchive((db) => {
+      signal.throwIfAborted()
+      const history = imageHistory(imageDirectory())
+      return claimImage(db, turn, model, request, history)
+        ?? storeImages([{ ...reference, revisedPrompt: null }], model, prompt, request.size, turn, history)
+    })
+  } catch (error) {
+    if (signal.aborted) return imageFailure("已取消导入。")
+    if (error instanceof ArchiveError) return imageFailure(error.message, error.unconfirmed)
+    return imageFailure("无法保存图片，请检查图库和磁盘空间。")
   }
 }
 
@@ -1603,122 +1938,160 @@ export default usesGlobalCopy() ? Plugin.define({
       const sameConnection = (candidate?: Connection) =>
         candidate?.type === "credential" && connection?.type === "credential" && candidate.id === connection.id
       const loaded = connection.method === "oauth" ? sameConnection(groupAuth) : sameConnection(inventory?.connection)
-      if ((!groups.length && !inventory) || !loaded || catalog.type !== "live") {
+      const current = loaded ? await ctx.integration.connection.resolve(connection) : undefined
+      if (!current || catalog.type !== "live" || catalogOwner(connection, current) !== catalog.owner) {
         const result = await refresh()
         if (result.status !== "ready") return { status: result.status, models: [], connection }
         connection = await ctx.integration.connection.active(integrationID)
       }
       if (connection?.type !== "credential") return { status: "needs_auth" as const, models: [], connection }
+      if (catalog.type !== "live") return { status: "unavailable" as const, models: [], connection }
       const models: ImageModel[] = []
+      const binding = accountBinding(connection, catalog.owner)
       if (connection.method === "oauth" && sameConnection(groupAuth)) {
         for (const group of groups) {
           for (const entry of group.models) {
-            const model = imageModel(entry, group.group.name)
+            const model = imageModel(entry, group.group.name, binding)
             if (model) models.push(model)
           }
         }
       } else if (connection.method === "key" && inventory && sameConnection(inventory.connection)) {
         for (const entry of inventory.models) {
-          const model = imageModel(entry, name)
+          const model = imageModel(entry, name, binding)
           if (model) models.push(model)
         }
       }
       return { status: "ready" as const, models: models.sort(compareImageModels), connection }
     }
 
+    const customImageProviders = async (): Promise<ImageProvider[]> => {
+      const list = await ctx.rpc(customImageRPC).list({})
+      return list.providers as ImageProvider[]
+    }
+
+    const resolveImage = async (modelKey: string, binding: unknown): Promise<ImageTarget | string> => {
+      if (modelKey.startsWith("custom-openai-")) {
+        const providers = await customImageProviders()
+        const model = providerModels(providers).find((m) => m.key === modelKey)
+        const entry = providers.find((p) => p.id === model?.providerID)
+        if (!model || !entry || binding !== model.binding) return "生图接口或模型已变更，请刷新后手动选择。"
+        return resolveCustomImage(model, entry) ?? "生图接口配置已变更，请刷新后重新选择。"
+      }
+      const available = await imageCatalog()
+      if (available.status === "needs_auth") return "请重新连接 WeiLai.Chat，或选择其他生图接口。"
+      const model = available.models.find((m) => m.key === modelKey)
+      if (available.status !== "ready" || !model || catalog.type !== "live") return "生图模型不可用，请刷新或手动选择其他模型。"
+      const connection = await ctx.integration.connection.active(integrationID)
+      if (connection?.type !== "credential" || available.connection?.type !== "credential" ||
+          connection.id !== available.connection.id || (binding != null && binding !== model.binding)) {
+        return "WeiLai.Chat 账号已切换，请刷新模型后重试。"
+      }
+      const credential = await ctx.integration.connection.resolve(connection)
+      if (!credential || catalogOwner(connection, credential) !== catalog.owner) return "授权已变化，请刷新模型后重试。"
+      const key = connection.method === "oauth" && groupAuth?.type === "credential" && connection.id === groupAuth.id
+        ? groups.find((group) => group.info.id === model.providerID)?.key
+        : connection.method === "key" && model.providerID === providerID && credential.type === "key" ? credential.key.trim() : ""
+      if (!key) return "所选分组没有有效的 API Key，请重新连接 WeiLai.Chat。"
+      return { model, key, url: baseURL }
+    }
+
+    const generating = new Map<string, AbortController>()
     const generateImage = async (raw: unknown, requestSignal: AbortSignal) => {
       const input = fields(raw)
-      const fail = (message: string, status: "needs_auth" | "error" = "error") => ({
-        ok: false, status, images: [], message,
-      })
+      const fail = imageFailure
       const prompt = typeof input.prompt === "string" ? input.prompt.trim() : ""
-      if (!prompt || [...prompt].length > 8000) return fail("提示词不能为空，长度须为 1–8000 个字符。")
-      const modelKey = typeof input.modelKey === "string" ? input.modelKey.trim() : ""
-      if (!isModelKey(modelKey)) return fail("请选择可用的 WeiLai.Chat 生图模型。")
+      if (!prompt || [...prompt].length > 8000) return fail("请输入 1–8000 个字符的画面描述。")
+      const modelKey = input.modelKey
+      if (!isModelKey(modelKey)) return fail("请选择可用的生图模型。")
       const size = input.size ?? "1024x1024"
       if (typeof size !== "string" || !IMAGE_SIZES.has(size)) return fail("请选择受支持的图片尺寸。")
       const n = input.n ?? 1
       if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 4) return fail("图片数量必须为 1–4 张。")
-      const quality = input.quality
-      if (quality !== undefined && (typeof quality !== "string" || !IMAGE_QUALITIES.has(quality))) {
-        return fail("请选择 auto、low、medium 或 high 图片质量。")
-      }
-      const referencePath = typeof input.referenceImagePath === "string" ? input.referenceImagePath.trim() : ""
-      let reference: ImageBytes | undefined
-      if (referencePath) {
-        try {
-          if (!isAbsolute(referencePath)) return fail("请选择绝对路径指向的本地参考图。")
-          reference = identifyImage(readImageFile(referencePath, IMAGE_READ_LIMIT))
-          if (!reference || reference.mime === "image/gif") return fail("参考图仅支持有效的 PNG、JPEG 或 WebP 文件。")
-        } catch {
-          return fail("无法读取参考图，请确认文件存在、可访问且不超过 20 MB。")
-        }
-      }
-
+      const quality = input.quality ?? "auto"
+      if (typeof quality !== "string" || !IMAGE_QUALITIES.has(quality)) return fail("图片质量参数无效。")
+      const turn = input.turnID ?? "turn-" + randomBytes(14).toString("hex")
+      if (typeof turn !== "string" || !TURN_ID.test(turn)) return fail("生图轮次无效。")
+      const thread = input.threadID
+      const parent = input.referenceID
+      if (thread != null && (typeof thread !== "string" || !IMAGE_ID.test(thread))) return fail("生图对话无效。")
+      if (parent != null && (typeof parent !== "string" || !IMAGE_ID.test(parent))) return fail("参考图编号无效。")
+      if (generating.has(turn)) return fail("这一轮仍在生成中，请勿重复发送。", true)
       const timeout = AbortSignal.timeout(240_000)
-      const deadline = AbortSignal.any([requestSignal, signal, timeout])
+      const cancel = new AbortController()
+      const deadline = AbortSignal.any([requestSignal, signal, timeout, cancel.signal])
+      generating.set(turn, cancel)
+      let submitted = false
       try {
-        const catalog = await imageCatalog()
-        if (catalog.status === "needs_auth" || catalog.connection?.type !== "credential") {
-          return fail("请先连接 WeiLai.Chat，再使用在线生图。", "needs_auth")
+        const target = await resolveImage(modelKey, input.binding)
+        if (typeof target === "string") return fail(target)
+        const model = target.model
+        const gemini = model.protocol === "gemini"
+        if (gemini && (n !== 1 || quality !== "auto")) return fail("Gemini 每轮生成一张图片，画质由模型决定。")
+        const path = typeof input.referenceImagePath === "string" ? input.referenceImagePath.trim() : ""
+        const bytes = input.referenceBase64
+        if ([parent, path, bytes].filter(Boolean).length > 1) return fail("请只选用一张参考图。")
+        let reference: ImageBytes | undefined
+        if (path || parent || bytes) {
+          const source = parent ? imageHistory(imageDirectory(true)).find((i) => i.id === parent) : undefined
+          if (parent && (!source || source.threadID !== thread)) return fail("参考图已失效，请在当前对话重新选择。")
+          if (source && (source.origin === "local" || source.binding !== model.binding || source.modelKey !== modelKey)
+            && input.allowTransfer !== true) return fail("请确认将当前参考图发送给新模型。")
+          try {
+            if (typeof bytes === "string" && bytes) {
+              reference = decodeReference(bytes)
+            } else {
+              const file = source?.filePath ?? path
+              if (!isAbsolute(file)) return fail("请选择本地图片文件。")
+              reference = identifyImage(readImageFile(file, REFERENCE_LIMIT))
+            }
+            if (!reference || reference.mime === "image/gif") return fail("参考图仅支持有效的 PNG、JPEG 或 WebP 文件。")
+            if (gemini && reference.bytes.length > 14 * 1024 * 1024) return fail("请将 Gemini 参考图压缩到 14 MB 以内。")
+          } catch (error) {
+            if (error instanceof ArchiveError) return fail(error.message)
+            return fail("无法读取参考图，请确认文件存在、可访问且不超过 20 MB。")
+          }
         }
-        if (catalog.status !== "ready") return fail("暂时无法读取 WeiLai.Chat 生图模型，请重试。")
-        const model = catalog.models.find((entry) => entry.key === modelKey)
-        if (!model) return fail("所选生图模型已不可用，请刷新模型后重试。")
-        const connection = await ctx.integration.connection.active(integrationID)
-        if (connection?.type !== "credential" || connection.id !== catalog.connection.id) {
-          return fail("WeiLai.Chat 连接已切换，请刷新模型后重试。", "needs_auth")
+        const request = { prompt, size, n, quality, reference }
+        const metadata: ImageTurn = {
+          threadID: typeof thread === "string" ? thread : "", turnID: turn,
+          parentID: typeof parent === "string" ? parent : null, quality, responseText: null,
         }
-        let apiKey: string | undefined
-        if (connection.method === "oauth" && groupAuth?.type === "credential" && connection.id === groupAuth.id) {
-          apiKey = groups.find((group) => group.info.id === model.providerID)?.key
-        } else if (connection.method === "key" && model.providerID === providerID) {
-          const credential = await ctx.integration.connection.resolve(connection)
-          if (credential?.type === "key") apiKey = credential.key.trim()
-        }
-        if (!apiKey) return fail("所选分组的 API Key 不可用，请重新连接 WeiLai.Chat。", "needs_auth")
-
-        const requestData = {
-          model: model.modelID, prompt, n, response_format: "b64_json",
-          ...(size === "auto" ? {} : { size }),
-          ...(quality && quality !== "auto" ? { quality } : {}),
-        }
-        const headers = new Headers({ Authorization: "Bearer " + apiKey, Accept: "application/json" })
-        let body: string | FormData
-        if (reference) {
-          const form = new FormData()
-          for (const [key, value] of Object.entries(requestData)) form.append(key, String(value))
-          const copy = Uint8Array.from(reference.bytes)
-          form.append("image", new Blob([copy], { type: reference.mime }), "reference." + IMAGE_EXT[reference.mime])
-          body = form
-        } else {
-          headers.set("Content-Type", "application/json")
-          body = JSON.stringify(requestData)
-        }
-        const response = await fetch(baseURL + (reference ? "/images/edits" : "/images/generations"), {
-          method: "POST", headers, body, redirect: "error", signal: deadline,
-        })
-        const payload = await imageResponseJSON(response, response.ok ? BASE64_LIMIT * 4 + 1024 * 1024 : 128 * 1024)
-        if (!response.ok) {
-          const row = fields(payload)
-          const detail = displayText(fields(row.error).message ?? row.message)
-          const explain = (fallback: string) => detail ? fallback + " " + detail : fallback
-          if (response.status === 401 || response.status === 403) return fail(explain("生图请求未授权，请检查账号或分组权限。"), "needs_auth")
-          if (response.status === 402) return fail(explain("WeiLai.Chat 余额或额度不足，请充值后重试。"))
-          if (response.status === 429) return fail(explain("生图请求过于频繁，请稍后重试。"))
-          if (response.status >= 500) return fail(explain("WeiLai.Chat 生图服务暂不可用，请稍后重试。"))
-          return fail(explain(`生图请求失败（HTTP ${response.status}）。`))
-        }
-        const valid = await extractImages(payload, n, /\bgif\b|动图/i.test(prompt), deadline)
-        if (!valid.length) return fail("WeiLai.Chat 未返回可用的 PNG、JPEG、WebP 或 GIF 图片。")
         deadline.throwIfAborted()
-        const images = storeImages(valid, model, prompt, size)
-        return { ok: true, status: "ready" as const, images, message: null }
+        const previous = await withArchive((db) => {
+          deadline.throwIfAborted()
+          return claimImage(db, metadata, model, request)
+        })
+        if (previous) return previous
+        deadline.throwIfAborted()
+        submitted = true
+        const response = await (gemini ? geminiImages : openAIImages)(target, request, deadline)
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined)
+          if (response.status === 401 || response.status === 403) return fail("生图未获授权，请检查当前接口的密钥及模型权限。")
+          if (response.status === 402) return fail("当前生图接口的余额或额度不足。")
+          if (response.status === 429) return fail("已达到当前接口的请求或额度限制，请稍后再试。")
+          if (response.status === 404 || response.status === 405) {
+            return fail(reference ? "该模型或接口不支持改图，请核对模型和地址。" : "未找到生图模型或接口，请核对协议和地址。")
+          }
+          if (response.status === 408 || response.status >= 500) return fail("生图服务暂时不可用，请核对供应商记录后再试。", true)
+          return fail("生图请求被拒绝（HTTP " + response.status + "），请检查模型、图片和生成参数。")
+        }
+        const payload = await imageResponseJSON(response, BASE64_LIMIT * n + 1024 * 1024)
+        const result = gemini ? geminiResult(payload, target.key) : undefined
+        if (result?.blocked && !result.data.length) return fail("Gemini 未生成图片，内容被拦截。请调整描述或参考图。")
+        const valid = await extractImages(result ?? payload, n, /\bgif\b|动图/i.test(prompt), deadline, target.key)
+        if (!valid.length) return fail(result?.text ? "模型仅回复了文字。" + result.text : "接口没有返回可用的 PNG、JPEG、WebP 或 GIF 图片。", true)
+        deadline.throwIfAborted()
+        return await withArchive(() => storeImages(valid, model, prompt, size, {
+          ...metadata, responseText: result?.text || null,
+        }))
       } catch (error) {
-        if (timeout.aborted) return fail("生图超时（4 分钟），请稍后重试。")
-        if (deadline.aborted) return fail("生图请求已取消。")
-        return fail(error instanceof Error && error.message.startsWith("WeiLai.Chat 返回")
-          ? error.message : "无法完成生图，请检查网络或本地图片存储后重试。")
+        if (timeout.aborted || deadline.aborted) return fail("等待生成结果已结束，请先刷新历史记录。接口可能已经受理，不会自动重发。", submitted)
+        if (error instanceof ArchiveError) return fail(error.message, submitted || error.unconfirmed)
+        if (submitted) return fail("未能确认生图结果，请先检查网络、历史和磁盘空间。不会自动重发。", true)
+        return fail("无法读取当前接口或本地图库，请检查配置后重试。")
+      } finally {
+        generating.delete(turn)
       }
     }
 
@@ -1728,8 +2101,7 @@ export default usesGlobalCopy() ? Plugin.define({
       try {
         const entry = imageHistory(imageDirectory()).find((row) => row.id === id)
         if (!entry) return fail("图片不存在或已从历史记录删除。")
-        if (entry.bytesSize > IMAGE_READ_LIMIT) return fail("图片超过 20 MB，无法通过远程接口读取。")
-        const bytes = readImageFile(entry.filePath, IMAGE_READ_LIMIT)
+        const bytes = readImageFile(entry.filePath, IMAGE_LIMIT)
         if (identifyImage(bytes)?.mime !== entry.mime) return fail("本地图片格式无效。")
         return { ok: true, mime: entry.mime, dataBase64: bytes.toString("base64"), filePath: entry.filePath, message: null }
       } catch {
@@ -1743,6 +2115,9 @@ export default usesGlobalCopy() ? Plugin.define({
       try {
         const directory = imageDirectory(clearAll === true)
         const current = imageHistory(directory)
+        if (clearAll === true && fields(raw).archiveVersion !== undefined && fields(raw).archiveVersion !== archiveVersion(current)) {
+          return { ok: false }
+        }
         const removed = current.filter((entry) => clearAll === true || entry.id === id)
         if (!removed.length && clearAll !== true) return { ok: true }
         writeImageHistory(directory, clearAll === true ? [] : current.filter((entry) => entry.id !== id))
@@ -1754,21 +2129,33 @@ export default usesGlobalCopy() ? Plugin.define({
     }
 
     await ctx.rpc.register(modelRPC, {
-      listImageModels: async () => {
-        const archive = imageArchiveView()
-        try {
-          const { status, models } = await imageCatalog()
-          const message = status === "needs_auth" ? "请先连接 WeiLai.Chat，再使用在线生图。"
-            : status === "unavailable" ? "暂时无法读取生图模型，请重试。"
-            : models.length === 0 ? "当前连接没有可用的生图模型。" : null
-          return { status, models, ...archive, message }
-        } catch {
-          return { status: "unavailable", models: [], ...archive, message: "暂时无法读取生图模型，请重试。" }
-        }
+      listImageModels: async (input) => {
+        const archive = imageArchiveView(fields(input).limit)
+        const [account, external] = await Promise.allSettled([imageCatalog(), customImageProviders()])
+        const custom = external.status === "fulfilled" ? providerModels(external.value) : []
+        const loading = external.status === "fulfilled" && external.value.some((entry) => entry.discovery === "loading")
+        const local = account.status === "fulfilled" ? account.value : undefined
+        const models = [...(local?.models ?? []), ...custom]
+        const status = models.length ? "ready" as const : local?.status ?? "unavailable" as const
+        const message = !archive.archiveVersion ? "本地图库暂时无法读取，请检查目录和索引文件。"
+          : loading ? "自定义接口正在同步模型，请稍后刷新。"
+          : status === "needs_auth" ? "可添加 OpenAI 或 Gemini 接口，也可登录 WeiLai.Chat。"
+          : status === "unavailable" ? "暂时无法读取生图模型，请刷新或检查插件。"
+          : !models.length ? "当前接口没有可用的生图模型，请核对权限或手填模型 ID。"
+          : external.status === "rejected" ? "自定义接口暂时不可用，已显示可用分组。"
+          : local?.status === "unavailable" ? "WeiLai.Chat 暂时不可用，已显示其他接口。" : null
+        return { status, models, ...archive, message, canImport: true }
       },
       generateImage: async (raw, request) => generateImage(raw, request.signal),
+      importImage: async (raw, request) => importImage(raw, AbortSignal.any([signal, request.signal])),
+      cancelImage: async (raw) => {
+        const id = fields(raw).turnID
+        const request = typeof id === "string" && generating.get(id)
+        if (request) request.abort()
+        return { ok: !!request }
+      },
       readImage: async (raw) => readStoredImage(fields(raw).id),
-      deleteImageHistory: async (raw) => deleteStoredImages(raw),
+      deleteImageHistory: async (raw) => withArchive(() => deleteStoredImages(raw)).catch(() => ({ ok: false })),
       getBalance: async (_, request) => getBalance(request.signal),
       modelAccess: async (raw) => {
         const input = fields(raw)

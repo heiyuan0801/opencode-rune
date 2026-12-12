@@ -6,29 +6,21 @@ use std::sync::Arc;
 
 use opencode_kit::model::Attachment;
 #[cfg(not(target_arch = "wasm32"))]
-use rune::{ClipboardContent, ClipboardImage};
-use rune::{FileDialogOptions, TextEdit, Tx};
+use rune::{ClipboardContent, ClipboardImage, FileDialogOptions};
+use rune::{TextEdit, Tx};
 
 use crate::App;
 
 use super::{CachedImageState, GeneratedImage, IMAGE_GEN, QualityPreset, SizePreset, source};
 
-pub fn select_image(s: &mut App, id: String, tx: &mut Tx) {
-    {
-        let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-        if st.selected_id.as_deref() == Some(id.as_str()) {
-            return;
-        }
-        st.selected_id = Some(id.clone());
-        st.bump();
-    }
-    source::ensure_image_loaded(s, &id, tx);
-    tx.instant();
-}
-
 pub fn select_model(s: &mut App, key: String, tx: &mut Tx) {
     let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-    st.selected_model = Some(key);
+    let Some(model) = st.catalog.models().iter().find(|m| m.key == key).cloned() else { return };
+    super::chat::choose_model(st, &model);
+    st.chat.pane = super::chat::Pane::Thread;
+    st.model_picker = super::ModelPickerState::Collapsed;
+    st.phase = super::GenPhase::Idle;
+    tx.scroll_to_bottom_instant("image-gen-stage-scroll");
     st.bump();
     tx.instant();
 }
@@ -78,32 +70,37 @@ pub fn set_quality(s: &mut App, quality: QualityPreset, tx: &mut Tx) {
 
 pub fn apply_preset_prompt(s: &mut App, text: &str, tx: &mut Tx) {
     let st = s.kernel.slots.get_mut(&IMAGE_GEN);
+    if !st.prompt.text.trim().is_empty() {
+        crate::status_toast::say(s, "已保留当前草稿", "清空提示词后可以套用示例");
+        return;
+    }
     st.prompt = TextEdit::new(text);
     st.prompt.focused = true;
+    tx.focus("input", false);
     st.bump();
     tx.instant();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn clear_reference_image(s: &mut App, tx: &mut Tx) {
     let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-    st.reference_path = None;
+    st.chat.reference = super::chat::Reference::None;
     st.bump();
     tx.instant();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn pick_reference_image(s: &mut App, tx: &mut Tx) {
-    let _ = s;
-    let options = FileDialogOptions {
-        title: "选择参考图".to_owned(),
-        ..Default::default()
-    }
-    .filter("图片", &["png", "jpg", "jpeg", "webp"]);
+    let epoch = s.kernel.slots.untracked(&IMAGE_GEN).chat.catalog_epoch;
+    let options = FileDialogOptions { title: "选择参考图".to_owned(), ..Default::default() }
+        .filter("图片", &["png", "jpg", "jpeg", "webp"]);
     tx.open_file(options, move |s: &mut App, picked, tx: &mut Tx| {
         if let Ok(Some(path)) = picked {
             let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-            st.reference_path = Some(path.to_string_lossy().into_owned());
+            if st.chat.catalog_epoch != epoch || st.phase.is_generating() {
+                return;
+            }
+            st.chat.reference = super::chat::Reference::Local(path.to_string_lossy().into_owned());
+            st.chat.pane = super::chat::Pane::Thread;
             st.bump();
             tx.instant();
         }
@@ -111,6 +108,7 @@ pub fn pick_reference_image(s: &mut App, tx: &mut Tx) {
 }
 
 /// Platform-native label for revealing a saved or archived file in the OS file manager.
+#[cfg(not(target_arch = "wasm32"))]
 pub const fn reveal_label() -> &'static str {
     #[cfg(target_os = "macos")]
     {
@@ -129,7 +127,7 @@ pub const fn reveal_label() -> &'static str {
 /// Reveals an archived generated image file in Finder / Explorer.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn reveal_local_file(s: &mut App, abs_path: String, tx: &mut Tx) {
-    if abs_path.trim().is_empty() {
+    if abs_path.trim().is_empty() || !s.live_server_ref().is_some_and(|srv| srv.is_local()) {
         return;
     }
     crate::open_in::reveal_abs(s, abs_path);
@@ -139,10 +137,15 @@ pub fn reveal_local_file(s: &mut App, abs_path: String, tx: &mut Tx) {
 /// Opens the local auto-archive directory in Finder / Explorer.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_storage_dir(s: &mut App, tx: &mut Tx) {
+    if !s.live_server_ref().is_some_and(|srv| srv.is_local()) {
+        return;
+    }
     let dir = s.kernel.slots.untracked(&IMAGE_GEN).resolved_storage_dir();
     if let Some(dir) = dir {
         let p = std::path::Path::new(&dir);
-        if !p.exists() && let Err(e) = std::fs::create_dir_all(p) {
+        if !p.exists()
+            && let Err(e) = std::fs::create_dir_all(p)
+        {
             crate::status_toast::fail(s, "无法打开本地目录", e.to_string());
             tx.instant();
             return;
@@ -161,12 +164,7 @@ pub fn open_lightbox(s: &mut App, id: &str, tx: &mut Tx) {
         let st = s.kernel.slots.untracked(&IMAGE_GEN);
         let Some(item) = st.history.iter().find(|it| it.id == id) else { return };
         let Some(CachedImageState::Ready { bytes, mime, .. }) = st.images.get(id) else { return };
-        Attachment {
-            mime: mime.clone(),
-            name: default_save_name(item),
-            bytes: bytes.clone(),
-            media: None,
-        }
+        Attachment { mime: mime.clone(), name: default_save_name(item), bytes: bytes.clone(), media: None }
     };
     let key = format!("image-gen:{id}");
     let _ = session_view::images::view_image::<App>(s, &key, &[att], 0, tx);
@@ -176,9 +174,7 @@ fn sanitize_filename_part(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in raw.trim().chars() {
-        let safe = !ch.is_control()
-            && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            && !ch.is_whitespace();
+        let safe = !ch.is_control() && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !ch.is_whitespace();
         if safe {
             out.push(ch);
             prev_dash = false;
@@ -195,7 +191,7 @@ fn sanitize_filename_part(raw: &str, max_chars: usize) -> String {
 
 fn default_save_name(item: &GeneratedImage) -> String {
     let model = sanitize_filename_part(&item.model_id, 28);
-    let suffix = sanitize_filename_part(&item.id, 16);
+    let suffix = sanitize_filename_part(item.id.rsplit('-').next().unwrap_or(&item.id), 20);
     let ext = item.file_ext();
     match (model.is_empty(), suffix.is_empty()) {
         (false, false) => format!("weilai-{model}-{suffix}.{ext}"),
@@ -215,11 +211,12 @@ fn resolve_save_bytes(s: &App, item: &GeneratedImage) -> Option<Arc<[u8]>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let p = item.file_path.trim();
-        if !p.is_empty()
+        if s.live_server_ref().is_some_and(|srv| srv.is_local())
+            && !p.is_empty()
             && let Ok(meta) = std::fs::metadata(p)
             && meta.is_file()
             && meta.len() > 0
-            && meta.len() <= super::MAX_LOCAL_IMAGE_BYTES
+            && meta.len() <= super::MAX_IMAGE_FILE_BYTES
             && let Ok(raw) = std::fs::read(p)
             && !raw.is_empty()
         {
@@ -231,19 +228,36 @@ fn resolve_save_bytes(s: &App, item: &GeneratedImage) -> Option<Arc<[u8]>> {
 
 /// Saves the currently selected generated image via native OS save dialog, falling back to the
 /// local archive file when evicted from the in-memory cache and showing a Reveal toast on success.
-pub fn save_selected_image(s: &mut App, tx: &mut Tx) {
-    let Some(item) = s.kernel.slots.untracked(&IMAGE_GEN).selected_item().cloned() else { return };
+pub fn save_image(s: &mut App, id: &str, tx: &mut Tx) {
+    let Some(item) = s.kernel.slots.untracked(&IMAGE_GEN).history.iter().find(|it| it.id == id).cloned() else { return };
     let Some(bytes) = resolve_save_bytes(s, &item) else {
         source::ensure_image_loaded(s, &item.id, tx);
-        let entry = crate::status_toast::Entry::new(
-            "正在获取图片数据",
-            Some("图片加载完成后请再次点击「保存到本地」".to_owned()),
-            false,
-        );
+        let entry =
+            crate::status_toast::Entry::new("正在获取图片数据", Some("图片加载完成后请再次点击「保存到本地」".to_owned()), false);
         crate::status_toast::show(s, entry, Some(crate::status_toast::DURATION));
         tx.instant();
         return;
     };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mime = match item.format_tag() {
+            "GIF" => "image/gif",
+            "JPG" => "image/jpeg",
+            "WEBP" => "image/webp",
+            _ => "image/png",
+        };
+        match opencode_kit::client::save_binary_download(&default_save_name(&item), &bytes, mime) {
+            Ok(name) => crate::status_toast::succeed(s, "已请求浏览器下载", name),
+            Err(reason) => crate::status_toast::fail(s, "下载图片失败", reason),
+        }
+        tx.instant();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    save_file(item, bytes, tx);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_file(item: GeneratedImage, bytes: Arc<[u8]>, tx: &mut Tx) {
     let ext = item.file_ext().to_owned();
     let options = FileDialogOptions {
         title: "保存图片到本地".to_owned(),
@@ -253,15 +267,11 @@ pub fn save_selected_image(s: &mut App, tx: &mut Tx) {
         ..Default::default()
     };
     tx.save_file(options, move |s: &mut App, answer, tx: &mut Tx| {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Ok(Some(path)) = answer {
             match std::fs::write(&path, &bytes) {
                 Ok(()) => {
                     let shown = opencode_kit::path::tilde(&path.to_string_lossy(), &s.home);
-                    let reveal = crate::status_toast::ToastAction::Reveal(
-                        reveal_label().to_owned(),
-                        path,
-                    );
+                    let reveal = crate::status_toast::ToastAction::Reveal(reveal_label().to_owned(), path);
                     let entry = crate::status_toast::Entry {
                         icon: Some(&rune_theme_opencode::icons::CIRCLE_CHECK),
                         action: Some(reveal),
@@ -273,18 +283,14 @@ pub fn save_selected_image(s: &mut App, tx: &mut Tx) {
             }
             tx.instant();
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (s, answer, tx, bytes);
-        }
     });
 }
 
 /// Let Rune copy the decoded preview on the web, where the desktop image codecs are absent.
 #[cfg(target_arch = "wasm32")]
-pub fn copy_selected_image(s: &mut App, tx: &mut Tx) {
+pub fn copy_image(s: &mut App, id: &str, tx: &mut Tx) {
     let st = s.kernel.slots.untracked(&IMAGE_GEN);
-    let Some(item) = st.selected_item() else { return };
+    let Some(item) = st.history.iter().find(|it| it.id == id) else { return };
     let Some(CachedImageState::Ready { image, .. }) = st.images.get(&item.id) else { return };
     tx.copy_image_then(image, |s: &mut App, result, tx| {
         match result {
@@ -297,18 +303,14 @@ pub fn copy_selected_image(s: &mut App, tx: &mut Tx) {
 
 /// Copies the currently selected image to the OS clipboard as PNG.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn copy_selected_image(s: &mut App, tx: &mut Tx) {
+pub fn copy_image(s: &mut App, id: &str, tx: &mut Tx) {
     let bytes = {
         let st = s.kernel.slots.untracked(&IMAGE_GEN);
-        let Some(item) = st.selected_item() else { return };
+        let Some(item) = st.history.iter().find(|it| it.id == id) else { return };
         let Some(CachedImageState::Ready { bytes, .. }) = st.images.get(&item.id) else { return };
         bytes.clone()
     };
-    let png = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(bytes.to_vec())
-    } else {
-        decode_to_png(&bytes)
-    };
+    let png = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some(bytes.to_vec()) } else { decode_to_png(&bytes) };
     let Some(img) = png.and_then(ClipboardImage::from_png) else {
         crate::status_toast::fail(s, "复制图片失败", "当前图片格式无法转换为 PNG 剪贴板数据");
         tx.instant();
@@ -321,9 +323,7 @@ pub fn copy_selected_image(s: &mut App, tx: &mut Tx) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -333,26 +333,4 @@ fn decode_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).ok()?;
     Some(out.into_inner())
-}
-
-/// Copies a history item's prompt, size, and model back into the left control rail.
-pub fn reuse_selected_prompt(s: &mut App, tx: &mut Tx) {
-    let copied = {
-        let st = s.kernel.slots.get_mut(&IMAGE_GEN);
-        let Some(item) = st.selected_item().cloned() else { return };
-        st.prompt = TextEdit::new(&item.prompt);
-        st.prompt.focused = true;
-        st.size = SizePreset::from_wire(&item.size);
-        if let Some(m) = st.catalog.models().iter().find(|m| {
-            m.model_id == item.model_id && (item.group_name.is_empty() || m.group_name == item.group_name)
-        }) {
-            st.selected_model = Some(m.key.clone());
-        }
-        st.bump();
-        true
-    };
-    if copied {
-        crate::status_toast::succeed(s, "已回填提示词与参数", "");
-        tx.instant();
-    }
 }

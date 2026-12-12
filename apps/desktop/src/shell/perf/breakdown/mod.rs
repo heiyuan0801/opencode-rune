@@ -94,6 +94,7 @@ pub(super) fn collect(app: &App, now: Instant, has_rune_rewind: bool) -> Breakdo
     push("app.inbox", inbox_bytes);
     push("app.inbox.admissions", crate::session::inbox::review_bytes(app) + app.unsent.admission_bytes());
     push("app.team", crate::team::retained_bytes(app));
+    push("app.image_gen", crate::image_gen::retained_bytes(app));
     push("app.model.interners", opencode_kit::model::interner_table_bytes());
     push("app.model.user_files", opencode_kit::model::user_files_bytes(&mut seen_bytes));
     push("app.kit.stores", opencode_kit::stores_estimated_bytes());
