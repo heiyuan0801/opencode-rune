@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 const WEILAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/weilai-chat.ts");
 const CUSTOM_OPENAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/custom-openai.ts");
+const WEILAI_CATALOG: &str = include_str!("../../../../../../.opencode/lib/weilai-catalog.ts");
 const WEILAI_TEAM_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/weilai-team.ts");
 const WEILAI_PLUGINS_MANAGER: &str = include_str!("../../../../../../.opencode/plugins/rune.weilai-plugins.ts");
 const ORCHESTRATE_SKILL: &str = include_str!("../../../../../../.opencode/skills/orchestrate/SKILL.md");
@@ -146,8 +147,21 @@ fn install_all(root: &Path) -> io::Result<()> {
             eprintln!("WeiLai: {name}: {err}");
         }
     };
-    sync(&plugins, "weilai-chat.ts", WEILAI_PLUGIN);
-    sync(&plugins, "custom-openai.ts", CUSTOM_OPENAI_PLUGIN);
+    // Keep the shared module out of plugin discovery. Do not activate a new entry
+    // against an unrelated or disabled file in the user's configuration.
+    let catalog = directory(root, "lib").and_then(|dir| {
+        let name = "weilai-catalog.ts";
+        install(&dir, &receipts, name, WEILAI_CATALOG)?;
+        regular(&dir.join(name))
+    });
+    match catalog {
+        Ok(true) => {
+            sync(&plugins, "weilai-chat.ts", WEILAI_PLUGIN);
+            sync(&plugins, "custom-openai.ts", CUSTOM_OPENAI_PLUGIN);
+        }
+        Ok(false) => eprintln!("WeiLai: 已停用模型目录模块，保留原有供应商插件"),
+        Err(err) => eprintln!("WeiLai: 无法同步模型目录模块，保留原有供应商插件: {err}"),
+    }
     sync(&plugins, "weilai-team.ts", WEILAI_TEAM_PLUGIN);
     // Prefer the original global entry. If a user's plugin owns that name, install
     // the manager under the project alias and keep using it on subsequent upgrades.

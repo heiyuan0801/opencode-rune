@@ -26,6 +26,7 @@ type StoredProvider = {
 }
 
 type Discovery = {
+  providerName?: string
   state: "ready" | "empty" | "unsupported" | "unauthorized" | "timeout" | "offline" | "invalid" | "changed"
   models: readonly Model.Info[]
   remote: readonly string[]
@@ -412,6 +413,7 @@ async function discoverModels(
 ): Promise<Discovery> {
   const pid = Provider.ID.make(entry.id)
   const discovered = new Map<string, Model.Info>()
+  let providerName: string | undefined
   let fetchError: string | undefined
   let state: Discovery["state"] = "ready"
 
@@ -422,10 +424,11 @@ async function discoverModels(
       if (gemini) headers["x-goog-api-key"] = entry.apiKey.trim()
       else headers.Authorization = "Bearer " + entry.apiKey.trim()
     }
+    const request = AbortSignal.any([signal, AbortSignal.timeout(12_000)])
     const response = await fetch(entry.baseURL + (gemini ? "/models?pageSize=1000" : "/models"), {
       headers,
       redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+      signal: request,
     })
     if (response.status === 401 || response.status === 403) {
       state = "unauthorized"
@@ -446,6 +449,16 @@ async function discoverModels(
             ? payload.models
             : null
       if (!list) throw new SyntaxError("无效的模型列表")
+      // A custom endpoint's key must never be sent to WeiLai.Chat.
+      if (!list.length && entry.protocol === "compatible" && entry.baseURL === "https://weilai.chat/v1" && entry.apiKey.trim()) {
+        const { readCodexCatalog } = await import("../lib/weilai-catalog.ts")
+        const catalog = await readCodexCatalog(pid, entry.apiKey.trim(), request, entry.name)
+        if (catalog.type === "needs_auth") {
+          return { state: "unauthorized", models: [], remote: [], manual: [], stale: [], error: "API Key 无效或无权限" }
+        }
+        providerName = catalog.providerName
+        for (const model of catalog.models) discovered.set(model.id, model)
+      }
       for (const raw of list) {
         // Native Gemini uses a resource name. Compatible proxies may return an
         // OpenAI-style id and a separate, human-readable name.
@@ -505,17 +518,17 @@ async function discoverModels(
   const warning = [fetchError, manual.length ? "手填 " + manual.length + " 个模型未验证，可手动选择后发送" : "",
     stale.length ? "上次目录中 " + stale.length + " 个模型已过期，仅供查看" : ""].filter(Boolean).join("。")
   return {
-    state, models, manual, stale, remote: [...discovered.keys()],
+    state, models, manual, stale, remote: [...discovered.keys()], providerName,
     warning: warning || undefined,
     error: !models.length ? fetchError ?? "未发现可用模型，请填写模型 ID" : undefined,
   }
 }
 
-function makeProviderInfo(entry: StoredProvider): Provider.Info {
+function makeProviderInfo(entry: StoredProvider, name = entry.name): Provider.Info {
   const pid = Provider.ID.make(entry.id)
   return {
     ...Provider.Info.empty(pid),
-    name: entry.name,
+    name,
     package: "@opencode/ai/providers/openai-compatible",
     activation: "enabled",
     integrationID,
@@ -691,7 +704,7 @@ export default usesGlobalCopy() ? Plugin.define({
           if (!override) return m
           return { ...m, limit: { context: override, output: Math.min(m.limit.output, override) } }
         })
-        editor.add({ info: makeProviderInfo(entry), models })
+        editor.add({ info: makeProviderInfo(entry, rt?.providerName), models })
       }
     })
 

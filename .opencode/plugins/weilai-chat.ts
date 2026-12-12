@@ -485,11 +485,13 @@ function packageForPlatform(platform: string) {
     : "@opencode/ai/providers/openai-compatible"
 }
 
-async function readModels(apiKey: string, signal: AbortSignal, platform = "openai") {
+async function readModels(apiKey: string, signal: AbortSignal, group?: Group) {
+  const platform = group?.platform ?? "openai"
+  const request = AbortSignal.any([signal, AbortSignal.timeout(10_000)])
   const response = await fetch(baseURL + "/models", {
     headers: { Authorization: "Bearer " + apiKey, Accept: "application/json" },
     redirect: "error",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    signal: request,
   })
   if (response.status === 401 || response.status === 403) {
     return { type: "needs_auth" } as const
@@ -498,6 +500,10 @@ async function readModels(apiKey: string, signal: AbortSignal, platform = "opena
 
   const payload = (await response.json()) as { data?: GatewayModel[] }
   if (!Array.isArray(payload?.data)) throw new Error("WeiLai.Chat returned an invalid model list")
+  if (!payload.data.length && ["openai", "composite"].includes(platform.toLowerCase())) {
+    const { readCodexCatalog } = await import("../lib/weilai-catalog.ts")
+    return readCodexCatalog(providerID, apiKey, request, group ? undefined : name)
+  }
 
   const models = new Map<string, Model.Info>()
   for (const item of payload.data) {
@@ -513,7 +519,7 @@ async function readModels(apiKey: string, signal: AbortSignal, platform = "opena
       variants: defaultVariants(item.id, platform),
     })
   }
-  return { type: "ready", models: [...models.values()] } as const
+  return { type: "ready", models: [...models.values()], providerName: undefined } as const
 }
 
 type LoginResult = {
@@ -836,7 +842,7 @@ async function groupModels(access: string, signal: AbortSignal) {
       for (const { key } of eligible.get(group.id) ?? []) {
         signal.throwIfAborted()
         if (!key) continue
-        const result = await readModels(key, signal, group.platform).catch((error) => {
+        const result = await readModels(key, signal, group).catch((error) => {
           reason = failureReason(error)
           return undefined
         })
@@ -1582,7 +1588,7 @@ export default usesGlobalCopy() ? Plugin.define({
   id: "rune.provider.weilai-chat",
   async setup(ctx) {
     type Connection = NonNullable<Awaited<ReturnType<typeof ctx.integration.connection.active>>>
-    type Inventory = { connection: Connection; models: readonly Model.Info[] }
+    type Inventory = { connection: Connection; models: readonly Model.Info[]; providerName?: string }
     let inventory: Inventory | undefined
     let groups: readonly GroupModels[] = []
     let groupAuth: Connection | undefined
@@ -1650,7 +1656,8 @@ export default usesGlobalCopy() ? Plugin.define({
 
     await ctx.provider.transform((editor) => {
       if (inventory) {
-        editor.add({ info, models: withCustomLimits(providerID, inventory.models), sourceConnection: inventory.connection })
+        const provider = inventory.providerName ? { ...info, name: inventory.providerName } : info
+        editor.add({ info: provider, models: withCustomLimits(providerID, inventory.models), sourceConnection: inventory.connection })
       } else {
         editor.add({ info, models: [] })
       }
@@ -1836,8 +1843,9 @@ export default usesGlobalCopy() ? Plugin.define({
         const result = await readModels(credential.key.trim(), request)
         if (result.type === "needs_auth") return await current() ? rejected() : refreshResult("changed")
         if (!await setAuthStatus(false) || epoch !== generation || signal.aborted) return refreshResult("changed")
-        const changed = catalog.type !== "live" || JSON.stringify(inventory?.models) !== JSON.stringify(result.models)
-        inventory = { connection: ownerConnection, models: result.models }
+        const changed = catalog.type !== "live" || inventory?.providerName !== result.providerName
+          || JSON.stringify(inventory?.models) !== JSON.stringify(result.models)
+        inventory = { connection: ownerConnection, models: result.models, providerName: result.providerName }
         catalog = { type: "live", owner }
         if (changed) await reload()
         return refreshResult(result.models.length ? "ready" : "empty", result.models.length)
