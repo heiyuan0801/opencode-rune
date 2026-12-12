@@ -59,6 +59,7 @@ impl Feature<App> for BrowserFeature {
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&BROWSER_PROMPTS);
         builder.register_slot(&super::extensions::BROWSER_EXTENSIONS);
+        super::live::register(builder);
         // Page JS dialogs and HTTP auth challenges isolate keys inside the MODAL band so shell
         // shortcuts cannot leak behind them (`prompt-keys.ts`).
         builder.register_overlay(

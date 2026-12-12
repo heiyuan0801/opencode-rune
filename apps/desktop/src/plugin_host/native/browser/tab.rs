@@ -134,7 +134,7 @@ pub(super) fn tab_getter<R>(
     });
 }
 
-pub(super) fn reload_tab(s: &mut App, id: u64, ignore_cache: bool) {
+pub(crate) fn reload_tab(s: &mut App, id: u64, ignore_cache: bool) {
     s.workspace_panes.browser.host.clear_refusal(id);
     s.workspace_panes.browser.proxy_wake_tried.remove(&id);
     if tab_of(s, id).is_some_and(|t| t.residency().is_hibernated()) {
@@ -142,6 +142,7 @@ pub(super) fn reload_tab(s: &mut App, id: u64, ignore_cache: bool) {
         return;
     }
     s.ensure_preview_binding(id);
+    if crate::browser::live::reload(s, id) { return; }
     if ignore_cache {
         s.workspace_panes.browser.host.reload_ignore_cache(id);
     } else {

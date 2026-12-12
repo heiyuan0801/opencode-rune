@@ -49,6 +49,8 @@ mod session_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod tab;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use tab::reload_tab;
+#[cfg(not(target_arch = "wasm32"))]
 mod viewport;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -523,6 +525,7 @@ pub fn version(app: &App) -> u64 {
     host.focused_tab_id().filter(|&id| !super::embeds::is_embed_tab(app, id)).hash(&mut h);
     host.popup_ime_stamp().hash(&mut h);
     browser.overlay.hash_state(&mut h);
+    app.kernel.slots.version(&crate::browser::live::LIVE).hash(&mut h);
     {
         let mut acc = super::UnorderedHash::default();
         for (&id, r) in browser.active_app_reviews.borrow().iter() {

@@ -36,6 +36,7 @@ use rune::{Tx, Waker, time::Instant};
 use serde_json::Value;
 
 pub use self::comes_back::{on_location_shutdown, person_came};
+pub(super) use self::exec::capture::{ImgDecodeGuard, MAX_RAW_SCREENSHOT_B64, screenshot_params};
 pub use self::exec::wake::{is_tab_or_session_busy, on_tab_closed, on_tab_hibernated};
 use self::reconcile::{reconcile_sessions, resolve_server, same_handle, session_running_on};
 pub(crate) use self::reconcile::has_active_rpc_work;

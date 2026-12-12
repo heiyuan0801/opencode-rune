@@ -76,9 +76,14 @@ const workerView = object({
   status: { enum: statuses }, worktree: nullableString, queuedCount: number, lastSummary: nullableString,
   lastReportId: nullableString, updatedAt: number,
   queueState: string, pauseNote: nullableString, taskId: nullableString, receipt: nullableString, queueToken: string,
+  progress: object({
+    currentOrder: number, startedAt: number, nextOrder: number,
+    recent: { type: "array", items: object({ order: number, at: number, outcome: string }, ["order", "at", "outcome"]) },
+  }, ["recent"]),
 }, ["id", "sessionId", "label", "role", "modelKey", "variant", "status", "worktree", "queuedCount", "lastSummary", "lastReportId", "updatedAt"])
 const teamView = object({
   id: string, leadSessionId: string, leadTitle: nullableString, status: { enum: ["active", "ended"] },
+  leadModelKey: string, leadVariant: nullableString,
   createdAt: number, updatedAt: number, workers: { type: "array", items: workerView },
 }, ["id", "leadSessionId", "leadTitle", "status", "createdAt", "updatedAt", "workers"])
 const nullableTeam = { anyOf: [teamView, nullType] } as const
@@ -576,12 +581,33 @@ export default usesGlobalCopy() ? Plugin.define({
         team.workers.some((worker) => worker.sessionId === sessionId))
       return matching.find((team) => team.status === "active") ?? matching[0] ?? null
     }
-    const refreshTitle = async (team: TeamView) => {
+    // Only listTeams gets this read-only projection. Never add task text, binding
+    // details or a second copy of the journal to the team or compatibility export.
+    const forOverview = (worker: TeamWorkerView) => {
+      const state = runtime.get(worker.id)
+      if (!state || state.phase.type === "archived") return worker
+      const run = current(state.phase)
+      const recent = (state.decisions ?? []).filter((entry) => entry.outcome !== "cleared").slice(-8)
+        .map(({ order, at, outcome }) => ({ order, at, outcome }))
+      const progress = {
+        ...(run ? { currentOrder: run.task.order, startedAt: run.started } : {}),
+        ...(state.queue.length ? { nextOrder: state.queue[0].order } : {}),
+        recent,
+      }
+      return { ...worker, progress }
+    }
+    const refreshTitle = async (team: TeamView, overview = false) => {
+      let model: SessionInfo["model"] | undefined
       try {
-        const { title } = await ctx.session.get({ sessionID: team.leadSessionId })
-        team.leadTitle = title ?? null
+        const session = await ctx.session.get({ sessionID: team.leadSessionId })
+        team.leadTitle = session.title ?? null
+        model = session.model
       } catch { /* Keep the last known title when the session is unavailable. */ }
-      return team
+      if (!overview) return team
+      return {
+        ...team, workers: team.workers.map(forOverview),
+        ...(model ? { leadModelKey: model.providerID + ":" + model.id, leadVariant: normalized(model.variant) } : {}),
+      }
     }
     const workerRef = (workerId: string, scope?: TeamView | null): WorkerRef => {
       const matches = (scope === undefined ? sortedTeams(false) : scope ? [scope] : [])
@@ -1376,7 +1402,7 @@ export default usesGlobalCopy() ? Plugin.define({
       listTeams: async (raw) => serial(async () => {
         recover()
         const { includeEnded } = raw as { includeEnded?: boolean }
-        return { teams: await Promise.all(sortedTeams(includeEnded ?? false).map(refreshTitle)) }
+        return { teams: await Promise.all(sortedTeams(includeEnded ?? false).map((team) => refreshTitle(team, true))) }
       }),
       getTeamState: async (raw) => serial(async () => {
         const { sessionId } = raw as { sessionId: string }

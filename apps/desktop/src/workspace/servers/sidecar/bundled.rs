@@ -12,6 +12,9 @@ const WEILAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/we
 const CUSTOM_OPENAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/custom-openai.ts");
 const WEILAI_CATALOG: &str = include_str!("../../../../../../.opencode/lib/weilai-catalog.ts");
 const WEILAI_TEAM_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/weilai-team.ts");
+const WEILAI_WORKSPACE: &str = include_str!("../../../../../../.opencode/plugins/rune.weilai-workspace.ts");
+const WEILAI_CONTEXT: &str = include_str!("../../../../../../.opencode/lib/weilai/context.ts");
+const WEILAI_SNAPSHOTS: &str = include_str!("../../../../../../.opencode/lib/weilai/snapshots.ts");
 const WEILAI_PLUGINS_MANAGER: &str = include_str!("../../../../../../.opencode/plugins/rune.weilai-plugins.ts");
 const ORCHESTRATE_SKILL: &str = include_str!("../../../../../../.opencode/skills/orchestrate/SKILL.md");
 const ORCHESTRATE_BRIEFS: &str = include_str!("../../../../../../.opencode/skills/orchestrate/references/dispatch-briefs.md");
@@ -33,11 +36,15 @@ fn legacy(name: &str, digest: &str) -> bool {
             "4edd17cc78539d2134affe7396a4411ad5b20be9004b921dee9ce171b3ad02a2",
         ],
         "weilai-plugins.ts" | "rune.weilai-plugins.ts" => &[
+            "218956302856a08f9bb40a8e411bcbf82470ba6cf67ccdc75a7828f8a639ffe0",
             "1c54ae1da9a90c95db8a77e0c19c7aeb980d22cc615013fa5975027e6e24ad71",
             "00d2b7a85dafc1331d3c521b9aeb9af1d152f656453e67b59506fdf0ea08ed45",
             "26306af364c52783ca4a2498bf2aa44874c4b0eef3ba8944ca692ad5b7fdec13",
         ],
-        "weilai-team.ts" => &["2034591983b03aae453f03f68bf42cb48e671e14bc30f3b3e66acbee2889fec5"],
+        "weilai-team.ts" => &[
+            "108a0543fb5199bee60352ea30a591f1e47879a5f93f787f27f01db77d74b72f",
+            "2034591983b03aae453f03f68bf42cb48e671e14bc30f3b3e66acbee2889fec5",
+        ],
         "SKILL.md" => &["4fb9eb1978137b392e41294d6fda0772b49c9545574de0a0f0a80a5d10584ebf"],
         "dispatch-briefs.md" => &["a7adc1cb0fa91ffd36d925d2946c7ccb9a6ba25ec137c7e8cc6118a214c54924"],
         _ => &[],
@@ -165,6 +172,19 @@ fn install_all(root: &Path) -> io::Result<()> {
         Err(err) => eprintln!("WeiLai: 无法同步模型目录模块，保留原有供应商插件: {err}"),
     }
     sync(&plugins, "weilai-team.ts", WEILAI_TEAM_PLUGIN);
+    let workspace = directory(root, "lib").and_then(|dir| {
+        let dir = directory(&dir, "weilai")?;
+        for (name, content) in [("context.ts", WEILAI_CONTEXT), ("snapshots.ts", WEILAI_SNAPSHOTS)] {
+            install(&dir, &receipts, name, content)?;
+            if !regular(&dir.join(name))? { return Ok(false); }
+        }
+        Ok(true)
+    });
+    match workspace {
+        Ok(true) => sync(&plugins, "weilai-workspace.ts", WEILAI_WORKSPACE),
+        Ok(false) => eprintln!("WeiLai: 已停用项目助手模块，保留原有项目助手"),
+        Err(err) => eprintln!("WeiLai: 无法同步项目助手模块，保留原有项目助手: {err}"),
+    }
     // Prefer the original global entry. If a user's plugin owns that name, install
     // the manager under the project alias and keep using it on subsequent upgrades.
     let primary = "weilai-plugins.ts";

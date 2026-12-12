@@ -406,7 +406,12 @@ impl FilesHost for App {
 
     fn open_workspace_preview(&mut self, sid: &str, rel_path: &str, tx: &mut Tx) {
         self.show_pane_tab(tx, |s| {
-            s.open_workspace_preview_tab(sid, rel_path, None, true);
+            #[cfg(not(target_arch = "wasm32"))]
+            let pane = (browser_policy::preview::is_html_path(rel_path) && s.session_server_is_local(Some(sid)))
+                .then_some(SessionPane::Side);
+            #[cfg(target_arch = "wasm32")]
+            let pane = None;
+            s.open_workspace_preview_tab(sid, rel_path, pane, true);
         });
     }
 

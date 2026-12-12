@@ -218,7 +218,7 @@ pub(super) fn tail_state<S: TimelineHost>(
 fn working_shown(tail_state: TurnTailState, detail: &crate::detail::Detail, compacting: bool) -> bool {
     let separate_thinking = matches!(tail_state, TurnTailState::Live(LiveActivity::Thinking))
         && detail.placement(crate::detail::Category::Thinking) == crate::detail::Placement::Separate;
-    let hidden_by_compaction = matches!(tail_state, TurnTailState::Live(LiveActivity::Working)) && compacting;
+    let hidden_by_compaction = matches!(tail_state, TurnTailState::Live(LiveActivity::Working | LiveActivity::Progress(_))) && compacting;
     tail_state.status().is_some() && !separate_thinking && !hidden_by_compaction
 }
 

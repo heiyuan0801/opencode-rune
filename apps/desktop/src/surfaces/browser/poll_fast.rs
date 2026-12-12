@@ -103,6 +103,7 @@ pub(crate) struct ResidencyWakeStamp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BrowserVersionStamp {
     core: CoreBrowserStamp,
+    live: (u64, u64),
     status_seq: u64,
     icons_finished: usize,
     icons_sources_gen: usize,
@@ -350,6 +351,7 @@ pub(crate) fn browser_version_stamp(app: &App, github_pr_gen: u64, browser_edito
         | (u8::from(browser_editor_focused) << 1);
     BrowserVersionStamp {
         core: core_stamp(app),
+        live: slot(app, &super::live::LIVE),
         status_seq: browser.host.status_seq(),
         icons_finished: browser.app_icons.finished(),
         icons_sources_gen: browser.app_icons.sources.generation(),

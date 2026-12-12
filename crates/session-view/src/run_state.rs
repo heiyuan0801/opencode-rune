@@ -3,7 +3,7 @@
 //! keeping its own busy, stopped and blocking predicates, so they never disagree. A stopped run
 //! can't show Move to background, and a finished one can't show Working.
 
-use opencode_kit::model::{Message, Part, Retry, ToolStatus, Transcript};
+use opencode_kit::model::{Assistant, Message, Part, Retry, ToolStatus, Transcript};
 
 use crate::TimelineHost;
 use crate::working::Waiting;
@@ -26,6 +26,7 @@ pub enum SessionRunState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LiveActivity {
     Working,
+    Progress(StepActivity),
     /// The host's words while it starts the session ("Creating worktree", Desktop's
     /// `PreparingSession` status line).
     Preparing(&'static str),
@@ -46,20 +47,61 @@ pub enum LiveActivity {
     Retrying,
 }
 
+/// Refine the generic Working state without changing the priority of
+/// approvals, retry, shell and subagent waits in packages/session-ui/src/timeline-next/status.ts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StepActivity {
+    AwaitingModel,
+    Generating,
+    ExecutingTool,
+    WaitingExternal,
+    Processing,
+}
+
+/// The name is borrowed for rendering only. Never retain arguments, results
+/// or an unbounded tool name in the activity state.
+pub fn foreground_tool(step: &Assistant) -> Option<&str> {
+    step.parts.iter().rev().find_map(|p| {
+        let Part::Tool(t) = p else { return None };
+        running(p).map(|_| crate::activity::rules::current_name(t.name.as_str()))
+    })
+}
+
+fn progress(step: &Assistant) -> StepActivity {
+    if let Some(name) = foreground_tool(step) {
+        return match name {
+            "websearch" | "webfetch" | "codesearch" => StepActivity::WaitingExternal,
+            _ => StepActivity::ExecutingTool,
+        };
+    }
+    if step.streamed.is_some() || matches!(step.parts.last(), Some(Part::Tool(_))) {
+        return StepActivity::Processing;
+    }
+    if step.first_token.is_some() || matches!(step.parts.last(), Some(Part::Text { text }) if !text.is_empty()) {
+        return StepActivity::Generating;
+    }
+    StepActivity::AwaitingModel
+}
+
 impl LiveActivity {
-    /// The status line's words (`timeline-next/status.ts`'s `timelineStatus`): Working unless
-    /// the turn thinks or waits on the user, on a shell command or on its subagents. A script and
-    /// a retry read as Working (the retry's countdown stands beside it, `tail::status_row`).
+    /// The turn tail and the composer share the same stage. The existing retry
+    /// note beside the label still supplies the countdown and provider error.
     pub fn words(self) -> &'static str {
         match self {
             LiveActivity::Preparing(words) => words,
+            LiveActivity::Progress(StepActivity::AwaitingModel) => opencode_i18n::t!("rune.session.status.awaitingModel"),
+            LiveActivity::Progress(StepActivity::Generating) => opencode_i18n::t!("rune.session.status.generating"),
+            LiveActivity::Progress(StepActivity::WaitingExternal) => opencode_i18n::t!("rune.session.status.waitingExternal"),
+            LiveActivity::Progress(StepActivity::Processing) => opencode_i18n::t!("rune.session.status.processing"),
+            LiveActivity::Progress(StepActivity::ExecutingTool) | LiveActivity::WaitingScript => opencode_i18n::t!("rune.session.status.executingTool"),
+            LiveActivity::Retrying => opencode_i18n::t!("rune.session.status.retrying"),
             LiveActivity::Thinking => opencode_i18n::t!("ui.sessionTurn.status.thinking"),
             LiveActivity::WaitingUser(Waiting::Approval) => opencode_i18n::t!("session.timeline.status.waitingApproval"),
             LiveActivity::WaitingUser(Waiting::Answer) => opencode_i18n::t!("session.timeline.status.waitingAnswer"),
             LiveActivity::WaitingShell => opencode_i18n::t!("session.timeline.status.waitingShell"),
             LiveActivity::WaitingSubagents { count: 1 } => opencode_i18n::t!("rune.session.status.waitingSubagent"),
             LiveActivity::WaitingSubagents { count: 2.. } => opencode_i18n::t!("rune.session.status.waitingSubagents"),
-            LiveActivity::Working | LiveActivity::WaitingScript | LiveActivity::WaitingSubagents { count: 0 } | LiveActivity::Retrying => {
+            LiveActivity::Working | LiveActivity::WaitingSubagents { count: 0 } => {
                 opencode_i18n::t!("session.timeline.status.working")
             }
         }
@@ -211,7 +253,7 @@ fn activity<S: TimelineHost>(s: &S, session: &str) -> LiveActivity {
     }
     let revert = s.session_revert(session);
     // Rate-limit / provider retries beat Thinking so a reasoning step waiting to retry always
-    // shows its countdown beside Working.
+    // shows its countdown beside the retry label.
     if s.with_transcript(session, |t| open_retry(t, revert).is_some()) == Some(true) {
         return LiveActivity::Retrying;
     }
@@ -229,22 +271,29 @@ fn activity<S: TimelineHost>(s: &S, session: &str) -> LiveActivity {
     // launched with `background: true` returns at once and never holds it.
     let step = s.with_transcript(session, |t| {
         let visible = &t.messages[..t.visible_len(revert)];
-        let Some(Message::Assistant(a)) = visible.iter().rev().find(|m| matches!(m, Message::Assistant(_))) else { return None };
+        // A freshly admitted prompt must not inherit the prior answer's tools or text.
+        let Some(Message::Assistant(a)) = visible.iter().rev().find(|m| !matches!(m, Message::Notice(_))) else { return None };
+        if a.completed.is_some() { return None; }
         // Match `timelineStatus` (`packages/session-ui/src/timeline-next/status.ts:31-38`, `opencode#67350`):
         // report `WaitingShell` if any active tool part is a shell or a running `execute` with an active inner shell.
         if a.parts.iter().any(is_waiting_shell) {
-            return Some((Call::Shell, 0));
+            return Some(LiveActivity::WaitingShell);
         }
-        let last = a.parts.last().and_then(running)?;
-        let subagents = a.parts.iter().filter(|p| matches!(running(p), Some(Call::Subagent))).count();
-        Some((last, subagents))
+        Some(match a.parts.last().and_then(running) {
+            Some(Call::Shell) => LiveActivity::WaitingShell,
+            Some(Call::Script) => LiveActivity::WaitingScript,
+            Some(Call::Subagent) => {
+                let count = a.parts.iter().filter(|p| matches!(running(p), Some(Call::Subagent))).count();
+                LiveActivity::WaitingSubagents { count }
+            }
+            Some(Call::Other) | None => LiveActivity::Progress(progress(a)),
+        })
     }).flatten();
-    match step {
-        Some((Call::Shell, _)) => LiveActivity::WaitingShell,
-        Some((Call::Script, _)) => LiveActivity::WaitingScript,
-        Some((Call::Subagent, count)) => LiveActivity::WaitingSubagents { count },
-        Some((Call::Other, _)) | None => LiveActivity::Working,
-    }
+    step.unwrap_or_else(|| if s.is_session_executing(session) {
+        LiveActivity::Progress(StepActivity::AwaitingModel)
+    } else {
+        LiveActivity::Working
+    })
 }
 
 /// A running call, by what it holds its turn on.

@@ -28,15 +28,19 @@ pub enum Item {
     Commands,
     Context,
     Shell,
+    Workspace,
+    Snapshots,
 }
 
 impl Item {
     fn visible(env_secrets: bool) -> Vec<Item> {
-        if env_secrets {
-            vec![Item::Attach, Item::Secret, Item::Commands, Item::Context, Item::Shell]
-        } else {
-            vec![Item::Attach, Item::Commands, Item::Context, Item::Shell]
-        }
+        // Keep packages/app/src/composer/editor/editor.tsx's original order and
+        // shortcuts. Project actions share the menu without shrinking the editor.
+        let mut items = Vec::with_capacity(7);
+        items.push(Item::Attach);
+        if env_secrets { items.push(Item::Secret); }
+        items.extend([Item::Commands, Item::Context, Item::Shell, Item::Workspace, Item::Snapshots]);
+        items
     }
 
     fn key(self) -> &'static str {
@@ -46,6 +50,8 @@ impl Item {
             Item::Commands => "commands",
             Item::Context => "context",
             Item::Shell => "shell",
+            Item::Workspace => "workspace",
+            Item::Snapshots => "snapshots",
         }
     }
 
@@ -56,13 +62,15 @@ impl Item {
             Item::Commands => t!("ui.promptInput.commands"),
             Item::Context => t!("ui.promptInput.context"),
             Item::Shell => t!("ui.promptInput.shell"),
+            Item::Workspace => "运行模式与项目记忆",
+            Item::Snapshots => "项目快照",
         }
     }
 
     fn keycaps(self) -> Vec<String> {
         match self {
             Item::Attach => crate::keymap::Bind::Attach.keycaps(),
-            Item::Secret => Vec::new(),
+            Item::Secret | Item::Workspace | Item::Snapshots => Vec::new(),
             Item::Commands => vec!["/".into()],
             Item::Context => vec!["@".into()],
             Item::Shell => vec!["!".into()],
@@ -229,6 +237,8 @@ impl App {
             Item::Secret => crate::session::composer::secrets::open_add(self, "", tx),
             Item::Commands => self.open_commands(tx),
             Item::Context => self.open_context(tx),
+            Item::Workspace => crate::dialogs::weilai::workspace::open(self, tx),
+            Item::Snapshots => crate::dialogs::weilai::snapshots::open(self, tx),
             Item::Shell => {
                 tx.animated();
                 self.enter_shell(tx);
@@ -506,10 +516,11 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
         .instant_changes()
         .on_press(|_: &mut App| {});
     for item in Item::visible(crate::session::meta::flags::env_secrets_for_composer(s)) {
-        if item == Item::Commands {
+        if matches!(item, Item::Commands | Item::Workspace) {
             // Edge-to-edge hairline through the menu's 2 pt inset with 4 pt vertical breathing room
             // so a hovered neighbor row does not visually double against a 1 pt bar.
-            menu = menu.child(rune::hairline(p.border_muted).key("add-separator").my(4.0).mx(-2.0));
+            let key = if item == Item::Commands { "add-separator" } else { "add-project-separator" };
+            menu = menu.child(rune::hairline(p.border_muted).key(key).my(4.0).mx(-2.0));
         }
         let active = s.kernel.slots.get(&ADD_MENU).active() == Some(item);
         menu = menu.child(

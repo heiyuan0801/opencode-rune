@@ -5,6 +5,7 @@ use std::cell::Cell;
 use super::sync::{SyncEvent, TeamSync};
 
 use opencode_kernel::{OverlayEntry, OverlayEvent, OverlayKind, Slot};
+use opencode_kit::model::ModelRef;
 use rune::{TextEdit, Tx};
 use serde_json::{Value, json};
 
@@ -89,6 +90,7 @@ pub struct TeamView {
     pub id: String,
     pub lead_session_id: String,
     pub lead_title: String,
+    pub lead_model: Option<Box<ModelRef>>,
     pub status: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -189,6 +191,7 @@ impl CreateModalState {
 
 pub struct TeamStore {
     pub(super) sync: TeamSync,
+    pub(super) bar_fit: super::bar::BarFit,
     pub modal: CreateModalState,
     pub last_poll_s: Cell<f64>,
     pub load_queued_for: std::cell::RefCell<Option<String>>,
@@ -198,6 +201,7 @@ impl Default for TeamStore {
     fn default() -> Self {
         Self {
             sync: TeamSync::Idle,
+            bar_fit: super::bar::BarFit::default(),
             modal: CreateModalState::Closed,
             last_poll_s: Cell::new(0.0),
             load_queued_for: std::cell::RefCell::new(None),
@@ -250,6 +254,13 @@ pub fn parse_team(v: &Value) -> Option<TeamView> {
         id: id.to_owned(),
         lead_session_id: v.get("leadSessionId").and_then(Value::as_str).unwrap_or_default().to_owned(),
         lead_title: v.get("leadTitle").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        lead_model: v["leadModelKey"].as_str().and_then(|key| key.split_once(':')).map(|(provider, id)| {
+            Box::new(ModelRef {
+                provider: provider.to_owned(),
+                id: id.to_owned(),
+                variant: v["leadVariant"].as_str().unwrap_or_default().to_owned(),
+            })
+        }),
         status: v.get("status").and_then(Value::as_str).unwrap_or("active").to_owned(),
         created_at: v.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
         updated_at: v.get("updatedAt").and_then(Value::as_i64).unwrap_or(0),

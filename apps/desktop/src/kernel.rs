@@ -239,6 +239,8 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::attachments::ComposerInputFeature);
     b.with_feature(&crate::connect::ConnectFeature);
     b.with_feature(&crate::weilai_auth::WeiLaiAuthFeature);
+    b.with_feature(&crate::dialogs::weilai::workspace::WeiLaiWorkspaceFeature);
+    b.with_feature(&crate::dialogs::weilai::snapshots::WeiLaiSnapshotsFeature);
     b.with_feature(&crate::custom_provider::CustomProviderFeature);
     b.with_feature(&crate::team::TeamFeature);
     #[cfg(not(target_arch = "wasm32"))]
@@ -660,7 +662,10 @@ struct WorkingStamp {
 }
 
 #[derive(Default)]
-struct WorkingStampCell(std::cell::Cell<Option<WorkingStamp>>);
+struct WorkingStampCell {
+    last: std::cell::Cell<Option<WorkingStamp>>,
+    progress_second: std::cell::Cell<Option<i64>>,
+}
 
 static WORKING_STAMP: opencode_kernel::Slot<WorkingStampCell> = opencode_kernel::Slot::new();
 
@@ -698,7 +703,7 @@ fn working_stamp(s: &App) -> WorkingStamp {
 /// transcript-only SSE deltas inspect only edited session IDs via `TranscriptEdits`.
 fn poll_working(s: &mut App, tx: &mut rune::Tx) -> bool {
     let cur = working_stamp(s);
-    let prev = s.kernel.slots.untracked(&WORKING_STAMP).0.get();
+    let prev = s.kernel.slots.untracked(&WORKING_STAMP).last.get();
     let mode = match prev {
         None => WorkingSyncMode::Full,
         Some(p) if p.liveness != cur.liveness => WorkingSyncMode::Full,
@@ -738,7 +743,24 @@ fn poll_working(s: &mut App, tx: &mut rune::Tx) -> bool {
     };
     let mut stored = cur;
     stored.active.working = rune::Tracked::version(&s.timeline_fx.working);
-    s.kernel.slots.untracked(&WORKING_STAMP).0.set(Some(stored));
+    let stamp = s.kernel.slots.untracked(&WORKING_STAMP);
+    stamp.last.set(Some(stored));
+    // One keyed wake for the visible run, even in reduced-motion mode or
+    // while a provider is silent. No periodic wake for idle/background tabs.
+    const PROGRESS: rune::WakeKey = rune::WakeKey::new(0x776c_7072_6f67_7265);
+    let working = rune::Tracked::untracked(&s.timeline_fx.working);
+    let visible = s.active_session_id().is_some_and(|id| working.since(id).is_some()
+        && s.session_untracked(id).is_none_or(|se| se.parent.is_none()));
+    if visible {
+        let now = *s.now_ms;
+        let second = now.div_euclid(1000);
+        if stamp.progress_second.replace(Some(second)) != Some(second) {
+            let delay = (1001 - now.rem_euclid(1000)) as u64;
+            tx.wake_after_key(PROGRESS, std::time::Duration::from_millis(delay));
+        }
+    } else if stamp.progress_second.take().is_some() {
+        tx.cancel_wake(PROGRESS);
+    }
     if changed && let Some(sid) = s.active_session_id().map(str::to_owned) {
         s.tail_moves(&sid);
     }

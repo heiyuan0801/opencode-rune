@@ -110,6 +110,7 @@ flate2 = "1"
 getrandom = "0.3"
 hex-client = { path = "../../crates/hex-client" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+notify = "8"
 opencode-feature-dictation = { path = "../../features/dictation" }
 opencode-feature-egg = { path = "../../features/egg" }
 opencode-feature-notifications = { path = "../../features/notifications" }

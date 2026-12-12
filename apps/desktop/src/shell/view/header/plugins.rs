@@ -91,6 +91,8 @@ pub(crate) fn version(s: &App) -> u64 {
         rune::Tracked::version(&s.composer_ext.pickers.catalog),
     );
     let mut h = std::hash::DefaultHasher::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    native_enabled(s, "browser").hash(&mut h);
     (
         context_on,
         details_on,
@@ -134,9 +136,13 @@ pub(super) fn header_actions(
     let plugin_els =
         crate::plugin_host::slot_with_orders(s, p, "session.header", &info.id, true, compact);
     // Stable sort: with no plugin slots this keeps `context` (10) before `details` (20).
-    let mut ordered: Vec<(i64, El)> = Vec::with_capacity(plugin_els.len() + 2);
+    let mut ordered: Vec<(i64, El)> = Vec::with_capacity(plugin_els.len() + 3);
     ordered.extend(ctx_el.map(|el| (CONTEXT_ORDER, el)));
     ordered.extend(det_el.map(|el| (DETAILS_ORDER, el)));
+    #[cfg(not(target_arch = "wasm32"))]
+    if !compact && info.parent.is_none() && native_enabled(s, "browser") && s.active_session_id() == Some(info.id.as_str()) {
+        ordered.push((15, crate::browser::live::trigger(p, scoped(scope, "live-preview"))));
+    }
     ordered.extend(plugin_els);
     ordered.sort_by_key(|(order, _)| *order);
     ordered.into_iter().map(|(_, el)| el).collect()

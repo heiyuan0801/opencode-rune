@@ -15,6 +15,7 @@ const builtins = new Map([
   ["weilai-chat.ts", { id: "rune.provider.weilai-chat", rpc: "modelRPC", name: "WeiLai.Chat", description: "账号连接与模型发现", core: true }],
   ["custom-openai.ts", { id: "custom-openai", rpc: "customRPC", name: "自定义 OpenAI 兼容", description: "自定义地址、Key 与模型", core: true }],
   ["weilai-team.ts", { id: "rune.weilai-team", rpc: "teamRPC", name: "多 Worker 协作", description: "多 Worker 协作与回报", core: false }],
+  ["weilai-workspace.ts", { id: "rune.weilai-workspace", rpc: "workspaceRPC", name: "项目助手", description: "技能筛选、项目记忆与快照", core: false }],
   ["weilai-plugins.ts", { id: "rune.weilai-plugins", rpc: "pluginRPC", name: "插件管理", description: "插件安装与启停管理", core: true }],
 ])
 
@@ -30,11 +31,13 @@ const previous: Record<string, string[]> = {
     "4edd17cc78539d2134affe7396a4411ad5b20be9004b921dee9ce171b3ad02a2"
   ],
   "weilai-plugins.ts": [
+    "218956302856a08f9bb40a8e411bcbf82470ba6cf67ccdc75a7828f8a639ffe0",
     "1c54ae1da9a90c95db8a77e0c19c7aeb980d22cc615013fa5975027e6e24ad71",
     "00d2b7a85dafc1331d3c521b9aeb9af1d152f656453e67b59506fdf0ea08ed45",
     "26306af364c52783ca4a2498bf2aa44874c4b0eef3ba8944ca692ad5b7fdec13"
   ],
   "weilai-team.ts": [
+    "108a0543fb5199bee60352ea30a591f1e47879a5f93f787f27f01db77d74b72f",
     "2034591983b03aae453f03f68bf42cb48e671e14bc30f3b3e66acbee2889fec5"
   ]
 }
@@ -95,6 +98,7 @@ function pluginFilename(name: string) {
 
 function bundledName(filename: string) {
   const name = filename.toLowerCase()
+  if (name === "rune.weilai-workspace.ts") return "weilai-workspace.ts"
   return name === "rune.weilai-plugins.ts" ? "weilai-plugins.ts" : name
 }
 

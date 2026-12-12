@@ -138,6 +138,7 @@ pub(super) fn collect(app: &App, now: Instant, has_rune_rewind: bool) -> Breakdo
             push("app.browser.captures", captures);
             push("app.browser.diagnostics", diagnostics);
         }
+        push("app.browser.live_preview", crate::browser::live::estimated_bytes(app));
         let browser = Tracked::untracked(&app.workspace_panes.browser);
         push("app.browser.host", browser_pane_bytes(browser));
         if let Ok(hist) = browser.history.try_borrow()

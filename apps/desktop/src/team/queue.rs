@@ -25,9 +25,10 @@ static SLOT: Slot<State> = Slot::new();
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Details {
     pub phase: String,
+    pub(super) progress: super::activity::Progress,
     note: String,
     task: String,
-    receipt: String,
+    pub(super) receipt: String,
     token: String,
 }
 
@@ -36,6 +37,7 @@ impl Details {
         let field = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
         Self {
             phase: field("queueState"),
+            progress: super::activity::Progress::parse(&v["progress"]),
             note: field("pauseNote"),
             task: field("taskId"),
             receipt: field("receipt"),
@@ -45,6 +47,7 @@ impl Details {
 
     pub(super) fn retained_bytes(&self) -> usize {
         self.phase.capacity() + self.note.capacity() + self.task.capacity() + self.receipt.capacity() + self.token.capacity()
+            + size_of_val(self.progress.recent.as_ref())
     }
 
     pub fn help(&self) -> Option<String> {
@@ -178,7 +181,7 @@ fn transition(s: &mut App, event: Event, tx: &mut Tx) {
 
 pub(super) fn open(s: &mut App, id: &str, stop: bool, tx: &mut Tx) {
     let Some(server) = s.team_server() else { return };
-    let Some(worker) = s.active_teams().into_iter().flat_map(|t| t.workers).find(|w| w.id == id) else { return };
+    let Some(worker) = s.active_teams().iter().flat_map(|t| &t.workers).find(|w| w.id == id).cloned() else { return };
     if worker.queue.token.is_empty() {
         crate::status_toast::say(s, "当前插件不支持保留队列", "请升级协作插件后再操作，未发送中断请求");
     } else if stop {

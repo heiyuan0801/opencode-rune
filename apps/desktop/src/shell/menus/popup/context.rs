@@ -15,6 +15,7 @@ use std::hash::{Hash, Hasher};
 const COPY_SELECTION: &str = "selection-copy";
 const COPY_MESSAGE: &str = "message-copy";
 const QUOTE_SELECTION: &str = "selection-quote";
+const SAVE_MEMORY: &str = "weilai-save-memory";
 const PLUGIN_MSG_PREFIX: &str = "plugin-msg:";
 
 /// Snapshotted message metadata captured when a message menu opens, avoiding per-frame
@@ -164,6 +165,14 @@ pub fn menu(s: &App, at: &MenuAt) -> Option<Menu> {
             .item(Item::new(QUOTE_SELECTION, opencode_i18n::t!("rune.message.quote")).icon(&crate::quote::OUTLINE_QUOTE).enabled(crate::quote::can_quote(s, selected)));
         any = true;
     }
+    // Use the same message-scoped selection as packages/app/src/session/timeline/quote-text.ts.
+    // The menu opens a private, editable draft without sending the selection anywhere.
+    if at.session.as_deref().is_some_and(|sid| s.active_session_id() == Some(sid))
+        && at.image.is_none() && (selected.is_some() || has_copyable_message_text(s, at))
+    {
+        menu = menu.item(Item::new(SAVE_MEMORY, "存为项目记忆…").icon(&ic::PLUS));
+        any = true;
+    }
     let touch_copy = session_view::style::touch_controls()
         && selected.is_none()
         && has_copyable_message_text(s, at);
@@ -255,6 +264,13 @@ pub fn show(s: &mut App, at: MenuAt, anchor: PopupAnchor, drawn: bool, tx: &mut 
             QUOTE_SELECTION => {
                 if let Some(text) = &selected {
                     crate::quote::quote_selected(s, text, tx);
+                }
+            }
+            SAVE_MEMORY => {
+                if let Some(sid) = at.session.as_deref()
+                    && let Some(text) = selected.or_else(|| copyable_message_text(s, &at))
+                {
+                    crate::dialogs::weilai::workspace::from_message(s, sid, &text, tx);
                 }
             }
             _ => {

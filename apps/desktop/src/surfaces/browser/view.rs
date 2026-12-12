@@ -178,6 +178,7 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                 .min_h(0.0)
                 .w_full()
                 .fill(p.bg_base)
+                .children(super::live::toolbar(s, p, tab_id))
                 .children(bars)
                 .child(page_stack)
         }

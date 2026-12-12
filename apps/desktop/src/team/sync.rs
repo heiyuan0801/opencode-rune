@@ -267,8 +267,8 @@ impl App {
         self.dispatch_team_sync(SyncEvent::Reconnect);
     }
 
-    pub(crate) fn active_teams(&self) -> Vec<TeamView> {
-        self.current_team_sync().map(|sync| sync.teams().to_vec()).unwrap_or_default()
+    pub(crate) fn active_teams(&self) -> &[TeamView] {
+        self.current_team_sync().map(TeamSync::teams).unwrap_or_default()
     }
 
     pub(super) fn team_sync_notice(&self) -> Option<&'static str> {
@@ -287,7 +287,7 @@ impl App {
         Some(opencode_kit::model::ModelRef { provider: provider.to_owned(), id: id.to_owned(), variant: worker.variant.clone() })
     }
 
-    pub(crate) fn team_for_session(&self, session_id: &str) -> Option<TeamView> {
-        self.current_team_sync()?.teams().iter().find(|team| team.contains_session(session_id)).cloned()
+    pub(crate) fn team_for_session(&self, session_id: &str) -> Option<&TeamView> {
+        self.active_teams().iter().find(|team| team.contains_session(session_id))
     }
 }

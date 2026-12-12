@@ -26,6 +26,8 @@ mod keys;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod extensions;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod live;
+#[cfg(not(target_arch = "wasm32"))]
 mod openers;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
@@ -739,6 +741,7 @@ mod native {
         }
 
         pub(crate) fn purge_browser_tab_state(&mut self, id: u64) {
+            super::live::close(self, id);
             super::rpc::on_tab_closed(self, id);
             self.workspace_panes.browser.proxy_wake_tried.remove(&id);
             self.forget_tab_marks(id);

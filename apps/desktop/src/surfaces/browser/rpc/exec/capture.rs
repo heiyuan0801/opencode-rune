@@ -26,15 +26,15 @@ use crate::App;
 const MAX_FULLPAGE_EDGE: f64 = 16_384.0;
 const MAX_FULLPAGE_PIXELS: f64 = 16_000_000.0;
 /// Maximum raw base64 characters accepted from `Page.captureScreenshot` before rejecting (16 MiB).
-const MAX_RAW_SCREENSHOT_B64: usize = 16 * 1024 * 1024;
+pub(in crate::surfaces::browser) const MAX_RAW_SCREENSHOT_B64: usize = 16 * 1024 * 1024;
 /// Cap concurrent off-UI screenshot decodes so 16 in-flight commands cannot amplify peak RAM.
 const MAX_CONCURRENT_IMG_DECODES: usize = 2;
 static ACTIVE_IMG_DECODES: AtomicUsize = AtomicUsize::new(0);
 
-struct ImgDecodeGuard;
+pub(in crate::surfaces::browser) struct ImgDecodeGuard;
 
 impl ImgDecodeGuard {
-    fn try_acquire() -> Option<Self> {
+    pub(in crate::surfaces::browser) fn try_acquire() -> Option<Self> {
         let mut cur = ACTIVE_IMG_DECODES.load(Ordering::Relaxed);
         loop {
             if cur >= MAX_CONCURRENT_IMG_DECODES {
@@ -102,7 +102,7 @@ pub(super) enum ScreenshotStage {
     VerifyPost { pending: Vec<(u64, Option<String>)>, bytes: Vec<u8> },
 }
 
-fn screenshot_params(
+pub(in crate::surfaces::browser) fn screenshot_params(
     format: &str,
     quality: Option<u64>,
     clip: Option<Value>,

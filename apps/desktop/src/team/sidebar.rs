@@ -2,10 +2,11 @@
 
 use opencode_feature_settings::SettingsHost as _;
 use opencode_ui::focus::FocusExt;
-use rune::{Color, El, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{El, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_theme_opencode::icons as ic;
 
-use super::state::{TeamView, TeamWorkerView, WorkerStatus};
+use super::activity::Activity;
+use super::state::{TeamView, TeamWorkerView};
 use crate::App;
 use crate::palette::Pal;
 
@@ -15,24 +16,11 @@ const ROW_LABEL: TextStyle = TextStyle::new(12.5, 500.0).lh(16.0);
 const ROW_META: TextStyle = TextStyle::new(11.0, 440.0).lh(14.0);
 const ACTION_BTN: TextStyle = TextStyle::new(11.0, 530.0).lh(14.0);
 
-pub(crate) fn status_color(p: &Pal, status: WorkerStatus) -> Color {
-    match status {
-        WorkerStatus::Busy | WorkerStatus::Stopping | WorkerStatus::Paused => p.warning,
-        WorkerStatus::Idle => p.success,
-        WorkerStatus::Queued => p.info,
-        WorkerStatus::Error | WorkerStatus::Review => p.danger,
-        WorkerStatus::Archived => p.faint,
-    }
-}
-
-pub(crate) fn status_dot(p: &Pal, status: WorkerStatus) -> El {
-    el().size(6.0, 6.0).radius(3.0).fill(status_color(p, status))
+pub(super) fn status_dot(p: &Pal, status: Activity) -> El {
+    el().size(6.0, 6.0).radius(3.0).fill(status.color(p))
 }
 
 pub(crate) fn short_worker_meta(s: &App, w: &TeamWorkerView) -> String {
-    if matches!(w.status, WorkerStatus::Paused | WorkerStatus::Review | WorkerStatus::Stopping) {
-        return w.status.label().to_owned();
-    }
     if !w.role.trim().is_empty() {
         return w.role.trim().to_owned();
     }
@@ -48,7 +36,7 @@ pub(crate) fn short_worker_meta(s: &App, w: &TeamWorkerView) -> String {
 fn lead_row(p: &Pal, team: &TeamView, active_sid: Option<&str>) -> El {
     let selected = active_sid == Some(team.lead_session_id.as_str());
     let title = if team.lead_title.trim().is_empty() {
-        "主控 Lead".to_owned()
+        "主控会话".to_owned()
     } else {
         team.lead_title.trim().to_owned()
     };
@@ -66,7 +54,9 @@ fn lead_row(p: &Pal, team: &TeamView, active_sid: Option<&str>) -> El {
         .key(format!("sidebar-team-lead-{}", team.id))
         .role("button")
         .label(format!("主控: {title}"))
-        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .h(26.0)
         .px(8.0)
         .gap(6.0)
@@ -78,17 +68,24 @@ fn lead_row(p: &Pal, team: &TeamView, active_sid: Option<&str>) -> El {
         .child(text(title).font(ROW_LABEL).color(p.text).grow(1.0).shrink().min_w(0.0).truncate())
         .child(badge);
     r = if selected { r.fill(p.row_active) } else { r.hover(p.hover).press(p.pressed) };
-    r
+    let id = team.id.clone();
+    row().w_full().center_y().gap(4.0).child(r).child(
+        row().key(format!("sidebar-team-overview-{id}")).role("button").label("打开协作概览").help("查看成员、任务进度与最近回报")
+            .h(24.0).px(6.0).center().radius(5.0).focus_inset(p).hover(p.hover).press(p.pressed)
+            .on_press(move |s: &mut App, tx: &mut Tx| super::overview::open(s, &id, tx))
+            .child(text("概览").font(ACTION_BTN).color(p.accent)),
+    )
 }
 
 fn worker_row(s: &App, p: &Pal, w: &TeamWorkerView, active_sid: Option<&str>) -> El {
     let selected = active_sid == Some(w.session_id.as_str());
     let meta = short_worker_meta(s, w);
+    let status = Activity::worker(s, w);
     let sid = w.session_id.clone();
     let mut r = row()
         .key(format!("sidebar-team-worker-{}", w.id))
         .role("button")
-        .label(format!("Worker {} ({})", w.label, w.status.label()))
+        .label(format!("智能体 {}，{}，{}", w.label, meta, status.label()))
         .w_full()
         .h(24.0)
         .pl(18.0)
@@ -98,14 +95,12 @@ fn worker_row(s: &App, p: &Pal, w: &TeamWorkerView, active_sid: Option<&str>) ->
         .radius(5.0)
         .focus_inset(p)
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_session_by_id(&sid, tx))
-        .child(status_dot(p, w.status))
-        .child(text(w.label.clone()).font(ROW_LABEL).color(if selected { p.text } else { p.muted }).shrink().truncate());
-    if let Some(note) = w.queue.help() { r = r.help(note); }
-    if !meta.is_empty() {
-        r = r.child(text(meta).font(ROW_META).color(p.faint).grow(1.0).shrink().min_w(0.0).truncate());
-    } else {
-        r = r.child(spacer());
-    }
+        .child(status_dot(p, status))
+        .child(text(w.label.clone()).font(ROW_LABEL).color(if selected { p.text } else { p.muted }).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(text(status.label()).font(ROW_META).color(status.color(p)));
+    let mut note = format!("{} · {}\n{}", w.label, meta, w.model_key);
+    if let Some(detail) = w.queue.help() { note.push('\n'); note.push_str(&detail); }
+    r = r.help(note);
     if w.queued_count > 0 {
         r = r.child(
             row()
@@ -160,7 +155,7 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
     let add_btn = row()
         .key("sidebar-team-add")
         .role("button")
-        .label("添加 Worker")
+        .label("添加智能体")
         .h(20.0)
         .px(6.0)
         .gap(3.0)
@@ -176,7 +171,7 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
             }
         })
         .child(icon(&ic::PLUS, 11.0).color(p.icon_muted))
-        .child(text("Worker").font(ACTION_BTN).color(p.text));
+        .child(text("添加").font(ACTION_BTN).color(p.text));
 
     let mut header = row()
         .key("sidebar-team-header")
@@ -206,7 +201,7 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
     if let Some(label) = notice {
         tree = tree.child(text(label).key("sidebar-team-status").role("status").font(ROW_META).color(p.warning).wrap());
     }
-    for team in &teams {
+    for team in teams {
         tree = tree.child(lead_row(p, team, active_sid));
         let workers: Vec<El> = team.visible_workers().map(|w| worker_row(s, p, w, active_sid)).collect();
         if !workers.is_empty() {
@@ -237,6 +232,8 @@ pub(crate) fn view(s: &App, p: &Pal) -> Option<El> {
         }
     }
 
+    let tree = opencode_ui::scroller::scroller("sidebar-team-scroll")
+        .build::<App>(p, col().w_full().shrink().min_h(0.0).max_h(184.0), tree);
     Some(
         col()
             .key("sidebar-team-section")
