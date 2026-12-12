@@ -16,9 +16,9 @@ const LABEL: TextStyle = TextStyle::new(12.5, 530.0).lh(17.0);
 fn reference(p: &Pal, st: &State, label: String) -> El {
     let mut bar = row().key("image-reference").w_full().center_y().gap(8.0).px(8.0).py(5.0).radius(9.0).fill(p.layer2);
     if let Some(id) = st.chat.reference.archive()
-        && let Some(CachedImageState::Ready { image, .. }) = st.images.get(id)
+        && let Some(CachedImageState::Ready { preview, .. }) = st.images.get(id)
     {
-        bar = bar.child(el().w(32.0).h(32.0).radius(5.0).clip_rounded(5.0).pixels_fit(image.pixels(), SurfaceFit::Fit));
+        bar = bar.child(el().w(32.0).h(32.0).radius(5.0).clip_rounded(5.0).pixels_fit(preview.image.pixels(), SurfaceFit::Fit));
     } else {
         bar = bar.child(icon(&ICON, 15.0).color(p.icon_muted));
     }

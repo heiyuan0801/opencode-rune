@@ -163,9 +163,12 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     }
     // A narrow window keeps top tabs' titlebar row in every layout, its tabs in a drawer.
     let layout = if narrow { crate::layout_state::TabLayout::Horizontal } else { s.tab_layout() };
-    // A phone's notch, status bar and home indicator (a browser's safe area; zero natively).
+    // A phone's notch, status bar and home indicator (a browser's safe area; zero natively),
+    // plus any overlay soft keyboard inset (both raw logical points before `zoom`).
     let safe = cx.safe_area().map(|inset| inset / zoom);
     session_view::style::set_safe_area(safe);
+    opencode_ui::style::set_keyboard_inset(cx.keyboard_inset() / zoom);
+    opencode_ui::style::set_keyboard_resizes_viewport(cx.keyboard_resizes_viewport());
     set_chrome(cx.chrome_insets(), zoom, cx.env().scale, layout, narrow, s.settings.mobile_titlebar == crate::settings::TitlebarPosition::Bottom, safe[0] > 0.0);
     session_view::style::set_narrow(narrow);
     // Timeline width sets the session column for everything this frame builds.
@@ -429,7 +432,18 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // and keep their content clear of them, as the window's colour does under the status bar.
     // With a sidebar, a side region, a bottom pane, or a window edge slot out, the shell stays inside them.
     let bleed = cfg!(target_arch = "wasm32") && s.sidebar_shown_w() == 0.0 && win_w == 0.0 && dock.is_none() && !bottom.visible && !right.visible;
-    let [_, inset_r, inset_b, inset_l] = if bleed { session_view::style::safe_area() } else { [0.0; 4] };
+    let safe = session_view::style::safe_area();
+    let [_, inset_r, inset_b, inset_l] = if bleed { safe } else { [0.0; 4] };
+    // Its own ground runs under the insets; its controls stay clear of them. While an on-screen
+    // keyboard covers the bottom, collapse home-indicator bleed and lift the shell flush above it.
+    let kb = opencode_ui::style::keyboard_inset();
+    let bar_inset_b = (inset_b - kb).max(0.0);
+    let kb_clear = (kb - (safe[2] - inset_b)).max(0.0);
+    let touch_bar = composer::touch::bar(s, p).map(|bar| {
+        bar.pl(8.0 + inset_l).pr(8.0 + inset_r).min_h(57.0 + bar_inset_b).h(57.0 + bar_inset_b).pb(bar_inset_b)
+    });
+    let panel_bleed_bottom = bleed && s.narrow() && touch_bar.is_none() && !bottom.visible && !chrome().bottom && inset_b > 0.0;
+    let (panel_inset_x, panel_mb, panel_pb) = if panel_bleed_bottom { (0.0, 0.0, bar_inset_b) } else { (inset, 8.0 + chrome().foot(), 0.0) };
     // A layout switch moves the panel, the sidebar and every tab on GLIDE, with the panel on top:
     // the tabs slide under its edges between the titlebar and the sidebar rather than over the
     // page. The titlebar row comes and goes at once, and below the panel while it does.
@@ -480,8 +494,9 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // the side region's flight by layout in Desktop too, on whole device pixels. Under a phone's
     // side insets the frame reaches the screen's edge and the page (`panel`) sits inside them.
     let surface = |frame: El| {
-        let frame = frame.grow(1.0).shrink().min_w(0.0).min_h(0.0).ml(inset).mt(chrome().top()).mr(inset).mb(8.0 + chrome().foot())
-            .radius(10.0).fill(p.bg_base).elevate(p.raised).clip_soft(0.0);
+        let frame = frame.grow(1.0).shrink().min_w(0.0).min_h(0.0).ml(panel_inset_x).mt(chrome().top()).mr(panel_inset_x).mb(panel_mb)
+            .fill(p.bg_base).elevate(p.raised).clip_soft(0.0);
+        let frame = if panel_bleed_bottom { frame.corners([10.0, 10.0, 0.0, 0.0]) } else { frame.radius(10.0) };
         if switching { frame.motion(GLIDE).raise() } else { frame.motion(crate::panels::view::SIDE_SPRING).motion_snaps() }
     };
     let page = scope_draft_exit(s, col()
@@ -511,13 +526,13 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 },
             ),
             Route::Automations => automations_region(s, p, [panel_sz.0, panel_sz.1]),
-            Route::ImageGen => image_gen_region(s, p, [panel_sz.0, panel_sz.1]),
+            Route::ImageGen => crate::image_gen::view::region(s, p, [panel_sz.0, panel_sz.1], shell_region_stamp(p)),
             Route::Session { id, .. } => session_page(s, p, id),
             Route::Draft(_) => draft_region(s, p, panel_sz),
         } })
         .child(crate::dropzone::overlay(s, p, panel_sz)));
-    let panel = if inset_l + inset_r > 0.0 {
-        surface(col().key("panel-frame").pl(inset_l).pr(inset_r)).child(page.grow(1.0).w_full().min_h(0.0))
+    let panel = if inset_l + inset_r + inset_b > 0.0 {
+        surface(col().key("panel-frame").pl(inset_l).pr(inset_r).pb(panel_pb)).child(page.grow(1.0).w_full().min_h(0.0))
     } else {
         surface(page)
     };
@@ -587,9 +602,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     if side_tabs && chrome().sidebar_header() {
         root = root.child(sidebar_toggle(s, p, *s.sidebar_open, w));
     }
-    // Its own ground runs under the insets; its controls stay clear of them.
-    let touch_bar = composer::touch::bar(s, p).map(|bar| bar.pl(8.0 + inset_l).pr(8.0 + inset_r).min_h(57.0 + inset_b).h(57.0 + inset_b).pb(inset_b));
-    let foot_clear = if touch_bar.is_none() { inset_b } else { 0.0 };
+    let foot_clear = if touch_bar.is_none() && !panel_bleed_bottom { inset_b.max(kb_clear) } else { kb_clear };
     // Full-width row hosting `window-main` + optional `window.right` below the pinned titlebar band.
     // `window-main` MUST omit `.w_full()`: in Taffy an explicit `width: 100%` inside a flex row
     // pushes `plugin-window-right` off-screen.
@@ -629,10 +642,11 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     if !cfg!(target_arch = "wasm32") {
         return window;
     }
+    let web_pad = if panel_bleed_bottom { 0.0 } else { 1.0 };
     let web_shell = el().key("web-shell").clip_soft(0.0).child(window);
-    // Inside the safe area, or out under its side and bottom insets to 1 pt from the screen's edge.
-    let web_shell = if inset_l + inset_r + inset_b > 0.0 { web_shell.pin(Some(1.0 - inset_l), Some(1.0), Some(1.0 - inset_r), Some(1.0 - inset_b)) } else { web_shell.w_full().h_full() };
-    let web_root = el().key("web-root").w_full().h_full().padding(1.0).child(web_shell);
+    // Inside the safe area, or out under its side and bottom insets (flush on bleeding edges).
+    let web_shell = if inset_l + inset_r + inset_b > 0.0 { web_shell.pin(Some(web_pad - inset_l), Some(1.0), Some(web_pad - inset_r), Some(web_pad - inset_b)) } else { web_shell.w_full().h_full() };
+    let web_root = el().key("web-root").w_full().h_full().pt(1.0).pr(web_pad).pb(web_pad).pl(web_pad).child(web_shell);
     if p.bg_deep.a < 1.0 { web_root.fill(p.bg_deep) } else { web_root }
 }
 
@@ -743,13 +757,6 @@ fn automations_region(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
     let inputs = (shell_region_stamp(p), [panel_sz[0].to_bits(), panel_sz[1].to_bits()],
         ["automations-list-scroll", "automations-detail-scroll", "auto-failure-output"].map(|k| session_view::scroller::gutter(k) > 0.0));
     rune::region_with("automations-panel", inputs, || crate::automations::view::page(s, p, panel_sz))
-}
-
-/// Top-level `Route::ImageGen` cached region.
-fn image_gen_region(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
-    let inputs = (shell_region_stamp(p), [panel_sz[0].to_bits(), panel_sz[1].to_bits()], crate::image_gen::slot_version(s),
-        ["image-gen-controls-scroll", "image-gen-stage-scroll", "image-gen-models-scroll"].map(|k| session_view::scroller::gutter(k) > 0.0));
-    rune::region_with("image-gen-panel", inputs, || crate::image_gen::view::page(s, p, panel_sz))
 }
 
 /// Inline `Route::Settings` and popped-out Settings window cached region.

@@ -53,19 +53,6 @@ fn shipped(name: &str, bytes: &[u8]) -> bool {
     })
 }
 
-fn config_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    let var = |k: &str| super::lookup_env(Some(env), k).filter(|v| !v.to_string_lossy().trim().is_empty());
-    if let Some(dir) = var("OPENCODE_CONFIG_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(xdg) = var("XDG_CONFIG_HOME") {
-        return Some(PathBuf::from(xdg).join("opencode"));
-    }
-    // node:os.homedir() uses USERPROFILE on Windows, even in a Git Bash shell.
-    let home = if cfg!(windows) { var("USERPROFILE").or_else(|| var("HOME")) } else { var("HOME") }?;
-    Some(PathBuf::from(home).join(".config").join("opencode"))
-}
-
 fn directory(parent: &Path, part: &str) -> io::Result<PathBuf> {
     let path = parent.join(part);
     match fs::create_dir(&path) {
@@ -156,7 +143,7 @@ fn install_all(root: &Path) -> io::Result<()> {
     let plugins = directory(root, "plugins")?;
     let sync = |dir: &Path, name: &str, content: &str| {
         if let Err(err) = install(dir, &receipts, name, content) {
-            eprintln!("WeiLai: {}: {err}", dir.join(name).display());
+            eprintln!("WeiLai: {name}: {err}");
         }
     };
     sync(&plugins, "weilai-chat.ts", WEILAI_PLUGIN);
@@ -169,7 +156,7 @@ fn install_all(root: &Path) -> io::Result<()> {
     let present = |name: &str| plugins.join(name).exists() || plugins.join(format!("{name}.disabled")).exists();
     let (first, second) = if !present(primary) && present(alias) { (alias, primary) } else { (primary, alias) };
     if let Err(err) = install(&plugins, &receipts, first, WEILAI_PLUGINS_MANAGER) {
-        eprintln!("WeiLai: {}: {err}", plugins.join(first).display());
+        eprintln!("WeiLai: {first}: {err}");
         if err.kind() == io::ErrorKind::AlreadyExists {
             sync(&plugins, second, WEILAI_PLUGINS_MANAGER);
         }
@@ -181,9 +168,9 @@ fn install_all(root: &Path) -> io::Result<()> {
 }
 
 pub(super) fn sync(env: &BTreeMap<String, String>) {
-    if let Some(dir) = config_dir(env)
+    if let Some(dir) = super::shell_env::config_dir(env)
         && let Err(err) = install_all(&dir)
     {
-        eprintln!("WeiLai: 无法同步内置插件 {}: {err}", dir.display());
+        eprintln!("WeiLai: 无法同步内置插件: {err}");
     }
 }

@@ -141,8 +141,18 @@ pub(super) fn server_key(s: &App) -> Option<String> {
     s.live_server_ref().map(|srv| format!("{}\0{}", srv.project_scope(), srv.base))
 }
 
-pub(super) fn owns(s: &App, server: &str) -> bool {
-    s.kernel.slots.untracked(&IMAGE_GEN).catalog.server() == Some(server) && server_key(s).as_deref() == Some(server)
+pub(super) fn owns(s: &mut App, server: &str) -> bool {
+    if s.kernel.slots.untracked(&IMAGE_GEN).catalog.server() != Some(server) {
+        return false;
+    }
+    let Some((scope, base)) = server.split_once('\0') else { return false };
+    let Some(srv) = s.live_server_ref().filter(|srv| srv.project_scope() == scope) else { return false };
+    if srv.base == base {
+        return true;
+    }
+    // A sidecar probe can move the same half to another port without a refit.
+    super::recovery::interrupt(s.kernel.slots.get_mut(&IMAGE_GEN));
+    false
 }
 
 /// Keep the gallery, downloads and pending requests on the server that owns them.
@@ -156,7 +166,7 @@ pub(super) fn observe(s: &mut App, _: f64, tx: &mut Tx) -> bool {
         Some(srv) => scope.and_then(|key| key.split_once('\0')) == Some((srv.project_scope(), srv.base.as_str())),
         None => scope == Some(""),
     };
-    if same {
+    if same || super::recovery::waiting_for_server(s) {
         return false;
     }
     refresh(s, tx);
@@ -176,6 +186,11 @@ fn reset_if_changed(st: &mut super::State, server: &str) {
 
 /// Ensures the catalog & history are loaded when entering `Route::ImageGen`.
 pub fn ensure_loaded(s: &mut App, tx: &mut Tx) {
+    let target = crate::servers::runtime::desired(s);
+    if s.checkout.active_untracked() != &target {
+        super::recovery::reload_when_active(s, target);
+        return;
+    }
     let Some(server) = server_key(s) else { return };
     let needs = s.kernel.slots.untracked(&IMAGE_GEN).catalog.needs_refresh_on_open(&server);
     if needs {
@@ -185,6 +200,9 @@ pub fn ensure_loaded(s: &mut App, tx: &mut Tx) {
 
 /// Refreshes available image models and generation history from the backend plugin.
 pub fn refresh(s: &mut App, tx: &mut Tx) {
+    if super::recovery::waiting_for_server(s) {
+        return;
+    }
     let Some(server) = server_key(s) else {
         let st = s.kernel.slots.get_mut(&IMAGE_GEN);
         reset_if_changed(st, "");
@@ -249,6 +267,7 @@ fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>)
                     && st.chat.reference == pending.reference
                     && st.chat.reference.archive() == item.parent.as_deref()
                 {
+                    st.preferred_preview = None;
                     st.selected_id = Some(item.id.clone());
                     st.prompt = rune::TextEdit::new("");
                     st.chat.reference = if item.format_tag() != "GIF" {
@@ -291,6 +310,9 @@ fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>)
             }
             let keep_sel = st.selected_id.as_deref().filter(|id| st.history.iter().any(|item| item.id == *id)).map(str::to_owned);
             st.selected_id = keep_sel;
+            if st.preferred_preview.as_ref().is_some_and(|id| !st.images.contains_key(id)) {
+                st.preferred_preview = None;
+            }
             let mut preload = Vec::with_capacity(PRELOAD_GALLERY_COUNT + 1);
             if let Some(sel) = st.selected_id.clone() {
                 preload.push(sel);
@@ -321,6 +343,13 @@ fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>)
             Vec::new()
         }
     }
+}
+
+/// Give explicit loads priority over automatic gallery preloads, even when a
+/// previous request for the same image is already in flight.
+pub(super) fn load_requested(s: &mut App, id: &str, tx: &mut Tx) {
+    s.kernel.slots.get_mut(&IMAGE_GEN).preferred_preview = Some(id.to_owned());
+    ensure_image_loaded(s, id, tx);
 }
 
 /// Loads encoded image bytes (preferring local `filePath` on native, falling back to `readImage`
@@ -364,8 +393,10 @@ pub fn ensure_image_loaded(s: &mut App, id: &str, tx: &mut Tx) {
             match loaded {
                 Ok((raw_bytes, mime)) => {
                     let bytes: Arc<[u8]> = Arc::from(raw_bytes);
-                    let image = cache.load(bytes.clone());
-                    st.images.insert(id_owned, CachedImageState::Ready { bytes, image, mime, last_used: tick });
+                    // Web copies from the decoded handle. Native lightbox, save and copy use the original bytes.
+                    let max_px = if cfg!(target_arch = "wasm32") { 8192 } else { 1280 };
+                    let preview = Box::new(session_view::images::PreparedImage::preview(&cache, bytes.clone(), &mime, max_px));
+                    st.images.insert(id_owned, CachedImageState::Ready { bytes, preview, mime, last_used: tick });
                     st.evict_image_cache();
                 }
                 Err(err) => {
@@ -453,6 +484,9 @@ pub fn delete_history_item(s: &mut App, id: String, tx: &mut Tx) {
                             st.chat.reference = chat::Reference::None;
                         }
                         st.images.remove(&id);
+                        if st.preferred_preview.as_ref() == Some(&id) {
+                            st.preferred_preview = None;
+                        }
                         if st.selected_id.as_deref() == Some(id.as_str()) {
                             st.selected_id =
                                 st.history.iter().find(|it| Some(&it.thread) == thread.as_ref()).map(|it| it.id.clone());
@@ -533,6 +567,7 @@ pub fn clear_history(s: &mut App, tx: &mut Tx) {
                         st.images.clear();
                         st.images.shrink_to_fit();
                         st.selected_id = None;
+                        st.preferred_preview = None;
                         st.bump();
                         None
                     }

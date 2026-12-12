@@ -24,6 +24,12 @@ fn centered(inner: El) -> El {
     col().w_full().center().child(inner)
 }
 
+pub(crate) fn region(s: &App, p: &Pal, panel_sz: [f32; 2], shell: impl std::hash::Hash) -> El {
+    let gutters = ["image-gen-stage-scroll", "image-gen-models-scroll"].map(|k| session_view::scroller::gutter(k) > 0.0);
+    let inputs = (shell, panel_sz.map(f32::to_bits), super::slot_version(s), gutters);
+    rune::region_with("image-gen-panel", inputs, || page(s, p, panel_sz))
+}
+
 pub fn page(s: &App, p: &Pal, panel_sz: [f32; 2]) -> El {
     let st = s.kernel.slots.get(&IMAGE_GEN);
     let width = if panel_sz[0] > 0.0 { panel_sz[0] } else { 1024.0 };
@@ -333,7 +339,7 @@ fn picture(s: &App, p: &Pal, st: &State, item: &GeneratedImage, width: f32) -> E
     let ready = matches!(st.images.get(&item.id), Some(CachedImageState::Ready { .. }));
     let height = (width * 0.56).clamp(174.0, if item.size == "1536x1024" { 342.0 } else { 418.0 });
     let canvas = match st.images.get(&item.id) {
-        Some(CachedImageState::Ready { image, .. }) => el()
+        Some(CachedImageState::Ready { preview, .. }) => el()
             .key(format!("image-gen-stage-pic-{id}"))
             .role("button")
             .label("全屏查看图片")
@@ -346,7 +352,7 @@ fn picture(s: &App, p: &Pal, st: &State, item: &GeneratedImage, width: f32) -> E
             .fill(p.layer1)
             .border(1.0, if highlight { p.accent.alpha(0.55) } else { p.border_muted })
             .on_press(move |s: &mut App, tx: &mut Tx| actions::open_lightbox(s, &id, tx))
-            .child(el().w_full().h_full().radius(8.0).clip_rounded(8.0).pixels_fit(image.pixels(), SurfaceFit::Fit)),
+            .child(el().w_full().h_full().radius(8.0).clip_rounded(8.0).pixels_fit(preview.image.pixels(), SurfaceFit::Fit)),
         Some(CachedImageState::Loading) => col().w_full().h(height).center().child(Loader::new().size(18.0).build(&k)),
         state => {
             let label = if let Some(CachedImageState::Failed(reason)) = state {
@@ -364,7 +370,7 @@ fn picture(s: &App, p: &Pal, st: &State, item: &GeneratedImage, width: f32) -> E
                 .child(text(label).font(META).color(p.muted).wrap())
                 .child(
                     button("加载图片", ButtonVariant::Neutral)
-                        .on_press(move |s: &mut App, tx: &mut Tx| source::ensure_image_loaded(s, &id, tx))
+                        .on_press(move |s: &mut App, tx: &mut Tx| source::load_requested(s, &id, tx))
                         .build(&k)
                         .key(format!("image-reload-{}", item.id)),
                 )
@@ -493,8 +499,8 @@ fn history_row(p: &Pal, item: &GeneratedImage, st: &State, compact: bool) -> El 
         .focus_inset(p)
         .hover(p.hover)
         .press(p.pressed);
-    if let Some(CachedImageState::Ready { image, .. }) = st.images.get(&item.id) {
-        line = line.child(el().w(42.0).h(42.0).clip_rounded(6.0).pixels_fit(image.pixels(), SurfaceFit::Fit));
+    if let Some(CachedImageState::Ready { preview, .. }) = st.images.get(&item.id) {
+        line = line.child(el().w(42.0).h(42.0).clip_rounded(6.0).pixels_fit(preview.image.pixels(), SurfaceFit::Fit));
     } else {
         line = line.child(el().w(38.0).h(38.0).radius(7.0).center().fill(p.layer2).child(icon(&ICON, 17.0).color(p.icon_muted)));
     }

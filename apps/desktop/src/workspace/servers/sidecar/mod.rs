@@ -20,6 +20,8 @@ mod process;
 mod pty_handoff;
 mod service;
 mod shell_env;
+#[cfg(windows)]
+pub(crate) mod trampoline;
 mod version_notice;
 
 use std::collections::{BTreeMap, HashMap};
@@ -681,11 +683,13 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
 /// BackgroundService.ensure (packages/desktop/src/main/service/background-service.ts:52-156).
 fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBool) -> Result<ConnectedService, String> {
     let (reuse, isolated) = server_flags();
-    let env = shell_env::service_env(isolated);
-    bundled::sync(&env);
+    let mut env = shell_env::service_env(isolated);
     let resolved = cli::resolve(&env, isolated)?;
     let file =
         registration_file(reuse, isolated, Some(&env)).ok_or_else(|| "Could not resolve service registration path".to_owned())?;
+    shell_env::prepare_service_env(&file, &mut env)?;
+    // Install into the configuration directory the service will actually use.
+    bundled::sync(&env);
 
     let bundled_version = if reuse || !resolved.bundled { None } else { resolved.version.clone() };
     let version = match policy {

@@ -5,8 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::OnceLock;
 #[cfg(unix)]
@@ -82,7 +81,7 @@ fn apply_service_overrides(env: &mut BTreeMap<String, String>, isolated: bool) {
     env.insert("OPENCODE_CLIENT".into(), "desktop".into());
 
     if isolated && let Some(data) = crate::dirs::data() {
-        env.insert("XDG_STATE_HOME".into(), data.to_string_lossy().into_owned());
+        set_service_var(env, "XDG_STATE_HOME".into(), data.to_string_lossy().into_owned());
     }
 
     apply_loopback_no_proxy(env);
@@ -130,6 +129,120 @@ fn apply_loopback_no_proxy(env: &mut BTreeMap<String, String>) {
     };
     env.insert("NO_PROXY".into(), joined.clone());
     env.insert("no_proxy".into(), joined);
+}
+
+fn same_key(key: &str, expected: &str) -> bool {
+    key == expected || (cfg!(windows) && key.eq_ignore_ascii_case(expected))
+}
+
+fn set_service_var(env: &mut BTreeMap<String, String>, key: String, value: String) {
+    #[cfg(windows)]
+    env.retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
+    env.insert(key, value);
+}
+
+fn service_path(path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    let cwd = super::process::service_workdir().or_else(|| std::env::current_dir().ok())?;
+    // Resolve C:folder against a service cwd on C: only. Another drive's implicit
+    // working directory is not available here, so never guess a plugin destination.
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        if cwd.components().next() != Some(std::path::Component::Prefix(prefix)) {
+            return None;
+        }
+        return Some(cwd.join(path.strip_prefix(prefix.as_os_str()).ok()?));
+    }
+    Some(cwd.join(path))
+}
+
+/// Match the bundled plugins' trim() and resolve both inherited and saved relative paths
+/// against the service's cwd before opening files or passing the environment to the CLI.
+fn normalize_config_paths(env: &mut BTreeMap<String, String>) -> Result<(), String> {
+    for (key, value) in env {
+        if !same_key(key, "OPENCODE_CONFIG_DIR") && !same_key(key, "XDG_CONFIG_HOME") {
+            continue;
+        }
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_relative() {
+            *value = service_path(Path::new(trimmed))
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .ok_or_else(|| "Could not resolve background service configuration path".to_owned())?;
+        } else if trimmed.len() != value.len() {
+            *value = trimmed.to_owned();
+        }
+    }
+    Ok(())
+}
+
+/// Shared by the CLI configuration reader and bundled plugin installer
+/// (`packages/desktop/src/main/service/service-options.ts:50-52`, `opencode#70010`).
+pub(super) fn config_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let var = |key: &str| super::lookup_env(Some(env), key).filter(|v| !v.is_empty());
+    if let Some(custom) = var("OPENCODE_CONFIG_DIR") {
+        return Some(PathBuf::from(custom));
+    }
+    if let Some(xdg) = var("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("opencode"));
+    }
+    // Preserve WeiLai's USERPROFILE then HOME order in Git Bash before falling back
+    // to Windows' HOMEDRIVE / HOMEPATH for profiles without either variable.
+    let home = if cfg!(windows) { var("USERPROFILE").or_else(|| var("HOME")) } else { var("HOME") };
+    let home = home.map(PathBuf::from).or_else(|| rune::dirs::home_from(var))?;
+    Some(service_path(&home)?.join(".config").join("opencode"))
+}
+
+#[derive(serde::Deserialize)]
+struct SavedServiceConfig {
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+}
+
+/// Reads the environment saved with `opencode service set env` from the CLI's config directory
+/// beside `registration`'s filename (`service.json` or `service-local.json`), keeping Desktop's
+/// original state directory and registration filename
+/// (`packages/desktop/src/main/service/service-options.ts:36-48`, `opencode#70010`).
+fn saved_service_env(
+    registration: &Path,
+    base_env: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    let name = registration.file_name()?;
+    let config_dir = config_dir(base_env)?;
+    let text = std::fs::read_to_string(config_dir.join(name)).ok()?;
+    let mut saved = serde_json::from_str::<SavedServiceConfig>(&text).ok()?.env?;
+    saved.retain(|k, _| !k.is_empty() && !same_key(k, "XDG_STATE_HOME") && !same_key(k, "OPENCODE_DESKTOP_SERVER_CHANNEL"));
+    Some(saved)
+}
+
+/// Merges saved service environment variables into `env` for spawning `opencode serve --service`.
+/// Bun reads startup variables such as `NODE_EXTRA_CA_CERTS` only when the process starts, so
+/// they must be present in the spawn environment
+/// (`packages/desktop/src/main/service/service-options.ts:21-23`).
+pub(super) fn prepare_service_env(
+    registration: &Path,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    normalize_config_paths(env)?;
+    let Some(saved) = saved_service_env(registration, env).filter(|saved| !saved.is_empty()) else {
+        return Ok(());
+    };
+    let state_dir = |vars: &BTreeMap<String, String>| super::service::state_dir_with(|key| super::lookup_env(Some(vars), key));
+    let original_state = state_dir(env);
+    for (k, v) in saved {
+        set_service_var(env, k, v);
+    }
+    // A saved HOME / USERPROFILE can indirectly move the default state directory. Keep the
+    // saved home for tools, but pin the state root only if registration would otherwise move.
+    if let Some(root) = original_state
+        && state_dir(env).as_ref() != Some(&root)
+    {
+        set_service_var(env, "XDG_STATE_HOME".into(), root.to_string_lossy().into_owned());
+    }
+    // Keep loopback bypasses intact if the saved env also overrides NO_PROXY / no_proxy.
+    apply_loopback_no_proxy(env);
+    normalize_config_paths(env)
 }
 
 #[cfg(unix)]

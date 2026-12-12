@@ -115,6 +115,7 @@ fn step(st: &mut State, event: Event) -> Effect {
                         st.history.insert(0, item);
                     }
                     st.history.truncate(st.chat.history_limit.clamp(60, 360));
+                    st.preferred_preview = None;
                     st.selected_id = Some(st.history[0].id.clone());
                     st.chat.reference =
                         if st.history[0].format_tag() != "GIF" && (imported || !st.history[0].model_key.is_empty()) {

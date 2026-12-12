@@ -549,6 +549,7 @@
   "rune.sidecar.exitedWithCode": "服务器进程已退出，退出码为 {{code}}",
   "rune.sidecar.terminatedBySignal": "服务器进程已被信号 {{signal}} 终止",
   "rune.sidecar.terminatedUnexpectedly": "服务器进程意外终止",
+  "rune.sidecar.unsupportedCpuHint": "。如果每次启动都出现此问题，当前处理器可能不支持此版本的 OpenCode。排查方法请参阅 https://opencode.ai/docs/troubleshooting#illegal-instruction-at-startup",
   "rune.sidecar.startTimedOut": "等待后台服务启动超时",
   "rune.sidecar.competing": "另一个 OpenCode 实例可能正在争用本地后台服务。",
   "rune.sidecar.retrying": "正在重试启动本地后台服务（第 {{attempt}} 次尝试）。另一个 OpenCode 实例可能正在替换该服务。"

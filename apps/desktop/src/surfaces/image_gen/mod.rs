@@ -10,15 +10,19 @@ mod actions;
 mod chat;
 mod composer;
 mod controls;
+mod recovery;
 mod request;
 pub mod source;
 pub mod view;
+
+pub(crate) use recovery::on_server_replaced;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use opencode_kernel::{CommandEntry, Feature, KernelBuilder, Slot};
-use rune::{Icon, Image, TextEdit, Tx};
+use rune::{Icon, TextEdit, Tx};
+use session_view::images::PreparedImage;
 
 use crate::{App, Route};
 
@@ -301,7 +305,7 @@ impl GenPhase {
 /// Explicit per-image byte & decoded-pixel load state.
 pub enum CachedImageState {
     Loading,
-    Ready { bytes: Arc<[u8]>, image: Image, mime: String, last_used: u64 },
+    Ready { bytes: Arc<[u8]>, preview: Box<PreparedImage>, mime: String, last_used: u64 },
     Failed(String),
 }
 
@@ -327,6 +331,8 @@ pub struct State {
     pub history: Vec<GeneratedImage>,
     pub storage_dir: Option<String>,
     pub selected_id: Option<String>,
+    // Loading an older turn should not change which image the next edit uses.
+    preferred_preview: Option<String>,
     pub selected_model: Option<String>,
     pub model_picker: ModelPickerState,
     pub model_query: TextEdit,
@@ -351,6 +357,7 @@ impl Default for State {
             history: Vec::new(),
             storage_dir: None,
             selected_id: None,
+            preferred_preview: None,
             selected_model: None,
             model_picker: ModelPickerState::Collapsed,
             model_query: TextEdit::new(""),
@@ -422,25 +429,29 @@ impl State {
         }
     }
 
-    pub(super) fn evict_image_cache(&mut self) {
-        let pinned = self.selected_id.clone();
-        loop {
-            let ready_count = self.images.values().filter(|v| matches!(v, CachedImageState::Ready { .. })).count();
-            let total_bytes: usize = self
-                .images
-                .values()
-                .filter_map(|v| match v {
-                    CachedImageState::Ready { bytes, .. } => Some(bytes.len()),
-                    _ => None,
-                })
-                .sum();
-            if ready_count <= MAX_CACHED_IMAGES && total_bytes <= MAX_CACHED_BYTES {
-                break;
+    fn over_budget(&self) -> bool {
+        let mut count = 0;
+        let mut total = 0usize;
+        for entry in self.images.values() {
+            if let CachedImageState::Ready { bytes, preview, .. } = entry {
+                count += 1;
+                total = total.saturating_add(bytes.len()).saturating_add(preview.weight());
             }
+        }
+        count > MAX_CACHED_IMAGES || (count > 1 && total > MAX_CACHED_BYTES)
+    }
+
+    pub(super) fn evict_image_cache(&mut self) {
+        let pinned = self
+            .preferred_preview
+            .as_deref()
+            .filter(|id| matches!(self.images.get(*id), Some(CachedImageState::Ready { .. })))
+            .or(self.selected_id.as_deref());
+        while self.over_budget() {
             let victim = self
                 .images
                 .iter()
-                .filter(|(k, _)| pinned.as_deref() != Some(k.as_str()))
+                .filter(|(k, _)| pinned != Some(k.as_str()))
                 .filter_map(|(k, v)| match v {
                     CachedImageState::Ready { last_used, .. } => Some((k.clone(), *last_used)),
                     _ => None,
@@ -458,7 +469,7 @@ impl State {
 
 pub(crate) static IMAGE_GEN: Slot<State> = Slot::new();
 
-pub(crate) fn retained_bytes(s: &App) -> usize {
+pub(crate) fn retained_bytes(s: &App, seen: &mut std::collections::HashSet<usize>) -> usize {
     let st = s.kernel.slots.untracked(&IMAGE_GEN);
     let archive = st
         .history
@@ -488,11 +499,16 @@ pub(crate) fn retained_bytes(s: &App) -> usize {
         .sum::<usize>();
     let images = st
         .images
-        .values()
-        .map(|entry| match entry {
-            CachedImageState::Ready { bytes, .. } => bytes.len(),
-            CachedImageState::Failed(message) => message.capacity(),
-            CachedImageState::Loading => 0,
+        .iter()
+        .map(|(key, entry)| {
+            key.capacity() + match entry {
+                CachedImageState::Ready { preview, mime, .. } => {
+                    // Decoded pixels already belong to rune.image.caches.
+                    preview.source_bytes(seen) + size_of::<PreparedImage>() + mime.capacity()
+                }
+                CachedImageState::Failed(message) => message.capacity(),
+                CachedImageState::Loading => 0,
+            }
         })
         .sum::<usize>();
     let models = st
@@ -513,9 +529,20 @@ pub(crate) fn retained_bytes(s: &App) -> usize {
     st.history.capacity() * size_of::<GeneratedImage>()
         + archive
         + images
+        + st.images.capacity() * size_of::<(String, CachedImageState)>()
+        + st.preferred_preview.as_ref().map_or(0, String::capacity)
         + models
         + st.chat.retained_bytes()
         + st.prompt.text.capacity()
+}
+
+/// After async decodes, actual CPU pixel weights may differ from the header estimates.
+pub(crate) fn trim_previews(s: &mut App) {
+    if s.kernel.slots.try_untracked(&IMAGE_GEN).is_some_and(State::over_budget) {
+        let st = s.kernel.slots.get_mut(&IMAGE_GEN);
+        st.evict_image_cache();
+        st.bump();
+    }
 }
 
 pub(crate) fn slot_version(s: &App) -> u64 {

@@ -22,6 +22,7 @@ pub mod machine;
 pub mod platform;
 pub mod policy;
 pub mod protocol;
+mod schedule;
 pub mod service;
 #[cfg(windows)]
 mod windows;
@@ -62,6 +63,10 @@ pub struct UpdaterConfig {
 pub trait UpdaterHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn updater(&self) -> &Updater;
     fn updater_mut(&mut self) -> &mut Updater;
+    /// Whether any window of the host app currently holds OS focus.
+    fn app_focused(&self) -> bool {
+        true
+    }
 }
 
 static CONFIG: OnceLock<UpdaterConfig> = OnceLock::new();
@@ -455,7 +460,7 @@ fn attach_service(s: &mut dyn UpdaterHost) {
             service
         }
         None => {
-            let service = Rc::new(RefCell::new(UpdaterService::start(Box::new(make_platform), build_version(), feed::feed_channel(), waker)));
+            let service = Rc::new(RefCell::new(UpdaterService::start(Box::new(make_platform), build_version(), feed::feed_channel(), build_channel(), waker)));
             SHARED.with(|shared| *shared.borrow_mut() = Some(service.clone()));
             service
         }
@@ -495,8 +500,10 @@ pub enum Polled {
 pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> Polled {
     let Lifecycle::Running { service, seen, progress_seen } = &s.updater().state else { return Polled::Unchanged };
     let (service, seen) = (service.clone(), *seen);
+    let focused = s.app_focused();
     let (quit, relaunch, revision, version) = {
         let mut service = service.borrow_mut();
+        service.set_app_focused(focused);
         service.poll();
         let progressed = progress_seen.replace(service.progress_revision()) != service.progress_revision();
         if service.revision() == seen && !service.quit_pending() {

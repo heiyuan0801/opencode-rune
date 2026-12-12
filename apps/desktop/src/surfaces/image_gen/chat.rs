@@ -316,6 +316,7 @@ pub(super) fn open_thread(s: &mut App, id: Option<&str>, tx: &mut Tx) {
             }
         }
     }
+    st.preferred_preview = None;
     st.selected_id = st
         .chat
         .reference
@@ -349,6 +350,7 @@ pub(super) fn continue_from(s: &mut App, id: &str, tx: &mut Tx) {
         return;
     }
     st.chat.reference = Reference::Archive(id.to_owned());
+    st.preferred_preview = None;
     st.selected_id = Some(id.to_owned());
     st.chat.pane = Pane::Thread;
     st.prompt.focused = true;

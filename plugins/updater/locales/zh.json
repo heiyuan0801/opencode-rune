@@ -18,7 +18,7 @@
   "releaseNotes.title": "发行说明",
   "releaseNotes.description": "更新后显示“新功能”弹窗",
   "autoCheck.title": "自动检查更新",
-  "autoCheck.description": "在 WeiLai 启动时检查，并在运行时每 10 分钟检查一次",
+  "autoCheck.description": "启动 WeiLai 时检查更新，使用期间定期检查",
   "installOnQuit.title": "退出时安装更新",
   "installOnQuit.description": "退出 WeiLai 时自动安装已下载的更新",
   "installOnQuit.pendingMac": "已下载的更新仍会在本次退出时安装；后续更新将不再自动安装。",

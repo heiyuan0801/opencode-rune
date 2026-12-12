@@ -231,7 +231,7 @@ fn resolve_save_bytes(s: &App, item: &GeneratedImage) -> Option<Arc<[u8]>> {
 pub fn save_image(s: &mut App, id: &str, tx: &mut Tx) {
     let Some(item) = s.kernel.slots.untracked(&IMAGE_GEN).history.iter().find(|it| it.id == id).cloned() else { return };
     let Some(bytes) = resolve_save_bytes(s, &item) else {
-        source::ensure_image_loaded(s, &item.id, tx);
+        source::load_requested(s, &item.id, tx);
         let entry =
             crate::status_toast::Entry::new("正在获取图片数据", Some("图片加载完成后请再次点击「保存到本地」".to_owned()), false);
         crate::status_toast::show(s, entry, Some(crate::status_toast::DURATION));
@@ -291,8 +291,8 @@ fn save_file(item: GeneratedImage, bytes: Arc<[u8]>, tx: &mut Tx) {
 pub fn copy_image(s: &mut App, id: &str, tx: &mut Tx) {
     let st = s.kernel.slots.untracked(&IMAGE_GEN);
     let Some(item) = st.history.iter().find(|it| it.id == id) else { return };
-    let Some(CachedImageState::Ready { image, .. }) = st.images.get(&item.id) else { return };
-    tx.copy_image_then(image, |s: &mut App, result, tx| {
+    let Some(CachedImageState::Ready { preview, .. }) = st.images.get(&item.id) else { return };
+    tx.copy_image_then(&preview.image, |s: &mut App, result, tx| {
         match result {
             Ok(()) => crate::status_toast::succeed(s, "已复制到剪贴板", ""),
             Err(err) => crate::status_toast::fail(s, "复制图片失败", err.to_string()),

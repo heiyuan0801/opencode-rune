@@ -355,7 +355,7 @@ impl App {
     /// Reads `dir`'s integrations, providers, and model list again.
     pub(crate) fn sync_catalogs(&mut self, dir: Option<String>) { sync_catalogs(self, dir); }
 
-    /// Drops server-scoped caches (catalogs, slash commands, mentions, terminal shell, flags)
+    /// Drops server-scoped caches and invalidates work tied to the old job receiver
     /// when `key`'s connection is removed or replaced in `servers::runtime::refit`.
     pub(crate) fn forget_server_caches(&mut self, key: &opencode_kit::servers::ServerKey, old_base: &str) {
         self.kernel.slots.get_mut(&CATALOGS).invalidate(key, None);
@@ -363,6 +363,7 @@ impl App {
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).forget_server(key);
         if !old_base.is_empty() { crate::terminal::invalidate_terminal_shell(self, Some(old_base)); }
         crate::session::meta::flags::connection_replaced(self, key);
+        crate::image_gen::on_server_replaced(self, key, old_base);
         #[cfg(not(target_arch = "wasm32"))]
         crate::surfaces::browser::rpc::on_server_replaced(self, key, old_base);
     }
@@ -516,7 +517,24 @@ mod scenes {
         super::preview_step(s, "opencode", Step::Models);
     }
 
+    /// Anthropic and Claude Agent, both still to connect: the list shows one row for the two.
+    fn anthropic_and_claude(s: &mut App) {
+        use opencode_feature_connect::seed_catalogs;
+        use opencode_kit::integration::Integration;
+        let claude = Method { kind: MethodKind::External, id: Some("claude-login".into()), label: Some("Claude Agent".into()), form: vec![] };
+        let integration = |id: &str, name: &str, method| Integration { id: id.into(), name: name.into(), methods: vec![method], ..Default::default() };
+        seed_catalogs(s, vec![integration("anthropic", "Anthropic", api_key_method()), integration("claude-agent", "Claude Agent", claude)], vec![]);
+    }
+
     rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
+        ("connect-list-grouped", |s| {
+            anthropic_and_claude(s);
+            super::open(s, None, false, &mut rune::Tx::default());
+        }),
+        ("connect-group", |s| {
+            anthropic_and_claude(s);
+            super::open(s, Some("anthropic"), false, &mut rune::Tx::default());
+        }),
         ("connect-models", single_models),
         ("connect-models-multi", multi_models),
         ("connect-models-long", long_models),
