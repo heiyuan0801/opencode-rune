@@ -714,7 +714,7 @@ pub fn prompt_delivered_landed(host: &mut dyn QueueHost, sid: &str, id: &str, ha
     if !id.is_empty()
         && let Some(sf) = host.send_failed_mut()
     {
-        send_failed::accept_send(sf, id);
+        send_failed::accept_send(sf, sid, id);
     }
     transfer::reconcile(host, sid);
     if had_inbox || host.queue_ops().contains_key(sid) {
