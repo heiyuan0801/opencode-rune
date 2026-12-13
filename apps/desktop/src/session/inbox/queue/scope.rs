@@ -1,8 +1,5 @@
 //! Queue callbacks run on the originating server even while another one is
 //! visible. A session ID and a queue attempt are only unique on that server.
-use std::collections::HashMap;
-use std::ops::{Deref, DerefMut};
-
 use opencode_kernel::Slot;
 use opencode_kit::servers::ServerKey;
 
@@ -27,7 +24,7 @@ pub(super) fn park_editor(s: &mut App, session: &str) {
     let Some((key, id)) = s.kernel.slots.untracked(&EDITOR) else { return };
     if id != session { return; }
     let key = key.clone();
-    runtime::with_server(s, &key, |s| super::park_edit(s, session));
+    runtime::with_server_no_snap(s, &key, |s| super::park_edit(s, session));
 }
 
 /// When only the server changed, show_draft sees equal session IDs and skips
@@ -38,7 +35,7 @@ pub(super) fn check_editor(s: &mut App) -> bool {
         return false;
     }
     let (key, id) = (key.clone(), id.clone());
-    let detached = runtime::with_server(s, &key, |s| {
+    let detached = runtime::with_server_no_snap(s, &key, |s| {
         let draft = super::edit::detach_editor(s, &id)?;
         Some((origin(s, &id), draft))
     });
@@ -48,38 +45,16 @@ pub(super) fn check_editor(s: &mut App) -> bool {
     true
 }
 
-/// Existing slot readers use the checked-out server, just like session data.
-/// Looking at a new server doesn't allocate a lane until the first mutation.
-#[derive(Default)]
-pub(crate) struct Scoped<T> {
-    servers: HashMap<ServerKey, T>,
-    empty: T,
-}
-
-impl<T> Deref for Scoped<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        self.servers.get(&runtime::current()).unwrap_or(&self.empty)
+pub(super) fn recover_removed(s: &mut App, key: &ServerKey, session: &str, edit: &machine::Edit) {
+    let shown = s.kernel.slots.untracked(&EDITOR).as_ref().is_some_and(|(server, id)| server == key && id == session);
+    let directory = s.tabs.iter().find(|t| t.is(key, session)).map(|t| t.directory.clone()).unwrap_or_default();
+    if shown {
+        *s.kernel.slots.get_mut(&EDITOR) = None;
     }
-}
-
-impl<T: Default> DerefMut for Scoped<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.servers.entry(runtime::current()).or_default()
-    }
-}
-
-impl<'a, T> IntoIterator for &'a Scoped<T>
-where
-    &'a T: IntoIterator,
-{
-    type Item = <&'a T as IntoIterator>::Item;
-    type IntoIter = <&'a T as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.deref().into_iter()
-    }
+    // A parked edit already put its stash back into the parked composer.
+    let mut draft = if shown { edit.stash.clone() } else { machine::Draft::default() };
+    if edit.draft != edit.loaded { draft.append_edit(edit.draft.clone()); }
+    recover(s, QueueOrigin { server: key.clone(), directory }, draft);
 }
 
 pub(super) fn origin(s: &App, session: &str) -> QueueOrigin {

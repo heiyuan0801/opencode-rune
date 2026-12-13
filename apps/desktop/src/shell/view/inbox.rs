@@ -15,7 +15,7 @@ mod menu;
 pub(crate) use self::drafts::draft_ids;
 pub(super) use self::drafts::restore_stamp;
 use self::drafts::draft_card;
-use self::menu::{open_list_menu, open_menu};
+use self::menu::{open_menu, open_working_menu};
 
 // ---------------------------------------------------------------------------------------------
 // Inbox: Desktop's Inbox layout in the sidebar (`shell/titlebar/inbox.tsx`): Drafts, Needs
@@ -37,8 +37,18 @@ const TURN: Spring = Spring::new(0.15, 0.0);
 /// The inbox in the sidebar's list slot. `inset` is the sidebar's start and end padding, which
 /// the Working shelf's hairline bleeds across to the panel's edge.
 pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
-    if s.sidebar_inbox.loading() {
-        // Until the first load settles: Desktop's `Loader`, centred 8 in (`flex justify-center p-2`).
+    // Official `packages/app/src/shell/titlebar/inbox.tsx:538, 731-734` still gates rendering on
+    // its 10-second `inbox.loading()` settle machine. We intentionally drop that 10 s spinner gate
+    // here so loaded sessions, non-empty cached remote rows, and drafts paint immediately while
+    // working roots promote from Working to Needs attention reactively as `/permission` and
+    // `/form` land. Show Desktop's `Loader` (`flex justify-center p-2`) only while initial launch
+    // is still waiting and there is nothing to show yet.
+    if s.live()
+        && crate::launch::waiting(s)
+        && s.sessions.is_empty()
+        && !s.sidebar_inbox.has_other_server_rows()
+        && draft_ids(s).is_empty()
+    {
         return col().key("sidebar-inbox").role("list").label_static(t!("settings.general.row.interfaceMode.inbox")).w_full().grow(1.0).shrink().min_h(0.0).child(
             row().key("inbox-loading").w_full().padding(8.0).justify_center().child(rune_kit::Loader::new().build(&crate::palette::kit(p))),
         );
@@ -92,9 +102,20 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
         .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
             if (s.sidebar_inbox.height - r[3]).abs() > 0.5 { s.sidebar_inbox.height = r[3]; } else { tx.live_only(); }
         })
-        // The list's own menu, opened anywhere outside a card (`InboxSessionList`'s `menu`).
-        .on_secondary_press(|s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_list_menu(s, press, tx))
-        .child(scroller(p, "inbox-scroll", list).grow(1.0))
+        .child(
+            session_view::scroller::scroller("inbox-scroll")
+                .build::<App>(
+                    p,
+                    super::sidebar::rows::bind_top_anchor(
+                        s,
+                        col().w_full().shrink().min_h(0.0),
+                        |a| a.inbox,
+                        |a| &mut a.inbox,
+                    ),
+                    list,
+                )
+                .grow(1.0),
+        )
         .children((ui.working_placement == WorkingPlacement::Shelf && !order.group(Group::Working).is_empty()).then(|| working(s, p, &order, inset)))
 }
 
@@ -274,13 +295,19 @@ fn space_below(items: &[Line], i: usize) -> f32 {
 }
 
 impl Line {
-    /// The list's key for the row: `line-` and its element's, so a key names one element, and
-    /// the list's [`epoch`] when it has one.
+    /// The list's key for the row: `line-` and its group-scoped card key (or element key for
+    /// non-cards), plus the list's [`epoch`] when it has one. Scoping cards by group prevents
+    /// scroll anchoring from chasing a card across section transitions while [`Self::element_key`]
+    /// stays unchanged for DOM identity and focus.
     fn key(&self, order: &Order, drafts: &[String], epoch: &str) -> String {
+        let base = match self {
+            Line::Card { g, at, .. } => format!("{}\0{}", group_id(*g), order.rows[*at].key),
+            _ => self.element_key(order, drafts),
+        };
         if epoch.is_empty() {
-            return format!("line-{}", self.element_key(order, drafts));
+            return format!("line-{base}");
         }
-        format!("line-{}@{epoch}", self.element_key(order, drafts))
+        format!("line-{base}@{epoch}")
     }
 
     fn element_key(&self, order: &Order, drafts: &[String]) -> String {
@@ -379,6 +406,7 @@ fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
     let mut shelf = col()
         .key("inbox-working").role("group").label_static(t!("sidebar.inbox.section.working"))
         .w_full().gap(8.0).pt(7.0)
+        .on_secondary_press(|s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_working_menu(s, press, tx))
         // From 1pt into the sidebar to 1pt short of the panel, past the 8pt gutter (`--sidebar-divider-bleed`).
         .child(el().key("inbox-working-rule").pin(Some(1.0 - inset.0), Some(0.0), Some(1.0 - inset.1 - 8.0), None).h(1.0).fill(p.border_muted))
         .child(working_header(s, p, open));
@@ -400,6 +428,7 @@ fn header(p: &Pal, id: &str, label: &str) -> El {
 /// The Working header, on the shelf or in the list: its label shimmers while it's shut.
 fn working_header(s: &App, p: &Pal, open: bool) -> El {
     toggle_header(s, p, Group::Working, open, !open, App::toggle_inbox_working)
+        .on_secondary_press(|s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_working_menu(s, press, tx))
 }
 
 /// The header of a group that folds (`SectionHeader` with `onToggle`): a toggle whose chevron
@@ -509,7 +538,7 @@ fn card(
             (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
             opencode_i18n::locale().id(),
             session_view::scroller::device_scale().to_bits(),
-            (crate::icons::finish(s), rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons)),
+            (rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons)),
             (key.as_str(), &*info.title, info.directory.as_str(), project_key, server_tag.as_deref()),
             (e.worktree, e.branch, e.status, e.since, age_label.as_deref(), e.waiting(), archived),
             (selected, highlighted, pinned, in_shelf, group, card_epoch, pos_size, shelf_reduced_motion),

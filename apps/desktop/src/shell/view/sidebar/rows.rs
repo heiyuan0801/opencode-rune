@@ -38,64 +38,93 @@ pub(super) struct SessionRow<'a> {
 /// current and faint otherwise, a ring while it works or a status dot while unread or failed;
 /// its menu on a right-click. A press opens it.
 pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
-    let id = r.session.id.clone();
-    let sel_key = r.selection_key.unwrap_or_else(|| format!("project:{}\0{}", r.server.as_str(), id));
+    let SessionRow { server, session, active, open_tab, label, depth, project, selection_key } = r;
+    let id = session.id.as_str();
+    let sel_key = selection_key.unwrap_or_else(|| format!("project:{}\0{id}", server.as_str()));
     let multi_selected = super::selection::is_selected(s, &sel_key);
-    let highlighted = r.active || multi_selected;
-    let mark = match s.tab_status(&id) {
-        Some(crate::TabStatus::Busy) => Some(activity_ring(p).key("ring")),
-        _ if crate::session_menu::preferences::muted(r.server, &id) => Some(super::pins::muted_mark(p)),
-        Some(crate::TabStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
-        Some(crate::TabStatus::Unread) if !r.active => Some(status_dot(p, Dot::Unread, DOT)),
-        Some(crate::TabStatus::Failed) if !r.active => Some(status_dot(p, Dot::Failed, DOT)),
-        _ => None,
+    let status = s.session_row_status(session);
+    let muted = crate::session_menu::preferences::muted(server, id);
+    let show_avatar = !open_tab && project.is_some();
+    let icons_ver = show_avatar.then(|| {
+        let _ = &*s.appearance_state.icons;
+        (rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons))
+    });
+    let project_key = show_avatar
+        .then_some(project)
+        .flatten()
+        .map(|pr| (pr.id.as_str(), pr.name.as_str(), pr.directory.as_str(), pr.icon.source(&pr.id), pr.icon.color.as_str()));
+    let row_ver = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (
+            (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
+            opencode_i18n::locale().id(),
+            session_view::scroller::device_scale().to_bits(),
+            session_view::style::hover_none(),
+            icons_ver,
+            (server.as_str(), id, &*session.title, sel_key.as_str(), label.as_deref(), project_key),
+            (active, multi_selected, open_tab, depth, status, muted),
+        )
+            .hash(&mut h);
+        h.finish()
     };
-    let start = 32.0 + 14.0 * r.depth as f32;
-    let title = crate::tabs::tab_title(&r.session.title);
-    let open = id.clone();
-    let sel_press = sel_key.clone();
-    let sel_ctx = sel_key;
-    let mut row = row()
-        .key(key)
-        .role("button")
-        .label(title.clone())
-        .w_full()
-        .h(28.0)
-        .pl(start)
-        .pr(if mark.is_some() { 4.0 } else { 8.0 })
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .focus_inset(p)
-        .hover(if highlighted { Color::TRANSPARENT } else { p.hover })
-        .on_press(move |s: &mut App, tx: &mut Tx| {
-            if super::selection::handle_press(s, &sel_press, tx) {
+    rune::memo(key.as_str(), row_ver, || {
+        let highlighted = active || multi_selected;
+        let mark = match status {
+            Some(crate::TabStatus::Busy) => Some(activity_ring(p).key("ring")),
+            _ if muted => Some(super::pins::muted_mark(p)),
+            Some(crate::TabStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
+            Some(crate::TabStatus::Unread) if !active => Some(status_dot(p, Dot::Unread, DOT)),
+            Some(crate::TabStatus::Failed) if !active => Some(status_dot(p, Dot::Failed, DOT)),
+            _ => None,
+        };
+        let start = 32.0 + 14.0 * depth as f32;
+        let title = crate::tabs::tab_title(&session.title);
+        let open = id.to_owned();
+        let sel_press = sel_key.clone();
+        let sel_ctx = sel_key;
+        let mut row = row()
+            .key(key.clone())
+            .role("button")
+            .label(title.clone())
+            .w_full()
+            .h(28.0)
+            .pl(start)
+            .pr(if mark.is_some() { 4.0 } else { 8.0 })
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .focus_inset(p)
+            .hover(if highlighted { Color::TRANSPARENT } else { p.hover })
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                if super::selection::handle_press(s, &sel_press, tx) {
+                    return;
+                }
+                s.open(&open, tx);
+            });
+        // Rename from its menu opens the Rename dialog (`project-session-row.tsx:185-197`).
+        let target = Target::on(server, id, Spot::Row);
+        row = row.child(text(title).key("title").font(UI_MED).color(if highlighted { p.text } else { p.faint }).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
+        if let Some(label) = label {
+            row = row.child(text(label).key("server").font(LABEL).color(p.faint).shrink().truncate());
+        }
+        if let Some(m) = mark {
+            row = row.child(el().key("status").size(20.0, 20.0).center().child(m));
+        }
+        if open_tab {
+            row = row.child(el().key("open-tab").label(t!("sidebar.organize.openTab")).pin(Some(8.0), None, None, None).size(16.0, 16.0).center().child(el().size(4.0, 4.0).radius(2.0).fill(p.icon_faint)));
+        } else if let Some(proj) = project {
+            row = row.child(el().key("avatar").pin(Some(8.0), None, None, None).size(16.0, 16.0).center().child(crate::icons::badge(s, p, Some(proj), &proj.name)));
+        }
+        if highlighted {
+            row = row.fill(p.pressed);
+        }
+        row.on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+            if super::selection::handle_context_menu(s, &sel_ctx, press, tx) {
                 return;
             }
-            s.open(&open, tx);
-        });
-    // Rename from its menu opens the Rename dialog (`project-session-row.tsx:185-197`).
-    let target = Target::on(r.server, &id, Spot::Row);
-    row = row.child(text(title).key("title").font(UI_MED).color(if highlighted { p.text } else { p.faint }).grow(1.0).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
-    if let Some(label) = r.label {
-        row = row.child(text(label).key("server").font(LABEL).color(p.faint).shrink().truncate());
-    }
-    if let Some(m) = mark {
-        row = row.child(el().key("status").size(20.0, 20.0).center().child(m));
-    }
-    if r.open_tab {
-        row = row.child(el().key("open-tab").label(t!("sidebar.organize.openTab")).pin(Some(8.0), None, None, None).size(16.0, 16.0).center().child(el().size(4.0, 4.0).radius(2.0).fill(p.icon_faint)));
-    } else if let Some(proj) = r.project {
-        row = row.child(el().key("avatar").pin(Some(8.0), None, None, None).size(16.0, 16.0).center().child(crate::icons::badge(s, p, Some(proj), &proj.name)));
-    }
-    if highlighted {
-        row = row.fill(p.pressed);
-    }
-    row.on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
-        if super::selection::handle_context_menu(s, &sel_ctx, press, tx) {
-            return;
-        }
-        crate::session_menu::open_dialog(s, target.clone(), press, tx);
+            crate::session_menu::open_dialog(s, target.clone(), press, tx);
+        })
     })
 }
 
@@ -218,6 +247,68 @@ pub(super) fn ghost_button(p: &Pal, key: &str, label: &str, small: bool) -> El {
     if small { b.ml(23.0).self_start().h(24.0) } else { b.w_full().h(28.0) }
 }
 
+/// Explicit top-proximity state for a virtualized sidebar scroll viewport.
+///
+/// While [`TopAnchor::PinnedTop`] (`scrollY <= 0.5`), the viewport opts out of scroll anchoring
+/// (`El::no_scroll_anchor`) so inserting rows above the top row keeps `scrollY == 0` instead of
+/// compensating downward. Once scrolled away (`TopAnchor::Free`), Rune's native scroll anchoring
+/// stays active so mutations above the viewport hold the visible row in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TopAnchor {
+    #[default]
+    PinnedTop,
+    Free,
+}
+
+impl TopAnchor {
+    pub(crate) fn step(&mut self, near_top: bool) -> bool {
+        let next = if near_top { Self::PinnedTop } else { Self::Free };
+        if *self == next {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
+    pub(crate) const fn is_pinned_top(self) -> bool {
+        matches!(self, Self::PinnedTop)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SidebarTopAnchors {
+    pub nav_sessions: TopAnchor,
+    pub inbox: TopAnchor,
+    pub recent: TopAnchor,
+}
+
+pub(crate) static SIDEBAR_TOP_ANCHORS: opencode_kernel::Slot<SidebarTopAnchors> =
+    opencode_kernel::Slot::new();
+
+/// Binds `viewport` to its [`TopAnchor`] slot before `Scroller::hidden` / `Scroller::build`:
+/// disables scroll anchoring while `PinnedTop` (`scrollY <= 0.5`) and re-enables it once `Free`,
+/// touching `get_mut` only on `PinnedTop <-> Free` threshold crossings.
+pub(crate) fn bind_top_anchor(
+    s: &App,
+    viewport: El,
+    lens_get: fn(&SidebarTopAnchors) -> TopAnchor,
+    lens_mut: fn(&mut SidebarTopAnchors) -> &mut TopAnchor,
+) -> El {
+    let state = lens_get(s.kernel.slots.get(&SIDEBAR_TOP_ANCHORS));
+    let viewport = viewport.on_near_top_if(0.5, move |s: &mut App, near_top| {
+        if lens_get(s.kernel.slots.untracked(&SIDEBAR_TOP_ANCHORS)).is_pinned_top() == near_top {
+            return false;
+        }
+        lens_mut(s.kernel.slots.get_mut(&SIDEBAR_TOP_ANCHORS)).step(near_top)
+    });
+    if state.is_pinned_top() { viewport.no_scroll_anchor() } else { viewport }
+}
+
+/// Standard scroll viewport for `recent-scroll`, bound to `SidebarTopAnchors::recent`.
+pub(crate) fn recent_viewport(s: &App) -> El {
+    bind_top_anchor(s, col().grow(1.0).shrink().min_h(0.0), |a| a.recent, |a| &mut a.recent)
+}
+
 /// Single-line and two-line heights plus vertical gap for virtualized Recent / Consolidated rows.
 pub(super) const RECENT_ROW_H: f32 = 28.0;
 pub(super) const RECENT_TWO_LINE_H: f32 = 45.0;
@@ -226,15 +317,23 @@ pub(super) const RECENT_ROW_GAP: f32 = 3.0;
 /// One row of a virtualized Recent or Consolidated List section.
 pub(super) enum RecentLine<H> {
     Header { key: String, data: H },
-    Session { id: String, pos: usize, size: usize, shortcut: Option<usize> },
+    Session { vkey: String, id: String, pos: usize, size: usize, shortcut: Option<usize> },
     More,
 }
 
 impl<H> RecentLine<H> {
+    pub(super) fn session(group: Option<&str>, id: String, pos: usize, size: usize, shortcut: Option<usize>) -> Self {
+        let vkey = match group {
+            Some(g) => format!("rg-row-{g}\0{id}"),
+            None => format!("rg-row-{id}"),
+        };
+        Self::Session { vkey, id, pos, size, shortcut }
+    }
+
     pub(super) fn key(&self) -> String {
         match self {
             RecentLine::Header { key, .. } => format!("rg-head-{key}"),
-            RecentLine::Session { id, .. } => format!("rg-row-{id}"),
+            RecentLine::Session { vkey, .. } => vkey.clone(),
             RecentLine::More => "rg-more".to_owned(),
         }
     }
@@ -260,9 +359,9 @@ pub(super) fn recent_lines_version<H>(lines: &[RecentLine<H>]) -> u64 {
                 0u8.hash(&mut h);
                 key.hash(&mut h);
             }
-            RecentLine::Session { id, .. } => {
+            RecentLine::Session { vkey, .. } => {
                 1u8.hash(&mut h);
-                id.hash(&mut h);
+                vkey.hash(&mut h);
             }
             RecentLine::More => 2u8.hash(&mut h),
         }
@@ -272,6 +371,7 @@ pub(super) fn recent_lines_version<H>(lines: &[RecentLine<H>]) -> u64 {
 
 /// Inputs for [`recent_tab_row`]: one virtualized session row in Recent or Consolidated List.
 pub(super) struct RecentTabRow<'a> {
+    pub vkey: &'a str,
     pub info: &'a SessionInfo,
     pub pos: usize,
     pub size: usize,
@@ -363,7 +463,7 @@ pub(super) fn recent_tab_row(
         r = r.child(row().key("status").pin(None, Some((h - 20.0) * 0.5), Some(4.0), None).size(20.0, 20.0).center().a11y_hidden().child(glyph));
     }
     if !editing {
-        let (open_id, hover_id) = (id.clone(), id.clone());
+        let (open_id, hover_id, scroll_vkey) = (id.clone(), id.clone(), row_data.vkey.to_owned());
         let sel_press = row_data.selection_key.clone();
         let sel_ctx = row_data.selection_key;
         r = r
@@ -372,7 +472,18 @@ pub(super) fn recent_tab_row(
                     return;
                 }
                 s.open(&open_id, tx);
-                tx.scroll_into_view_in("recent-scroll", format!("rg-row-{open_id}"));
+                // Opening an unread/attention session under `GroupBy::Status` moves it to `status:read`;
+                // skip the reveal so we neither target a stale key nor yank scroll out of the clicked group.
+                let moved = scroll_vkey
+                    .strip_prefix("rg-row-status:")
+                    .and_then(|rest| rest.split_once('\0'))
+                    .is_some_and(|(pre_status, _)| {
+                        let here = crate::servers::runtime::active(s);
+                        super::recent::recent_status(s, here, &open_id).id() != pre_status
+                    });
+                if !moved {
+                    tx.scroll_into_view_in("recent-scroll", scroll_vkey.clone());
+                }
             })
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
                 tx.live_only();

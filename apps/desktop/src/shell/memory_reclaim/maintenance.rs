@@ -73,8 +73,8 @@
 //!     `HeapSetInformation(NULL, HeapOptimizeResources, ...)` plus gated
 //!     `HeapCompact(GetProcessHeap(), 0)` under a shared 90 s process-wide compaction cooldown
 //!     (coordinated with `App::on_rest`) when user input has been quiet for `>= 2.0 s` and
-//!     either `Maintenance` excess `(anon - live)` `>= 16 MiB` / excess `(private_commit - live)`
-//!     `>= 48 MiB` / live drop `>= 8 MiB` or `Active` sharp live drop `>= 16 MiB` / excess
+//!     either `Maintenance` excess `(anon - live)` `>= 8 MiB` / excess `(private_commit - live)`
+//!     `>= 48 MiB` / live drop `>= 4 MiB` or `Active` sharp live drop `>= 16 MiB` / excess
 //!     `(anon - live)` `> 24 MiB` / excess `(private_commit - live)` `>= 48 MiB`.
 //!
 //! Intentionally kept strictly `full_rest`-only:
@@ -313,10 +313,18 @@ pub(super) fn run_tail_hooks(
     input_waiting: bool,
 ) {
     super::trim::trim_caches_post_sweep(s, mode);
+    crate::panels::trim_panel_root_cache(s, !matches!(mode, SweepMode::Active));
+    if mode.is_rest_or_maintenance() {
+        Tracked::untracked(&s.appearance_state.icons).trim_unused();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::surfaces::browser::rpc::trim_reconcile_scratch(s);
     match mode {
         SweepMode::FullRest => {
             storage_cold_trim::mark_trimmed();
             trim_session_view_tls(s, true);
+            rune_kit::markdown::trim_unused();
+            rune_kit::syntax::trim_unused();
             let _ = crate::plugin_host::runtime::precompile::evict_unused_ready(s, true);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -423,7 +431,10 @@ fn run_quiet_cleanups(s: &mut App) {
 /// single atomic load when no Perf Panel holds an active sampling lease).
 pub(super) fn begin_maintenance_reclaim(mode: SweepMode) {
     if mode == SweepMode::Maintenance {
-        crate::shell::perf::process::note_maintenance_begin(rune::time::now());
+        crate::shell::perf::process::note_maintenance_begin(
+            rune::time::now(),
+            crate::shell::perf::process::MaintenanceReclaimKind::MaintenanceSweep,
+        );
     }
 }
 
@@ -489,14 +500,26 @@ pub(super) fn can_windows_rest_compact() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+pub(super) fn poll_windows_post_boot(s: &App, now: f64, input_waiting: bool) {
+    let launch_ready = matches!(s.checkout.boot, crate::servers::runtime::Boot::Ready);
+    win_optimize::poll_post_boot(launch_ready, windows_input_quiet(s, now, input_waiting));
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn on_windows_view_closed() {
+    win_optimize::on_view_closed();
+}
+
+#[cfg(target_os = "windows")]
 pub(super) fn on_windows_full_rest() {
     win_optimize::on_full_rest();
 }
 
 /// Trims UI-thread `session-view` timeline and tool TLS caches to the active session(s) shown in
-/// this window (and any live sibling windows across all servers) so cold tabs drop out while active
-/// sessions stay 100% warm. When another live window is open, downgrades `full_rest` to bounded
-/// maintenance trimming so shared tool/estimate caches are never cleared under an active sibling.
+/// this window, any live sibling windows across all servers, and (on native desktop) every open
+/// non-draft session tab across active and parked servers so open tabs stay warm across `FullRest`
+/// and 5-minute `Maintenance` sweeps. When another live window is open, downgrades `full_rest` to
+/// bounded maintenance trimming so shared tool/estimate caches are never cleared under an active sibling.
 fn trim_session_view_tls(s: &App, full_rest: bool) {
     let win_id = &Tracked::untracked(&s.window).id;
     if crate::windows::any_other_window_unreported(win_id) {
@@ -506,6 +529,19 @@ fn trim_session_view_tls(s: &App, full_rest: bool) {
     let mut active: Vec<String> = Vec::new();
     if let Route::Session { id, .. } = Tracked::untracked(&s.route) {
         active.push(id.clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // INVARIANT (Desktop open-tab residency): Retain every open non-draft session tab across
+        // both active and parked servers in `session-view` TLS caches (`Projection`, `stamp_cache`,
+        // `group_hash`, `VIEWABLE`) through `FullRest` and 5-minute `Maintenance` sweeps so
+        // returning to any open tab never triggers a cold rebuild. `wasm32` keeps only active and
+        // sibling-shown sessions so mobile Safari continues reclaiming aggressively.
+        for tab in Tracked::untracked(&s.tabs) {
+            if !tab.is_draft() {
+                active.push(tab.id.clone());
+            }
+        }
     }
     active.extend(crate::windows::other_windows_all_shown(win_id));
     active.sort_unstable();

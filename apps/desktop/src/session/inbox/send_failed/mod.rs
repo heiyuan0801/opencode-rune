@@ -138,7 +138,7 @@ impl SendFailedHost for App {
     fn draft_busy(&self) -> bool {
         !self.composer_ext.attach.uploads.is_empty() || self.has_any_draft_blobs()
             || crate::session::composer::secrets::has_open_draft(self)
-            || self.active_session_id().and_then(|id| self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(id))
+            || self.active_session_id().and_then(|id| self.kernel.slots.get(&crate::queue::QUEUE_OPS).for_server(self.checkout.active_untracked()).get(id))
                 .is_some_and(|q| q.editing().is_some())
     }
 
@@ -235,7 +235,7 @@ impl SendFailedHost for App {
     }
 
     fn is_queue_busy(&self, session: &str) -> bool {
-        self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(session).is_some_and(crate::queue::machine::Queue::busy)
+        crate::queue::QueueHost::queue_ops(self).get(session).is_some_and(crate::queue::machine::Queue::busy)
     }
 
     fn on_admitted_first(&mut self, session: &str, id: &str, after: Vec<String>, force: bool) {
@@ -258,6 +258,12 @@ impl App {
     }
 
     pub fn send_failed(&mut self, id: &str, error: &WireError) -> bool {
+        if error.is_auth_or_redirect() {
+            crate::reconnect::call_failed(self, error, &mut Tx::default());
+        }
+        if self.fail_pending_exec(id, error) {
+            return true;
+        }
         send_failed(self, id, error)
     }
 
@@ -282,7 +288,8 @@ impl App {
     }
 
     pub(crate) fn admitted_send(&mut self, session: &str, id: &str) -> bool {
-        admitted_send(self, session, id)
+        let confirmed = self.confirm_pending_exec(id);
+        admitted_send(self, session, id) || confirmed
     }
 
     pub(crate) fn open_outbox(&mut self) {

@@ -177,35 +177,48 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
         return toast_changed;
     }
 
-    let (clock, caches) = (*app.clock, sample_app_caches(app));
-    let deferred_cache_dirty = (displayed && state_visible).then(|| {
-        perf_slot(app).and_then(|slot| {
+    let clock = *app.clock;
+    if displayed && state_visible {
+        let deferred = perf_slot(app).and_then(|slot| {
             panel::try_defer_live_poll(slot, clock, app_changed, tx).then(|| {
-                !slot.state.is_frozen() && slot.cache_baseline != CacheBaseline::Synced(caches)
+                if slot.state.is_frozen()
+                    || (!app_changed && matches!(slot.cache_baseline, CacheBaseline::Synced(_)))
+                {
+                    return None;
+                }
+                let caches = sample_app_caches(app);
+                (slot.cache_baseline != CacheBaseline::Synced(caches)).then_some(caches)
             })
-        })
-    }).flatten();
-    if let Some(cache_dirty) = deferred_cache_dirty {
-        if cache_dirty && let Some(slot) = app.kernel.slots.try_get_mut(&PERF) {
-            slot.flush_cache_delta(caches);
+        });
+        if let Some(dirty_caches) = deferred {
+            if let Some(caches) = dirty_caches
+                && let Some(slot) = app.kernel.slots.try_get_mut_untracked(&PERF)
+            {
+                slot.flush_cache_delta(caches);
+            }
+            return toast_changed;
         }
-        return toast_changed;
     }
     let now = rune::time::now();
     let waker = (displayed && !state_visible).then(|| (*app.waker).clone()).flatten();
     // Skip TLS lookup + handle clone + mutex on live poll ticks; sample only if already frozen.
     let res_snap = pending_frozen_residency(app);
-    let slot = app.kernel.slots.get_or_default(&PERF);
     if !displayed {
+        let slot = app.kernel.slots.get_or_default(&PERF);
         slot.pause_capture(now, clock, res_snap, tx);
         residency::sync_detail(app);
         return true;
     }
-    if !slot.state.is_visible() {
+    let caches = sample_app_caches(app);
+    if !state_visible {
+        let slot = app.kernel.slots.get_or_default(&PERF);
         let opened = slot.open_capture(waker, now, clock, caches, tx);
         residency::sync_detail(app);
         return opened || toast_changed;
     }
+    // Steady-state live poll: mutate without bumping `PERF`'s Tracked cell so isolated
+    // `CommitKind::Retained` splices never dirty reactive epochs or trigger root `view::app()`.
+    let slot = app.kernel.slots.get_or_default_mut_untracked(&PERF);
     process::ingest_outside_lock();
     slot.flush_cache_delta(caches);
     let outcome = process::with_feed(|shared| {
@@ -233,7 +246,7 @@ pub fn poll(app: &mut App, app_changed: bool, tx: &mut Tx) -> bool {
     slot.sync_plugin_live(changed);
     // Late-freeze fill: take the whole pair before `sync_detail` drops the window's pool detail.
     if need_res_after && let Some(snap) = residency::window_snapshot(app) {
-        app.kernel.slots.get_or_default(&PERF).frozen_residency = Some(Box::new(snap));
+        app.kernel.slots.get_or_default_mut_untracked(&PERF).frozen_residency = Some(Box::new(snap));
     }
     residency::sync_detail(app);
     changed || toast_changed

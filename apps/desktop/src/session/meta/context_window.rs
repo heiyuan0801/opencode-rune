@@ -168,6 +168,9 @@ fn first_read(stubs: &[Stub], before: &[usize], first: usize) -> usize {
 pub struct Windows {
     map: FxHashMap<String, FxHashMap<String, Window>>,
     reader: Reader,
+    /// Last verified `(near_top_cell_id, near_top_ver, route_ver)` while `reader` is `Away` or
+    /// `Near`, so steady `poll_context_window` ticks skip `pages.near_top()` (`RefCell::borrow`).
+    last_near_top_ver: std::cell::Cell<Option<(u64, u64, u64)>>,
 }
 
 impl Windows {
@@ -316,11 +319,43 @@ impl App {
 
     /// Each poll: the open session's timeline coming near its top reads Desktop's next page.
     pub(crate) fn poll_context_window(&mut self) -> bool {
-        let (reader, approached) = self.context_windows.reader.step(&self.pages.near_top(), Instant::now());
-        if reader == self.context_windows.reader {
+        let (nt_id, nt_ver) = rune::Tracked::untracked(&self.pages).near_top_version();
+        let near_key = (nt_id, nt_ver, rune::Tracked::version(&self.route));
+        let unchanged = {
+            let cw = rune::Tracked::untracked(&self.context_windows);
+            if !matches!(cw.reader, Reader::Landed { .. }) && cw.last_near_top_ver.get() == Some(near_key) {
+                return false;
+            }
+            let near = rune::Tracked::untracked(&self.pages).near_top();
+            match &cw.reader {
+                Reader::Away if near.is_empty() => {
+                    cw.last_near_top_ver.set(Some(near_key));
+                    true
+                }
+                Reader::Near(id) if id.as_str() == &*near => {
+                    cw.last_near_top_ver.set(Some(near_key));
+                    true
+                }
+                Reader::Landed { at, .. } => near.is_empty() && Instant::now().duration_since(*at) < SETTLE,
+                _ => false,
+            }
+        };
+        if unchanged {
             return false;
         }
+        let near = String::from(&*rune::Tracked::untracked(&self.pages).near_top());
+        let (reader, approached) = rune::Tracked::untracked(&self.context_windows)
+            .reader
+            .step(&near, Instant::now());
+        if reader == rune::Tracked::untracked(&self.context_windows).reader {
+            if !matches!(reader, Reader::Landed { .. }) {
+                rune::Tracked::untracked(&self.context_windows).last_near_top_ver.set(Some(near_key));
+            }
+            return false;
+        }
+        let steady = !matches!(reader, Reader::Landed { .. });
         self.context_windows.reader = reader;
+        self.context_windows.last_near_top_ver.set(steady.then_some(near_key));
         let Reader::Near(id) = &self.context_windows.reader else { return false };
         // Rune paints a short latest page before the history behind it; standing at the top of
         // that is no reader's approach.
@@ -340,6 +375,7 @@ impl App {
     /// A page of Rune's own landed above session `id`'s reader.
     pub(crate) fn context_window_landed(&mut self, id: &str) {
         self.context_windows.reader = Reader::Landed { id: id.to_owned(), at: Instant::now() };
+        self.context_windows.last_near_top_ver.set(None);
     }
 
     /// What Desktop holds of session `id`: none before this window opened it (all of it counts).

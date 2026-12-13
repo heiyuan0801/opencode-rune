@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use opencode_kit::client::Server;
 use opencode_kit::integration::{AttemptStatus, Method, MethodKind, location_query};
-use rune::Tx;
-use rune::machine::Attempt;
+use rune::{Tx, machine::Attempt};
 use serde_json::Value;
 
 use crate::catalog::{self, CatalogRead, SyncAfter};
@@ -132,6 +131,7 @@ pub enum ConnectRequest {
     CredentialRemove {
         account: String,
     },
+    GoOnboarding(Box<crate::go_onboarding::GoRequest>),
 }
 
 /// Boxed payload for [`ConnectReply::DialogResult`].
@@ -190,6 +190,7 @@ pub enum ConnectReply {
         attempt: u32,
         tries: u32,
     },
+    GoOnboarding(Box<crate::go_onboarding::GoReply>),
     None,
 }
 
@@ -303,6 +304,7 @@ pub fn execute_request(srv: &Server, request: ConnectRequest) -> ConnectReply {
             drop(srv.credential_remove(&account));
             ConnectReply::None
         }
+        ConnectRequest::GoOnboarding(req) => crate::go_onboarding::execute_request(srv, *req),
     }
 }
 
@@ -314,10 +316,9 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
             match after {
                 SyncAfter::None => {}
                 SyncAfter::GatewayModels { session, attempt, result } => {
-                    let result = if result == ModelFetchResult::Ready && !ok {
-                        ModelFetchResult::Unavailable
-                    } else {
-                        result
+                    let result = match result {
+                        ModelFetchResult::Ready if !ok => ModelFetchResult::Unavailable,
+                        other => other,
                     };
                     crate::connect_event(host, Event::GatewayModelsFetched { session, attempt, result }, tx);
                 }
@@ -337,6 +338,12 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
                 }
                 SyncAfter::RefreshConnection { dir, provider, session, attempt, tries } => {
                     finish_refresh_connection(host, dir, provider, session, attempt, tries, ok, tx);
+                }
+                SyncAfter::GoOnboardingRefresh { session } => {
+                    crate::go_onboarding::on_refresh_complete(host, session, tx);
+                }
+                SyncAfter::GoOnboardingLateRefresh { generation, scope } => {
+                    crate::go_onboarding::on_late_refresh_complete(host, generation, scope, tx);
                 }
             }
         }
@@ -389,6 +396,7 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
         ConnectReply::RetryConsoleRefresh { dir, provider, session, attempt, tries } => {
             refresh_connection(host, dir, provider, session, attempt, Some(tries));
         }
+        ConnectReply::GoOnboarding(reply) => crate::go_onboarding::apply_reply(host, *reply, tx),
         ConnectReply::None => {}
     }
 }
@@ -500,6 +508,15 @@ fn run_sign_in(host: &mut dyn ConnectHost, session: u32, provider: String, effec
     match effect {
         SignIn::Load { attempt } => spawn_server(host, ConnectRequest::LoadIntegration { session, provider, dir, attempt }),
         SignIn::Start { attempt, method, answer } => {
+            let mut answer = answer;
+            if method.kind == MethodKind::Oauth
+                && let Some(arm_map) = crate::go_onboarding::arm::go_arm_answer(
+                    host.go_onboarding_arm(dir.as_deref()),
+                    &method.form,
+                )
+            {
+                answer.get_or_insert_with(serde_json::Map::new).extend(arm_map);
+            }
             let answer = answer.map(Value::Object);
             let method_id = method.id.unwrap_or_default();
             let kind = method.kind;
@@ -672,7 +689,7 @@ fn key_method() -> Method {
 /// Sets `client_id=opencode-desktop` (and `return_window` when set) on `url`, replacing any
 /// existing `client_id` / `return_window` parameter (such as the sidecar's `client_id=opencode-cli`)
 /// and inserting before any `#fragment`.
-fn append_console_desktop_params(url: &mut String, window_id: &str) {
+pub(crate) fn append_console_desktop_params(url: &mut String, window_id: &str) {
     let (base, frag) = match url.split_once('#') {
         Some((b, f)) => (b, Some(f)),
         None => (url.as_str(), None),

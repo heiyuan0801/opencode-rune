@@ -10,6 +10,8 @@ use opencode_kernel::{
 
 use crate::{App, Route};
 
+mod progress;
+
 impl App {
     pub(crate) fn live_server_ref(&self) -> Option<&opencode_kit::client::Server> {
         match &*self.source {
@@ -185,7 +187,7 @@ impl AppEnv for App {
     fn is_live(&self) -> bool { self.live() }
     fn persists(&self) -> bool { App::persists(self) }
     fn is_headless(&self) -> bool { crate::headless() }
-    fn waker(&self) -> Option<rune::Waker> { (*self.waker).clone() }
+    fn waker(&self) -> Option<rune::Waker> { crate::restore::wrap_persist_waker(self, (*self.waker).clone()) }
     fn active_session_id(&self) -> Option<&str> {
         match &*self.route {
             Route::Session { id, .. } => Some(id.as_str()),
@@ -366,7 +368,7 @@ pub fn build() -> Kernel<App> {
         crate::session_catalog::CATALOG,
         crate::session::meta::flags::FLAGS, crate::session::composer::secrets::COMPOSER_SECRETS,
         crate::shell::view::sidebar::SIDEBAR_LIVE, crate::shell::view::sidebar::recent::HOVERED_HEADER,
-        crate::events::TAIL_CHANGE, crate::events::STREAM_GAPS,
+        crate::events::TAIL_CHANGE,
         crate::speech::SPEECH, crate::crash_notice::CRASH_NOTICE, crate::deep_links::LOOKUPS,
         crate::diag_capture::DIAG_CAPTURE, crate::export_logs::EXPORT_LOGS, crate::install_cli::INSTALL_CLI,
         crate::key_sequence::SEQUENCE, crate::servers::dialog::DIALOG, crate::servers::remove::REMOVE,
@@ -376,12 +378,14 @@ pub fn build() -> Kernel<App> {
         crate::popup::FALLBACK_SEQ, crate::tick::NOW_MINUTE, crate::tick::NOW_SECOND,
         crate::session::pages::HOVER_PREFETCH, crate::view::home::list::HOME_HOVER,
         crate::plugin_host::WINDOW_SLOT_REGIONS, crate::knobs::SAVED_KNOBS,
-        crate::view::splash::SPLASH, crate::view::HEADER_FIT,
+        crate::view::splash::SPLASH, crate::view::HEADER_FIT, crate::shell::chrome::forms::DOCK_FACE_CACHE,
     );
     #[cfg(not(target_arch = "wasm32"))]
     b.register_slot(&crate::servers::sidecar::VERSION_NOTICE);
     #[cfg(not(target_arch = "wasm32"))]
     b.register_slot(&crate::open_story::OPEN_DEMO);
+    #[cfg(not(target_arch = "wasm32"))]
+    b.register_slot(&crate::session::pages::cold_pack::NATIVE_PACK_GATE);
     #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
     b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();
@@ -401,9 +405,12 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::session_viewed::VIEWING);
     b.register_slot(&crate::tabs::navigation_switch::NAV_SWITCH);
     b.register_slot(&crate::view::sidebar::recent_view::RECENT_VIEW);
+    b.register_slot(&crate::view::sidebar::rows::SIDEBAR_TOP_ANCHORS);
+    b.register_slot(&crate::view::home::first_run::GO_FIRST_RUN);
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
     b.register_slot(&crate::shell::perf::PERF);
     b.register_slot(&WORKING_STAMP);
+    b.register_slot(&DOCK_MORPH_STAMP);
     b.register_slot(&crate::keep_awake::KEEP_AWAKE);
     b.add_visibility("perf.visibility", |s, shown, tx| crate::shell::perf::on_visibility(s, shown, tx));
     b.add_close("perf.closing", |s| crate::shell::perf::on_close(s));
@@ -519,26 +526,27 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         .per_server(|s, _, tx| { s.poll_server_jobs(tx); false });
 
     b.schedule(stage::INGEST_STREAM, "tick.stream", crate::tick::poll_stream).per_server(|s, now, tx| {
-        crate::incoming::poll(s, tx);
+        crate::incoming::poll_background(s, tx);
         crate::stop::poll(s, now, tx);
         false
     });
+    // Active server finishes `INGEST_STREAM` in one contiguous `POLL_STREAM` span before parked servers share the remaining frame slice (`POLL_BG_SERVERS`).
+    b.schedule(stage::INGEST_STREAM, "servers.background", |s, _, tx| crate::servers::runtime::poll_background(s, tx))
+        .after("session_viewed.poll");
     // Known: `tick.submit` commits staged reverts and mutates `composer`/`inboxes`/`transcripts`/`route`.
-    b.schedule(stage::INGEST_STREAM, "tick.submit", |s, _, tx| crate::tick::poll_submit(s, tx)).after("history.jump");
+    b.schedule(stage::INGEST_STREAM, "tick.submit", |s, _, tx| crate::tick::poll_submit(s, tx))
+        .after("history.jump")
+        .per_server(|s, _, tx| {
+            s.queue_timers_parked(tx);
+            false
+        });
     // Known: reads the idle marks `tick.stream` brings and the `route` `tick.submit` may change.
     b.schedule(stage::INGEST_STREAM, "session_viewed.poll", |s, _, tx| crate::session_viewed::poll(s, tx))
         .after_all(&["tick.stream", "tick.submit"])
         .per_server(|s, _, tx| { crate::session_viewed::poll_retries(s, tx); false });
 
     // ── Phase 2: Derive ──────────────────────────────────────────────────────────────────────────
-    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx));
-    b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
-        session_view::dock::permission::sync(s);
-        if s.dock_face_changed_since_stream() {
-            s.morph(tx);
-        }
-        false
-    });
+    b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| poll_dock_morph(s, tx));
     // Known: `subagents.shells::followed` reads `expanded` before `disclosure.poll` drops closed folds.
     b.schedule(stage::DERIVE_TIMELINE, "disclosure.poll", crate::disclosure::poll).after("subagents.shells");
     // Known: `projection.rs` reads `expanded` updated by `disclosure.poll`.
@@ -550,12 +558,18 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
             && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned)
         {
             s.tail_moves(&sid);
-            if session_view::TimelineHost::smooth_timeline(s) {
+            if session_view::TimelineHost::smooth_timeline(s)
+                && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
+            {
                 tx.animated();
             }
         }
+        crate::tick::record_line_reveal_poll_stamp(s, tx);
         outcome.changed()
     });
+    // Known: reads `line_hold` drained by `line_reveal.poll` so final drip steps enter `Handoff::Settling` immediately.
+    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx))
+        .after("line_reveal.poll");
     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);
     b.schedule(stage::DERIVE_TIMELINE, "timeline.images", |s, now, tx| session_view::images::poll(s, now, tx));
@@ -609,31 +623,8 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     // ── Phase 4: Persist ─────────────────────────────────────────────────────────────────────────
     // Known: `restore.persist` runs `hydrate_restore` mutating `tabs`/`route`/`window` before
     // window, taskbar, and jump-list persistence.
-    b.schedule(stage::PERSIST_FLUSH, "windows.persist", |s, now, tx| {
-        if !s.persists() {
-            return false;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            crate::windows::reopen::poll(s);
-            crate::windows::reopen::poll_asked(s);
-        }
-        if s.kernel.slots.untracked(&crate::prompt_history::PROMPTS).needs_hydrate() {
-            s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
-        }
-        crate::knobs::persist(s);
-        s.poll_window(now, tx);
-        s.poll_taskbar();
-        crate::jump_list::poll(s);
-        // A window with its own id saves its frame itself (`windows`), as AppKit's one autosave
-        // name can't tell windows apart.
-        #[cfg(not(target_arch = "wasm32"))]
-        if !*s.kernel.slots.untracked(&crate::app::FRAMED) && s.window.id.is_empty() {
-            *s.kernel.slots.get_mut(&crate::app::FRAMED) = rune_mac::remember_frame("OpenCodeRuneMain");
-        }
-        false
-    })
-    .after("restore.persist");
+    b.schedule(stage::PERSIST_FLUSH, "windows.persist", crate::windows::persist_poll::poll)
+        .after("restore.persist");
     b.schedule(stage::PERSIST_FLUSH, "tab_hibernate.poll", crate::shell::tab_hibernate::poll)
         .after("windows.persist");
     b.schedule(stage::PERSIST_FLUSH, "keep_awake.poll", |s, _, _| crate::keep_awake::poll(s))
@@ -699,10 +690,65 @@ fn working_stamp(s: &App) -> WorkingStamp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DockMorphStamp {
+    route: u64,
+    pending: (u64, u64),
+    requests: (u64, u64),
+    permission_sent: (u64, u64),
+    composer_secrets: (u64, u64),
+    settings: u64,
+    dock: (u64, u64),
+    source: (u64, u64),
+}
+
+#[derive(Default)]
+struct DockMorphStampCell(std::cell::Cell<Option<DockMorphStamp>>);
+
+static DOCK_MORPH_STAMP: opencode_kernel::Slot<DockMorphStampCell> = opencode_kernel::Slot::new();
+
+fn dock_morph_stamp(s: &App) -> DockMorphStamp {
+    use rune::Tracked;
+    let sl = &s.kernel.slots;
+    DockMorphStamp {
+        route: Tracked::version(&s.route),
+        pending: cell_tv(&s.pending),
+        requests: cell_tv(&s.requests),
+        permission_sent: (sl.cell_id(&crate::permission::PERMISSION_SENT), sl.version(&crate::permission::PERMISSION_SENT)),
+        composer_secrets: (sl.cell_id(&crate::session::composer::secrets::COMPOSER_SECRETS), sl.version(&crate::session::composer::secrets::COMPOSER_SECRETS)),
+        settings: Tracked::version(&s.settings),
+        dock: (sl.cell_id(&crate::question::QUESTION), sl.version(&crate::question::QUESTION)),
+        source: cell_tv(&s.source),
+    }
+}
+
+/// Stamp-gates `permission::sync` + `dock_face_changed_since_stream` when `pending` is empty
+/// so steady frames skip redundant `dock_face_str()` evaluations while non-empty pending queues
+/// always reconcile `auto_accepts()` eligibility.
+fn poll_dock_morph(s: &mut App, tx: &mut rune::Tx) -> bool {
+    if rune::Tracked::untracked(&s.pending).is_empty() {
+        let cur = dock_morph_stamp(s);
+        if s.kernel.slots.untracked(&DOCK_MORPH_STAMP).0.get() == Some(cur) {
+            return false;
+        }
+    }
+    session_view::dock::permission::sync(s);
+    if s.dock_face_changed_since_stream() {
+        s.morph(tx);
+    }
+    let next = rune::Tracked::untracked(&s.pending).is_empty().then(|| dock_morph_stamp(s));
+    s.kernel.slots.untracked(&DOCK_MORPH_STAMP).0.set(next);
+    false
+}
+
 /// Stamp-gates `working::sync` so steady/animation/drip frames skip tracked-session scans and
 /// transcript-only SSE deltas inspect only edited session IDs via `TranscriptEdits`.
 fn poll_working(s: &mut App, tx: &mut rune::Tx) -> bool {
     let cur = working_stamp(s);
+    rune::Tracked::untracked(&s.timeline_fx.working).sync_knobs_version(
+        cell_tv(&s.diag.knobs),
+        rune::Tracked::untracked(&s.diag.knobs).as_ref(),
+    );
     let prev = s.kernel.slots.untracked(&WORKING_STAMP).last.get();
     let mode = match prev {
         None => WorkingSyncMode::Full,
@@ -745,22 +791,7 @@ fn poll_working(s: &mut App, tx: &mut rune::Tx) -> bool {
     stored.active.working = rune::Tracked::version(&s.timeline_fx.working);
     let stamp = s.kernel.slots.untracked(&WORKING_STAMP);
     stamp.last.set(Some(stored));
-    // One keyed wake for the visible run, even in reduced-motion mode or
-    // while a provider is silent. No periodic wake for idle/background tabs.
-    const PROGRESS: rune::WakeKey = rune::WakeKey::new(0x776c_7072_6f67_7265);
-    let working = rune::Tracked::untracked(&s.timeline_fx.working);
-    let visible = s.active_session_id().is_some_and(|id| working.since(id).is_some()
-        && s.session_untracked(id).is_none_or(|se| se.parent.is_none()));
-    if visible {
-        let now = *s.now_ms;
-        let second = now.div_euclid(1000);
-        if stamp.progress_second.replace(Some(second)) != Some(second) {
-            let delay = (1001 - now.rem_euclid(1000)) as u64;
-            tx.wake_after_key(PROGRESS, std::time::Duration::from_millis(delay));
-        }
-    } else if stamp.progress_second.take().is_some() {
-        tx.cancel_wake(PROGRESS);
-    }
+    progress::poll(s, tx, &stamp.progress_second);
     if changed && let Some(sid) = s.active_session_id().map(str::to_owned) {
         s.tail_moves(&sid);
     }

@@ -1,21 +1,21 @@
 //! Fades on the active session's last lane: Working's words, a stopped turn's Interrupted, and
 //! the finished turn's Copy/Sources.
 //!
-//! Turn-end handoff choreography (160 ms total, 0.0 pt layout shift):
+//! Turn-end handoff choreography (230 ms total, 0.0 pt layout shift):
 //! - t = 0..90 ms: `Working` fades `1.0 -> 0.0` (`Easing::EXIT`, <18% by 60 ms, 0% at 90 ms).
-//! - t = 60..160 ms: `Copy`, `Sources`, and `Interrupted` fade `0.0 -> 1.0` (`Easing::EASE_OUT`).
+//! - t = 90..230 ms: `Copy`, `Sources`, and `Interrupted` fade `0.0 -> 1.0` (`Easing::EASE_OUT`).
 //! - Reverse guard: leaving `Copy` uses `0 ms` delay (`90 ms EXIT`), while re-entering `Working`
-//!   waits `60 ms` when `Copy` was visible on the same run.
+//!   waits `90 ms` when `Copy` was visible on the same run.
 
 use std::cell::RefCell;
 
-use rune::{Anim, AnimExt as _, Curve, Easing, Live};
+use rune::{Anim, AnimExt as _, Curve, Easing, Live, WakeKey};
 
 /// How long an exiting status or footer element fades out (`Easing::EXIT`).
 pub(super) const FADE_OUT: f32 = 0.09;
 /// Delay before `Copy`, `Sources`, or `Interrupted` enters: equals `FADE_OUT` so `Working` is
 /// 100% gone before `Copy`'s icon appears at the exact same x = 0 footprint (zero ghost overlap).
-pub(super) const HANDOFF_DELAY: f32 = 0.09;
+pub(super) const HANDOFF_DELAY: f32 = FADE_OUT;
 /// How long an entering status or footer element fades in (`Easing::EASE_OUT`).
 pub(super) const FADE_IN: f32 = 0.14;
 /// Kept for callers asking for the leaving duration.
@@ -66,6 +66,21 @@ impl Fades {
             self.interrupted.is_visible_for(key),
             self.footer.is_visible_for(key),
         ]
+    }
+
+    /// Narrow per-session fade state stamp (`0` when no lane fade belongs to `session`).
+    pub(super) fn session_stamp(&self, session: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        let mut any = false;
+        for (slot, fade) in [&self.working, &self.interrupted, &self.footer].into_iter().enumerate() {
+            let st = fade.state.borrow();
+            if st.key.strip_prefix(session).is_some_and(|r| r.starts_with('\u{0}')) {
+                any = true;
+                (slot as u8, st.key.as_str(), std::mem::discriminant(&st.phase)).hash(&mut h);
+            }
+        }
+        if any { h.finish() } else { 0 }
     }
     /// Whether a fade has finished leaving by `now` and waits for [`Self::settle`].
     pub fn due(&self, now: f64) -> bool {
@@ -127,16 +142,26 @@ impl Fades {
     }
 }
 
-/// One element's fade: its opacity track and where it stands.
+static NEXT_FADE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// One element's fade: its unique source identity, opacity track, and where it stands.
 pub struct Fade {
+    id: std::num::NonZeroU64,
     opacity: Live<f32>,
     state: RefCell<State>,
 }
 
 impl Default for Fade {
     fn default() -> Self {
-        Self { opacity: Live::new(0.0), state: RefCell::default() }
+        let raw = NEXT_FADE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = std::num::NonZeroU64::new(raw).unwrap_or(std::num::NonZeroU64::MIN);
+        Self { id, opacity: Live::new(0.0), state: RefCell::default() }
     }
+}
+
+impl Fade {
+    #[inline]
+    pub fn id(&self) -> std::num::NonZeroU64 { self.id }
 }
 
 /// Where a fade stands, for the lane `key` names (`"{session}\0{run_key}"`).
@@ -275,5 +300,58 @@ impl Fade {
     fn settle(&mut self, now: f64) -> bool {
         let fx = step(self.state.get_mut(), Event::Tick { now });
         fx.changed
+    }
+}
+
+/// Domain-prefixed even `WakeKey` allocator (LSB `0`, disjoint from `cold_pack`'s odd keys and
+/// static ASCII keys) so multiple `Working` instances in one runtime never collide.
+static NEXT_WORKING_WAKE_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0xD200_0000_0000_0002);
+
+fn next_wake_key() -> WakeKey { WakeKey::new(NEXT_WORKING_WAKE_KEY.fetch_add(2, std::sync::atomic::Ordering::Relaxed)) }
+
+/// Explicit timer-arm state on the app clock (replaces stale timers and skips `TxCold`
+/// allocations on idle frames when already disarmed). `fade_check` preserves a speculative
+/// post-render fade-settlement deadline until `now >= fade_check` across pre-view polls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum WakeState { #[default] Disarmed, Armed { key: WakeKey, due: f64, fade_check: Option<f64> } }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum WakeEvent { Sync { now: f64, due: Option<f64>, fade_due: Option<f64> } }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WakeEffect { None, WakeAt(WakeKey, f64), Cancel(WakeKey) }
+
+impl WakeState {
+    fn step(&mut self, WakeEvent::Sync { now, due, fade_due }: WakeEvent) -> WakeEffect {
+        let prev_fade = match *self { Self::Armed { fade_check: Some(u), .. } if now + 1e-6 < u => Some(u), _ => None };
+        let fade_check = match (prev_fade, fade_due) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+        let target = [due, fade_check].into_iter().flatten().reduce(f64::min);
+        match (*self, target) {
+            (Self::Disarmed, None) => WakeEffect::None,
+            (Self::Armed { key, .. }, None) => { *self = Self::Disarmed; WakeEffect::Cancel(key) }
+            (Self::Armed { key, due: armed, .. }, Some(next)) if armed > now + 1e-6 && (armed - next.max(now)).abs() <= 1e-6 => {
+                *self = Self::Armed { key, due: armed, fade_check };
+                WakeEffect::None
+            }
+            (Self::Armed { key, .. }, Some(next)) => {
+                let due = next.max(now);
+                *self = Self::Armed { key, due, fade_check };
+                WakeEffect::WakeAt(key, due)
+            }
+            (Self::Disarmed, Some(next)) => {
+                let (key, due) = (next_wake_key(), next.max(now));
+                *self = Self::Armed { key, due, fade_check };
+                WakeEffect::WakeAt(key, due)
+            }
+        }
+    }
+}
+
+pub(super) fn apply_wake(cell: &std::cell::Cell<WakeState>, event: WakeEvent, tx: &mut rune::Tx) {
+    let mut state = cell.get();
+    let effect = state.step(event);
+    cell.set(state);
+    match effect {
+        WakeEffect::None => {}
+        WakeEffect::WakeAt(key, due) => tx.wake_at_key(key, due),
+        WakeEffect::Cancel(key) => tx.cancel_wake(key),
     }
 }

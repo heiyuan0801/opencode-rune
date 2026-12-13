@@ -7,7 +7,7 @@
 //! - Stored per-window in [`PERF`] (`opencode_kernel::StateSlots`), adding zero fields to `App`.
 //! - Zero idle overhead invariant: every window starts closed with zero `SamplingLease`s, a
 //!   disabled `FrameGate`, zero timers, zero wakes, zero mutex locks, and zero allocations.
-//! - Retains app-specific [`spans`] (15 `HOST_SPAN_NAMES`), export-only `breakdown` (21 `app.*`
+//! - Retains app-specific [`spans`] (16 `HOST_SPAN_NAMES`), export-only `breakdown` (`app.*`
 //!   keys), conditional Linux `mimalloc` arena gauges via `PerfAttribution`, `rune.perf.v1` JSON
 //!   trace export, and `ui.perfChart` / `Diagnostics.Perf*` compatibility for third-party plugins.
 
@@ -15,46 +15,90 @@
 // Linux builds with `#[allow(unsafe_code)]` for version- and size-checked `mi_stats_get`.
 #![deny(unsafe_code)]
 
+#[cfg(feature = "perf-monitor")]
 mod breakdown;
+#[cfg(not(feature = "perf-monitor"))]
+mod disabled;
+#[cfg(feature = "perf-monitor")]
 pub mod export;
+#[cfg(feature = "perf-monitor")]
 mod fast_paths;
+#[cfg(feature = "perf-monitor")]
 mod lifecycle;
+#[cfg(feature = "perf-monitor")]
 mod panel;
+#[cfg(feature = "perf-monitor")]
 mod pose;
+#[cfg(feature = "perf-monitor")]
 pub mod process;
+#[cfg(feature = "perf-monitor")]
 mod residency;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "perf-monitor", not(target_arch = "wasm32")))]
 pub mod scenes;
+#[cfg(feature = "perf-monitor")]
 pub mod snapshot;
+#[cfg(feature = "perf-monitor")]
 pub mod spans;
+#[cfg(feature = "perf-monitor")]
 mod timeline_veto;
 
+#[cfg(feature = "perf-monitor")]
 use std::cell::{Cell, RefCell};
+#[cfg(feature = "perf-monitor")]
 use std::rc::Rc;
 
+#[cfg(feature = "perf-monitor")]
 use opencode_kernel::Slot;
+#[cfg(feature = "perf-monitor")]
 use rune::render::residency::ResidencySample;
+#[cfg(feature = "perf-monitor")]
 use rune::time::Instant;
+#[cfg(feature = "perf-monitor")]
 use rune::{FrameGate, FrameObservation, FrameOutcome, RetainedRegion, Tx, Waker};
+#[cfg(feature = "perf-monitor")]
 use rune_perf_monitor::ui::{
     PERF_WAKE_KEY, PanelPollOutcome, PerfObserverHandle, PerfPanelState, launch_origin,
 };
+#[cfg(feature = "perf-monitor")]
 use rune_perf_monitor::{CacheCounts, HostSpanHandle, MonitorConfig};
 
+#[cfg(not(feature = "perf-monitor"))]
+pub use self::disabled::{
+    PERF, active_edge, active_span_handle, dep_version, on_close, on_rest, on_visibility,
+    outer_extent, poll, process, pub_version, render_edge, seed_view_data, snapshot,
+    snapshot_for_window, spans, start_export,
+};
+#[cfg(all(not(feature = "perf-monitor"), not(target_arch = "wasm32")))]
+pub use self::disabled::{WindowHandle, install};
+#[cfg(all(not(feature = "perf-monitor"), not(target_arch = "wasm32")))]
+pub(crate) use self::disabled::on_frame_drawn;
+#[cfg(not(feature = "perf-monitor"))]
+pub(crate) use self::disabled::{
+    record_timeline_cache, take_needs_root_rebuild, try_mounted_region,
+};
+#[cfg(feature = "perf-monitor")]
 pub use self::export::start_export;
+#[cfg(feature = "perf-monitor")]
 pub use self::lifecycle::{apply_control, on_close, on_rest, on_visibility, poll, toggle};
+#[cfg(feature = "perf-monitor")]
 pub(crate) use self::panel::{PluginLiveChart, live_chart_source};
-pub use self::panel::{dep_version, perf_theme, pub_version, render_edge, snapshot_for_window};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "perf-monitor")]
+pub use self::panel::{dep_version, outer_extent, perf_theme, pub_version, render_edge, snapshot_for_export, snapshot_for_window};
+#[cfg(all(feature = "perf-monitor", not(target_arch = "wasm32")))]
 pub(crate) use self::pose::on_frame_drawn;
+#[cfg(feature = "perf-monitor")]
 use self::process::AllocatorStats;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "perf-monitor", not(target_arch = "wasm32")))]
 pub use self::scenes::seed_view_data;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "perf-monitor", target_arch = "wasm32"))]
 pub fn seed_view_data(_app: &App) -> crate::plugin_host::services::Data {
     crate::plugin_host::services::Data::Nil
 }
+#[cfg(feature = "perf-monitor")]
+pub use rune_perf_monitor::Control;
+#[cfg(feature = "perf-monitor")]
 use crate::App;
+#[cfg(feature = "perf-monitor")]
 use crate::shell::tick_cadence::{
     PERF_POLL_WAKE_KEY, PerfPollClock, PerfPollEffect, PerfPollEvent, WakeEffect, apply_wake,
     step_perf_poll_clock,
@@ -65,6 +109,7 @@ use crate::shell::tick_cadence::{
 pub enum SlotEdge { Bottom, Right }
 
 /// Explicit per-window user display mode (isolated per window; never persisted as open).
+#[cfg(feature = "perf-monitor")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PanelMode {
     /// Closed by user or at launch: zero leases, disabled gate, zero wakes.
@@ -78,6 +123,7 @@ enum PanelMode {
 }
 
 /// Point-in-time cumulative counters for timeline TLS caches (slot 0) and plugin surfaces (slot 1).
+#[cfg(feature = "perf-monitor")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AppCacheSample {
     timeline_hits: u64,
@@ -87,6 +133,7 @@ pub(super) struct AppCacheSample {
 }
 
 /// Explicit baseline tracker feeding timeline TLS and plugin surface hit/miss deltas into app cache slots.
+#[cfg(feature = "perf-monitor")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CacheBaseline {
     #[default]
@@ -95,17 +142,20 @@ enum CacheBaseline {
 }
 
 /// Deferred `tx.cancel_wake(PERF_WAKE_KEY)` for lifecycle hooks without `&mut Tx`.
+#[cfg(feature = "perf-monitor")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum WakeSlot { #[default] Synced, CancelPending }
 
 /// Explicit filter preventing a panel-only redraw (`!app_changed && perf_changed`) from
 /// self-arming `PERF_POLL_WAKE_KEY` on the following idle tick.
+#[cfg(feature = "perf-monitor")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SelfDrawFilter { #[default] Normal, IgnoreNextUnprompted }
 
 /// Explicit per-window capture state for `lastMaintenanceReclaim`: `Frozen` latches both `None`
 /// (when frozen before any maintenance pass) and `Some(r)` alongside the freeze-time `origin` so
 /// later live sampling on other windows never overwrites a frozen capture.
+#[cfg(feature = "perf-monitor")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum CapturedMaintenance {
     #[default]
@@ -117,8 +167,11 @@ pub(super) enum CapturedMaintenance {
 }
 
 /// Per-window slot holding this window's isolated native performance monitor state.
-pub static PERF: Slot<WindowPerf> = Slot::new();
+/// Uses a split tracked cell so steady-state live polls mutate without bumping reactive epochs.
+#[cfg(feature = "perf-monitor")]
+pub static PERF: Slot<WindowPerf> = Slot::new_untracked_mut();
 
+#[cfg(feature = "perf-monitor")]
 fn new_panel_state() -> PerfPanelState {
     let config = MonitorConfig::default();
     let origin = launch_origin();
@@ -135,6 +188,7 @@ fn new_panel_state() -> PerfPanelState {
 
 /// Shared UI-thread handle connecting a window's `.on_frame_observation_when` callback directly
 /// to that window's [`WindowPerf`] slot.
+#[cfg(feature = "perf-monitor")]
 #[derive(Clone)]
 pub struct WindowHandle {
     observer: PerfObserverHandle,
@@ -146,6 +200,7 @@ pub struct WindowHandle {
     frozen_at: Rc<Cell<Option<Instant>>>,
 }
 
+#[cfg(feature = "perf-monitor")]
 impl WindowHandle {
     pub fn new() -> Self {
         let state = new_panel_state();
@@ -202,6 +257,7 @@ impl WindowHandle {
     }
 }
 
+#[cfg(feature = "perf-monitor")]
 impl Default for WindowHandle {
     fn default() -> Self {
         Self::new()
@@ -209,6 +265,7 @@ impl Default for WindowHandle {
 }
 
 /// Per-window performance monitor state kept inside [`PERF`] (`opencode_kernel::StateSlots`).
+#[cfg(feature = "perf-monitor")]
 pub struct WindowPerf {
     state: PerfPanelState,
     spans: HostSpanHandle,
@@ -247,6 +304,9 @@ pub struct WindowPerf {
     right_region: RetainedRegion,
     /// Forces one full root rebuild on the next tick when a root-overlay toast was pushed.
     needs_root_rebuild: Cell<bool>,
+    /// Per-window accessibility state latched in root `view::app()` for multi-window retained
+    /// palette sync without calling `cx.a11y_active()` inside `RetainedRegion` builders.
+    pub(crate) a11y_active: Cell<bool>,
     /// Live per-window residency snapshot cached per `proc_rev` (`1 Hz`, or `pub_rev` during warmup/freeze).
     cached_residency: RefCell<residency::ResidencyCache>,
     /// Live per-window allocator stats cached per shared process-feed revision `(feed_rev, stats)`.
@@ -257,6 +317,7 @@ pub struct WindowPerf {
     budget_ms: f32,
 }
 
+#[cfg(feature = "perf-monitor")]
 impl Drop for WindowPerf {
     fn drop(&mut self) {
         if let Some(effect) = residency::step_detail(&mut self.detail, residency::DetailEvent::Released) {
@@ -271,6 +332,7 @@ impl Drop for WindowPerf {
     }
 }
 
+#[cfg(feature = "perf-monitor")]
 impl Default for WindowPerf {
     fn default() -> Self {
         let state = new_panel_state();
@@ -300,6 +362,7 @@ impl Default for WindowPerf {
             bottom_region: RetainedRegion::default(),
             right_region: RetainedRegion::default(),
             needs_root_rebuild: Cell::new(false),
+            a11y_active: Cell::new(false),
             cached_residency: RefCell::new(residency::ResidencyCache::default()),
             cached_allocator: Cell::new(None),
             timeline_hits: Cell::new(0),
@@ -310,6 +373,7 @@ impl Default for WindowPerf {
     }
 }
 
+#[cfg(feature = "perf-monitor")]
 impl WindowPerf {
     fn apply_outcome(&self, outcome: PanelPollOutcome, tx: &mut Tx) -> bool {
         if self.wake_slot.replace(WakeSlot::Synced) == WakeSlot::CancelPending {
@@ -552,6 +616,7 @@ impl WindowPerf {
 }
 
 /// Installs `handle`'s [`PerfPanelState`] into `app`'s [`PERF`] slot during window initialization.
+#[cfg(feature = "perf-monitor")]
 pub fn install(app: &mut App, handle: WindowHandle) {
     let slot = app.kernel.slots.get_or_default(&PERF);
     if let Some(state) = handle.pending_state.borrow_mut().take() {
@@ -568,6 +633,7 @@ pub fn install(app: &mut App, handle: WindowHandle) {
 /// Returns `app`'s window-scoped `MaintenanceReclaim` for `Export Logs` (`perf_v1.rs`): preserves
 /// `Frozen { reclaim: None, .. }` when frozen prior to any maintenance pass so later live sampling
 /// on another window never overwrites a frozen capture.
+#[cfg(feature = "perf-monitor")]
 pub fn maintenance_reclaim_for_window(app: &App) -> Option<process::MaintenanceReclaim> {
     let Some(slot) = perf_slot(app) else {
         return process::latest_maintenance_reclaim();
@@ -585,12 +651,15 @@ pub fn maintenance_reclaim_for_window(app: &App) -> Option<process::MaintenanceR
     }
 }
 
+#[cfg(feature = "perf-monitor")]
 #[inline]
 fn perf_slot(app: &App) -> Option<&WindowPerf> { app.kernel.slots.try_untracked(&PERF) }
 
+#[cfg(feature = "perf-monitor")]
 #[inline]
 fn plugin_cache_counts(app: &App) -> (u64, u64) { (app.plugins.hits.get(), app.plugins.renders.get()) }
 
+#[cfg(feature = "perf-monitor")]
 #[inline]
 pub(crate) fn record_timeline_cache(app: &App, hit: bool) {
     if let Some(slot) = perf_slot(app) {
@@ -599,6 +668,7 @@ pub(crate) fn record_timeline_cache(app: &App, hit: bool) {
     }
 }
 
+#[cfg(feature = "perf-monitor")]
 #[inline]
 pub(super) fn sample_app_caches(app: &App) -> AppCacheSample {
     let (timeline_hits, timeline_misses) = perf_slot(app)
@@ -611,6 +681,7 @@ pub(super) fn sample_app_caches(app: &App) -> AppCacheSample {
 ///
 /// Closed fast path: `try_untracked` + 1 relaxed atomic load, zero borrows, zero clock reads,
 /// zero allocations, and zero `Tracked` touches.
+#[cfg(feature = "perf-monitor")]
 #[inline]
 pub fn active_span_handle(app: &App) -> Option<HostSpanHandle> {
     let slot = perf_slot(app)?;
@@ -618,6 +689,7 @@ pub fn active_span_handle(app: &App) -> Option<HostSpanHandle> {
 }
 
 /// Returns the edge currently displaying the native panel, or `None` while closed / on a fixture stage.
+#[cfg(feature = "perf-monitor")]
 #[inline]
 pub fn active_edge(app: &App) -> Option<SlotEdge> {
     if app.fixture_run.stage.is_some() { return None; }
@@ -628,6 +700,7 @@ pub fn active_edge(app: &App) -> Option<SlotEdge> {
 /// Returns the native panel's mounted [`RetainedRegion`] for `edge` when an isolated
 /// `CommitKind::Retained` splice can serve this tick (returns `None` if a root-overlay toast
 /// was pushed or the region is not yet mounted).
+#[cfg(feature = "perf-monitor")]
 pub(crate) fn try_mounted_region(app: &App, edge: SlotEdge) -> Option<&RetainedRegion> {
     let slot = perf_slot(app)?;
     if slot.needs_root_rebuild.replace(false) { return None; }
@@ -636,11 +709,13 @@ pub(crate) fn try_mounted_region(app: &App, edge: SlotEdge) -> Option<&RetainedR
 }
 
 /// Clears and returns whether a prior poll queued a root-overlay toast while closed.
+#[cfg(feature = "perf-monitor")]
 pub(crate) fn take_needs_root_rebuild(app: &App) -> bool {
     perf_slot(app).is_some_and(|s| s.needs_root_rebuild.replace(false))
 }
 
 /// Samples the window's residency handle only when already frozen without a captured snapshot.
+#[cfg(feature = "perf-monitor")]
 fn pending_frozen_residency(app: &App) -> Option<ResidencySample> {
     perf_slot(app)
         .is_some_and(|s| s.state.is_frozen() && s.frozen_residency.is_none())
@@ -649,6 +724,7 @@ fn pending_frozen_residency(app: &App) -> Option<ResidencySample> {
 }
 
 /// Hides the native panel for `app`'s window while preserving any frozen capture trace.
+#[cfg(feature = "perf-monitor")]
 fn hide_panel(app: &mut App, tx: &mut Tx) {
     let needs_hide = perf_slot(app).is_some_and(|s| {
         s.mode != PanelMode::Seeded && (s.mode != PanelMode::Closed || s.state.is_visible())
@@ -664,6 +740,7 @@ fn hide_panel(app: &mut App, tx: &mut Tx) {
 
 /// Borrows this window's raw `WindowSnapshot` and shared launch origin on live (non-seeded)
 /// windows so `Diagnostics.Perf()` projects raw `exclusiveMs`, `uiAllocRequests`, and breach stages.
+#[cfg(feature = "perf-monitor")]
 fn with_live_snapshot<R>(
     app: &App,
     f: impl FnOnce(&rune_perf_monitor::WindowSnapshot<'_>, Instant) -> R,

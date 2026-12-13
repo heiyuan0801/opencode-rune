@@ -72,6 +72,20 @@ pub fn ensure_band_keys(bands: usize) {
     *guard = vec.into();
 }
 
+/// Approximate heap bytes retained by the global `"cb0"..` band-key table (`BAND_KEYS`).
+pub fn band_keys_bytes() -> usize {
+    let Some(store) = BAND_KEYS.get() else {
+        return 0;
+    };
+    let Ok(guard) = store.try_read() else {
+        return 0;
+    };
+    let slice_bytes = guard.len().saturating_mul(std::mem::size_of::<Box<str>>());
+    guard
+        .iter()
+        .fold(slice_bytes, |acc, k| acc.saturating_add(k.len()))
+}
+
 /// Snapshot of the interned `"cb0"..` band-key table for `lines` total lines.
 pub fn band_keys(lines: usize) -> Arc<[Box<str>]> {
     let bands = lines.div_ceil(BAND_LINES as usize);
@@ -370,7 +384,7 @@ impl PreparedDiffDoc {
             && current.expand_mode() == expand_mode
             && self.hide_file_headers == current.hide_file_headers
             && self.prepared.files() == current.files()
-            && current.syntax.attached_matches(&self.syntax, current.only())
+            && current.syntax.attached_matches(&self.syntax, current.only(), current.can_reload_working_tree())
     }
 
     pub fn into_state(self) -> DiffDocState {

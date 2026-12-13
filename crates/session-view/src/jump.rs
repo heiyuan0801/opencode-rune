@@ -1,6 +1,7 @@
 //! "Jump to latest": the arrow over the timeline's bottom edge while you read more than a screen
 //! up (`session/timeline/virtualizer.tsx`, `interaction.ts`). Pressing it glides to the end, and
 //! the timeline follows new content again once it lands.
+mod bytes;
 pub mod styles;
 
 use std::collections::{HashMap, HashSet};
@@ -11,18 +12,14 @@ use rune_knobs::Group;
 
 use crate::TimelineHost;
 use crate::follow::{self, Effect, Event, Follow};
-use crate::knobs::{JUMP_IN, JUMP_OUT, JUMP_PLACE, JUMP_RISE, JUMP_STYLE};
+use crate::knobs::{JUMP_PLACE, JUMP_STYLE};
 use crate::palette::{Elevate as _, Pal};
 use crate::returning::{self, Returning};
 use crate::style::{DOCK_SIDE, UI_SMALL, activity_ring_sized, activity_ring_static};
 
-/// ⌥⇧⌘K › Jump to latest: visual surface/placement style, horizontal position, and enter/exit motion.
-pub const GROUP: Group = Group::new(
-    "Jump to latest",
-    "jump-latest",
-    &[JUMP_STYLE, JUMP_PLACE, JUMP_IN, JUMP_OUT, JUMP_RISE],
-)
-.under("Timeline");
+/// ⌥⇧⌘K › Jump to latest: visual surface/placement style and horizontal position.
+pub const GROUP: Group = Group::new("Jump to latest", "jump-latest", &[JUMP_STYLE, JUMP_PLACE])
+    .under("Experimental");
 
 /// Where the pills over the composer sit (Settings › Preferences › Background activity,
 /// `useComposerLaneAlignment`): at the lane's start, centred, or at its end.
@@ -161,13 +158,14 @@ impl Look {
         if shown == was.shown && !settled {
             return;
         }
-        if settled {
-            // At rest, nothing on screen moves: put both layers back on this state's place.
+        if settled && !was.shown {
+            // At rest while hidden (`fade == 0`), nothing shows: put both layers back on the hidden
+            // place so repeated crossings never drift without snapping `jump-rise` while visible.
             let rest = |live: &Live<[f32; 2]>, at: [f32; 2]| {
                 if live.get() != at { live.snap(at); }
             };
             rest(&self.rise_in, [0.0; 2]);
-            rest(&self.rise_out, [0.0, if was.shown { 0.0 } else { rise }]);
+            rest(&self.rise_out, [0.0, rise]);
         }
         if shown == was.shown {
             self.moved.set(Moved { rise, ..was });
@@ -209,8 +207,9 @@ impl Ends {
         self.far_sessions.borrow().contains(id)
     }
 
-    /// Non-subscribing read of [`Self::far`] for per-frame polls (`line_reveal`).
-    pub(crate) fn is_far_untracked(&self, id: &str) -> bool { self.far_sessions.borrow().contains(id) }
+    /// Non-subscribing read of [`Self::far`] for per-frame polls (`line_reveal`) and
+    /// per-session memo keys.
+    pub fn is_far_untracked(&self, id: &str) -> bool { self.far_sessions.borrow().contains(id) }
 
     /// Updates `far` while `id` is already detached without taking `&mut self`, avoiding a write
     /// bump on the outer `Tracked<Ends>`. Returns `None` only when `at_end` must also flip.
@@ -222,6 +221,12 @@ impl Ends {
 
     /// Whether session `id`'s timeline follows its end, where what lands shows.
     pub fn at_end(&self, id: &str) -> bool { self.follow.get(id).is_none_or(Follow::following) }
+
+    /// A window-level launch bypasses the timeline mask. Use it only when
+    /// the destination is pinned and the way out of the composer is clear.
+    pub fn can_launch_prompt(&self, id: &str) -> bool {
+        self.at_end(id) && !self.recall.marks(id).has_activity_lane()
+    }
 
     /// A timeline that mounts afresh starts on its end.
     pub fn forget(&mut self, id: &str) { self.reset_follow(id); self.recall.forget(id); }
@@ -237,6 +242,7 @@ impl Ends {
     /// Bounds scroll/recall state to active sessions plus up to `max_closed` closed sessions so
     /// Undo Close Tab (⇧⌘T) preserves scroll position without unbounded growth.
     pub fn retain_bounded(&mut self, keep: &dyn Fn(&str) -> bool, max_closed: usize) {
+        self.recall.clear_closed_contacts(keep);
         // Every map that holds a session, so a closed one that followed its end (in `looks`,
         // `held` and `recall`, never `follow`) is pruned too.
         let mut closed: Vec<String> = self.follow.keys().chain(self.saved.keys()).filter(|id| !keep(id)).cloned().collect();
@@ -522,23 +528,95 @@ pub fn pills_lift<S: TimelineHost>(s: &S, id: &str, has_pills: bool) -> f32 {
     tab_pills_lift_inner(s, id, has_pills, 148.0)
 }
 
-/// Wraps the timeline's `scroll` with its bottom fade, scroll-edge callbacks, and styled
-/// scrollbar (`timeline-fade`). Callers that keep `pills` in a sibling region can memoize this
-/// subtree independently of pill and job updates (`ours.md` §3.2) and pass it to [`over_scroll`].
+/// Wraps the timeline's `scroll` with stationary edge overlays, scroll-edge callbacks, optional
+/// retained `PoseOnly` layer, and styled scrollbar (`timeline-fade`), with no top header mask.
 pub fn timeline_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll: El, has_pills: bool) -> El {
-    let edge = fade(s, lane(has_pills) + pills_lift(s, id, has_pills));
-    col()
+    timeline_scroll_with_top(s, p, id, scroll, has_pills, 0.0)
+}
+
+/// Like [`timeline_scroll`], reserving `top` points at the top for the stationary session identity
+/// header mask, 16 pt top gradient (`packages/app/src/session/session-identity-header.tsx:61-64`),
+/// and scrollbar track offset so `timeline-fade-{id}` stays a `ProvenFixedRect` (`rune#6503`).
+pub fn timeline_scroll_with_top<S: TimelineHost>(
+    s: &S,
+    p: &Pal,
+    id: &str,
+    scroll: El,
+    has_pills: bool,
+    top: f32,
+) -> El {
+    let clear = lane(has_pills) + pills_lift(s, id, has_pills);
+    let edge = fade(s, clear);
+    let mut scroll = scroll
+        .on_far_from_bottom_if(THRESHOLD, s.timeline_frame(), far::<S>(id))
+        .on_at_bottom_if(at_end::<S>(id));
+    if !crate::timeline::EAGER_ROWS.get()
+        && let Some(layer_id) = s.timeline_pose_layer_id(p, id)
+    {
+        scroll = scroll.retained_layer(
+            rune::present::RetainedLayerSpec::new(layer_id).with_scroll(
+                rune::present::ScrollConfig::vertical(rune::present::PopulatedRange::default(), 0.0),
+            ),
+        );
+    }
+    scroll = scroll.scroll_bar_styled(crate::palette::scroll_bar(p).track_offset(top, 0.0).hover_target());
+    let top_mask = (top > 0.0).then(|| {
+        el().key("timeline-top-mask")
+            .pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .h(top)
+            .corners([10.0, 10.0, 0.0, 0.0])
+            .fill(p.bg_base)
+            .inert()
+            .a11y_hidden()
+    });
+    // `session-identity-header.tsx:61-64`: 16 pt linear ramp below the header; suppressed only
+    // when this session has an active or default-open sticky disclosure header.
+    let top_fade = (top > 0.0 && !crate::timeline::pose::has_sticky_disclosure(s, id)).then(|| {
+        el().key("timeline-top-fade")
+            .pin(Some(10.0), Some(top), Some(10.0), None)
+            .h(16.0)
+            .linear_gradient(std::f32::consts::PI, [(0.0, p.bg_base), (1.0, p.bg_base.alpha(0.0))])
+            .inert()
+            .a11y_hidden()
+    });
+    // `packages/app/src/index.css` session-timeline-scroll: solid through the pills, then a 20 pt
+    // smoothstep fade (0.16 / 0.50 / 0.84 / 1.0) into transparent.
+    let bottom_fade = (edge > 0.0).then(|| {
+        let t0 = (clear / edge).clamp(0.0, 1.0);
+        let span = 1.0 - t0;
+        let bg = p.bg_base;
+        let stops = [
+            (0.0, bg),
+            (t0, bg),
+            (t0 + 0.25 * span, bg.alpha(0.84)),
+            (t0 + 0.50 * span, bg.alpha(0.50)),
+            (t0 + 0.75 * span, bg.alpha(0.16)),
+            (1.0, bg.alpha(0.0)),
+        ];
+        el().key("timeline-bottom-fade")
+            .pin(Some(10.0), None, Some(10.0), Some(0.0))
+            .h(edge)
+            .linear_gradient(0.0, stops)
+            .inert()
+            .a11y_hidden()
+    });
+    let stage = col()
+        .key(format!("timeline-stage-{id}"))
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(scroll);
+    let fade = col()
         .key(format!("timeline-fade-{id}"))
         .grow(1.0)
         .shrink()
+        .min_h(0.0)
         .w_full()
-        .clip_fade_linear(0.0, 0.0, 0.0, edge)
-        .child(
-            scroll
-                .on_far_from_bottom_if(THRESHOLD, s.timeline_frame(), far::<S>(id))
-                .on_at_bottom_if(at_end::<S>(id))
-                .scroll_bar_styled(crate::palette::scroll_bar(p).hover_target()),
-        )
+        .fill(p.bg_base)
+        .clip_soft(0.0);
+    let fade = if top > 0.0 { fade.corners([10.0, 10.0, 0.0, 0.0]) } else { fade };
+    fade.child(stage).children(top_mask).children(top_fade).children(bottom_fade)
 }
 
 /// The timeline `scroll` with the button and the `pills` (the subagent capsule, the todo pill)
@@ -550,7 +628,7 @@ pub fn timeline_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll: El, ha
 /// `top`: the height of the session header stuck over the timeline's top, which the
 /// older-history ring sits under.
 pub fn over<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll: El, pills: Vec<El>, top: f32) -> El {
-    let scroll_fade = timeline_scroll(s, p, id, scroll, !pills.is_empty());
+    let scroll_fade = timeline_scroll_with_top(s, p, id, scroll, !pills.is_empty(), top);
     over_scroll(s, p, id, scroll_fade, pills, top).scroll_bar_hover(&format!("scroll-{id}"))
 }
 
@@ -564,7 +642,7 @@ pub fn over_scroll<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, p
 /// a single cached region element so frame-1 crowding and lift estimates keep reserving space for
 /// every mounted pill.
 pub fn over_scroll_counted<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fade: El, pill_count: usize, pills: Vec<El>, top: f32) -> El {
-    let shown = s.ends().far(id);
+    let shown = s.ends().is_far_untracked(id);
     // Timeline knobs: 0.15 s in, 0.11 s out, rising 4 pt as it shows (`translate-y-1`).
     let (enter, leave) = (crate::knobs::jump(s.knobs(), true), crate::knobs::jump(s.knobs(), false));
     let init_rise = rise(s);
@@ -576,7 +654,6 @@ pub fn over_scroll_counted<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fad
     let executing = s.is_session_executing(id);
     let rim_attached = matches!(styles::placement(style), styles::Placement::ComposerRim { .. }) && s.composer_rim_card();
     let mut button = styles::face_styled(p, style, s.knobs(), executing, quiet, shown, rim_attached)
-        .live_opacity(look.fade.smooth_with(enter).rest_with(leave))
         .live_offset(look.rise_out.smooth_with(leave))
     .on_press(move |s: &mut S, tx: &mut Tx| {
         // Hidden, or fading out, it does nothing (`inert`, `virtualizer.tsx:1171`).
@@ -599,7 +676,7 @@ pub fn over_scroll_counted<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fad
     // Hidden, it leaves the Tab order, accessibility tree and hit testing (`inert`), so clicks
     // pass through to the timeline while fading out; [`far`] rebuilds when `shown` flips back.
     if !shown { button = button.inert(); }
-    let button = el().key("jump-rise").shrink_by(0.0).live_offset(look.rise_in.smooth_with(enter)).child(button);
+    let button = el().key("jump-rise").shrink_by(0.0).live_opacity(look.fade.smooth_with(enter).rest_with(leave)).live_offset(look.rise_in.smooth_with(enter)).child(button);
     let has_pills = pill_count > 0 && !pills.is_empty();
     let align = s.lane_align();
     let pills_key = format!("activity-pills-{id}");
@@ -675,6 +752,7 @@ pub fn over_scroll_counted<S: TimelineHost>(s: &S, p: &Pal, id: &str, scroll_fad
         .key("timeline-area")
         .grow(1.0)
         .shrink()
+        .min_h(0.0)
         .w_full()
         // Its own bottom fade, a fixed one around the scroll's (which a wider one outranks):
         // under the timeline's last row at its end there's only padding.

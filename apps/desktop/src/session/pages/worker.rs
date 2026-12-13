@@ -37,11 +37,19 @@ impl RetryState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn attempts(self) -> u8 {
+        match self { Self::Ready => 0, Self::Backoff { attempt, .. } => attempt }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn after_transient(self, at: Instant) -> Self {
-        let attempt = match self { Self::Ready => 0, Self::Backoff { attempt, .. } => attempt };
+        let attempt = self.attempts();
         Self::Backoff { not_before: at + backoff(u32::from(attempt)), attempt: attempt.saturating_add(1) }
     }
 }
+
+/// Maximum transient retry attempts for background `Lane::Resident` refreshes and reconnect bridges.
+const MAX_BG_TRANSIENT_RETRIES: u8 = 3;
 
 /// Selects the next ready job for `foreground`'s lane at priority `tier`:
 /// - Foreground (`tier 0` -> `tier 1`): active routed session's newest page first (`P0`), then
@@ -71,6 +79,47 @@ fn pick_job_tier(q: &super::Queue, foreground: bool, tier: u8, at: Instant) -> O
 
 #[cfg(not(target_arch = "wasm32"))]
 mod pool;
+
+/// Per-`Pages` abort-tag scope identifier on `wasm32` (zero-sized no-op on native).
+#[derive(Clone, Copy)]
+pub(super) struct PoolId(#[cfg(target_arch = "wasm32")] pub(super) u64);
+
+impl Default for PoolId {
+    fn default() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        { Self() }
+    }
+}
+
+/// Aborts every in-flight `session-pages` HTTP fetch belonging to `pool_id` on `wasm32`.
+pub(super) fn abort_pool(pool_id: PoolId) {
+    #[cfg(target_arch = "wasm32")]
+    ureq_web::abort_tag_prefix(&format!("session-pages:{}:", pool_id.0));
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = pool_id;
+}
+
+/// Aborts every in-flight `session-pages` HTTP fetch belonging to `(pool_id, epoch)` on `wasm32`.
+pub(super) fn abort_epoch(pool_id: PoolId, epoch: u64) {
+    #[cfg(target_arch = "wasm32")]
+    ureq_web::abort_tag_prefix(&format!("session-pages:{}:{epoch}:", pool_id.0));
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (pool_id, epoch);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn abort_inactive_fg(q: &super::Queue, active: Option<&str>) {
+    for (epoch, key, cursor, explicit) in &q.active {
+        if *epoch == q.epoch && cursor.is_none() && *explicit && active != Some(key.id.as_str()) {
+            ureq_web::abort_tag(&format!("session-pages:{}:{}:fg:{}", q.pool_id.0, q.epoch, key.id));
+        }
+    }
+}
 
 /// Membership handle in the process-wide shared worker pool (no-op on `wasm32`).
 pub(super) struct PoolHandle(#[cfg(not(target_arch = "wasm32"))] Option<u64>);
@@ -123,6 +172,21 @@ fn mark_answered(q: &Shared, epoch: u64) {
     }
 }
 
+/// Drops a trailing pagination cursor when a multi-message page returned fewer raw items than
+/// requested (`raw_stubs_len < asked`), since the server already reached the start of the session.
+pub(crate) fn effective_next_cursor(
+    next_cursor: Option<String>,
+    raw_stubs_len: usize,
+    asked: usize,
+    single_one: bool,
+) -> Option<String> {
+    if !single_one && asked > 0 && raw_stubs_len < asked {
+        None
+    } else {
+        next_cursor
+    }
+}
+
 /// Reads `job` from the server and hands each page to `out`; false when the pool stopped.
 /// On native targets, a transient foreground failure requeues `job` with `RetryState::Backoff`
 /// and returns immediately so shared pool threads never sleep during retries.
@@ -133,8 +197,9 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
     let publish = |job: &mut Job, wire: WireMessagePage, mut read: crate::telemetry::Read, asked: usize| {
         if stopped(q) { return; }
         let parsing = Instant::now();
+        let cursor = effective_next_cursor(wire.next_cursor, wire.stubs.len(), asked, job.one);
         let stubs = if job.one { Vec::new() } else { wire.stubs };
-        let (cursor, messages) = (wire.next_cursor, wire.messages);
+        let messages = wire.messages;
         let preparing = Instant::now();
         // Decode thumbnails eagerly only while this foreground job is still the active routed
         // session, never for speculative prefetches (`WARM` / hover) or tabs already left behind.
@@ -165,7 +230,7 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
             let mut state = q.lock_mut();
             if let QueueState::Running(inner) = &mut *state {
                 if job.epoch == inner.epoch && !page.history && super::ready::should_store(&inner.ready, &page) {
-                    super::ready::insert_loaded(&mut inner.ready, page.clone(), ENTRIES, MEMORY_BYTES);
+                    super::ready::insert_loaded(&mut inner.ready, &inner.protected_tabs, page.clone(), ENTRIES, MEMORY_BYTES);
                 }
                 // Clear active before waking the UI thread so an immediate re-enqueue cannot race.
                 inner.active.remove(&job.active_key());
@@ -188,6 +253,11 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
     let mut start;
     #[cfg(target_arch = "wasm32")]
     let mut attempt = 0u32;
+    #[cfg(target_arch = "wasm32")]
+    let pool_id = match &*q.lock() {
+        QueueState::Running(inner) => inner.pool_id.0,
+        QueueState::Stopped => return false,
+    };
     let answer = loop {
         if stopped(q) { return false; }
         let path = match &job.cursor {
@@ -197,14 +267,75 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
         };
         start = Instant::now();
         crate::telemetry::take_read();
-        match fetch(&path, FetchOpts { explicit_open, single_message: single_large }) {
+        #[cfg(target_arch = "wasm32")]
+        let (fetched, tag_aborted) = {
+            let lane_tag = if foreground && job.cursor.is_none() { "fg" } else { "bg" };
+            let tag = format!("session-pages:{pool_id}:{}:{lane_tag}:{}", job.epoch, job.key.id);
+            ureq_web::with_abort_tag(&tag, || fetch(&path, FetchOpts { explicit_open, single_message: single_large }))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let fetched = fetch(&path, FetchOpts { explicit_open, single_message: single_large });
+        match fetched {
             Ok(value) => break Ok(value),
             Err(error) => {
-                if let opencode_kit::wire_error::WireKind::TooLarge { limit: cap, length } = error.kind {
-                    if !job.one && effective_limit > 1 { effective_limit = shrink_limit(effective_limit, cap, length); continue; }
-                    if explicit_open && !single_large { single_large = true; continue; }
+                #[cfg(target_arch = "wasm32")]
+                if tag_aborted {
+                    // Superseded by tab switch or epoch bump: retry immediately if the reader
+                    // switched back before this fiber resumed, demote a promoted `had_resident`
+                    // refresh back to `Lane::Resident` (mirroring `cancel_inactive_fg`), drop an
+                    // ordinary inactive foreground fetch silently (without poisoning `failed` or
+                    // flashing an error toast), or fall through to `discard_obsolete_page` when
+                    // the epoch advanced.
+                    enum TagAbort { Retry(Job), Done, Obsolete(Job), Stopped }
+                    let outcome = {
+                        let mut state = q.lock_mut();
+                        match &mut *state {
+                            QueueState::Stopped => TagAbort::Stopped,
+                            QueueState::Running(inner) if inner.epoch != job.epoch => TagAbort::Obsolete(job),
+                            QueueState::Running(inner)
+                                if job.cursor.is_none()
+                                    && inner.active_session.as_deref() == Some(job.key.id.as_str()) =>
+                            {
+                                TagAbort::Retry(job)
+                            }
+                            QueueState::Running(inner) => {
+                                inner.active.remove(&job.active_key());
+                                if job.had_resident {
+                                    job.lane = Lane::Resident;
+                                    job.limit = effective_limit;
+                                    job.retry = RetryState::Ready;
+                                    if !inner.jobs.iter().any(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
+                                        inner.jobs.push_back(job);
+                                    }
+                                }
+                                forgive_if_no_fg(inner);
+                                TagAbort::Done
+                            }
+                        }
+                    };
+                    match outcome {
+                        TagAbort::Retry(returned) => { job = returned; continue; }
+                        TagAbort::Done => return true,
+                        TagAbort::Obsolete(returned) => { job = returned; break Err(error); }
+                        TagAbort::Stopped => return false,
+                    }
                 }
-                if !foreground || !error.transient() || epoch_changed(q, job.epoch) { break Err(error); }
+                match &error.kind {
+                    opencode_kit::wire_error::WireKind::TooLarge { limit: cap, length } => {
+                        if !job.one && effective_limit > 1 { effective_limit = shrink_limit(effective_limit, *cap, *length); continue; }
+                        if explicit_open && !single_large { single_large = true; continue; }
+                    }
+                    opencode_kit::wire_error::WireKind::PartialOutput { .. } if !job.one && effective_limit > 1 => {
+                        effective_limit = (effective_limit / 2).max(1);
+                        continue;
+                    }
+                    _ => {}
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let bg_retry = !foreground && job.lane == Lane::Resident && job.retry.attempts() < MAX_BG_TRANSIENT_RETRIES;
+                #[cfg(target_arch = "wasm32")]
+                let bg_retry = !foreground && job.lane == Lane::Resident && attempt < u32::from(MAX_BG_TRANSIENT_RETRIES);
+                if (!foreground && !bg_retry) || !error.transient() || epoch_changed(q, job.epoch) { break Err(error); }
                 eprintln!("opencode-rune: session read failed, retrying: {error}");
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -215,12 +346,20 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
                         match &mut *state {
                             QueueState::Running(inner) if inner.epoch == job.epoch => {
                                 inner.active.remove(&job.active_key());
-                                // Do not retry a transient failure for a tab the reader already left.
-                                if job.cursor.is_none() && inner.active_session.as_deref() != Some(job.key.id.as_str()) {
+                                let inactive_newest = foreground
+                                    && job.cursor.is_none()
+                                    && inner.active_session.as_deref() != Some(job.key.id.as_str());
+                                // Do not retry a transient failure for a non-resident tab the reader already left.
+                                if inactive_newest && !job.had_resident {
                                     forgive_if_no_fg(inner);
                                     Requeue::Dropped
                                 } else {
-                                    inner.health.step(LaneHealthEvent::TransientFailure(at));
+                                    if inactive_newest {
+                                        job.lane = Lane::Resident;
+                                        forgive_if_no_fg(inner);
+                                    } else if foreground {
+                                        inner.health.step(LaneHealthEvent::TransientFailure(at));
+                                    }
                                     job.limit = effective_limit;
                                     job.retry = job.retry.after_transient(at);
                                     if !inner.jobs.iter().any(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
@@ -247,6 +386,8 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
                         match &mut *state {
                             QueueState::Running(inner)
                                 if inner.epoch == job.epoch
+                                    && foreground
+                                    && !job.had_resident
                                     && job.cursor.is_none()
                                     && inner.active_session.as_deref() != Some(job.key.id.as_str()) =>
                             {
@@ -255,14 +396,17 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
                                 true
                             }
                             _ => {
-                                state.step(QueueEvent::Health(LaneHealthEvent::TransientFailure(now())));
+                                if foreground {
+                                    state.step(QueueEvent::Health(LaneHealthEvent::TransientFailure(now())));
+                                }
                                 false
                             }
                         }
                     };
                     if dropped { return true; }
                     wake();
-                    match pause(q, backoff(attempt), job.epoch, job.cursor.is_none().then_some(job.key.id.as_str())) {
+                    let active_watch = (foreground && !job.had_resident && job.cursor.is_none()).then_some(job.key.id.as_str());
+                    match pause(q, backoff(attempt), job.epoch, active_watch) {
                         Pause::Waited => {}
                         Pause::Abandoned => {
                             let mut state = q.lock_mut();
@@ -296,7 +440,7 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
             {
                 let mut state = q.lock_mut();
                 if let QueueState::Running(inner) = &mut *state {
-                    if job.epoch == inner.epoch && job.cursor.is_none() {
+                    if job.epoch == inner.epoch && job.cursor.is_none() && !explicit_open {
                         inner.failed.insert(job.key.clone(), Instant::now() + Duration::from_secs(30));
                     }
                     inner.active.remove(&job.active_key());
@@ -350,6 +494,26 @@ fn forgive_if_no_fg(q: &mut super::Queue) {
 }
 
 impl super::Pages {
+    /// Updates the currently routed session (`P0`), cancels unstarted foreground jobs for tabs
+    /// the reader left, and aborts superseded in-flight foreground fetches on `wasm32` so rapid
+    /// tab switches never pile up abandoned downloads on JSPI fibers.
+    pub fn set_active(&self, id: Option<&str>) {
+        {
+            let mut last = self.last_active.borrow_mut();
+            if last.as_deref() == id { return; }
+            *last = id.map(Box::from);
+        }
+        let changed = self.with_queue_mut(false, |q| {
+            if q.active_session.as_deref() == id { return false; }
+            q.active_session = id.map(str::to_owned);
+            cancel_inactive_fg(q, id);
+            #[cfg(target_arch = "wasm32")]
+            abort_inactive_fg(q, id);
+            true
+        });
+        if changed { self.pool.notify(); }
+    }
+
     /// Lock-free check whether any pre-connect early read, queued/running worker job, or
     /// channel-buffered page result is still awaiting UI-thread adoption or disposal.
     #[inline]

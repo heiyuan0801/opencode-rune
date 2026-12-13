@@ -1,43 +1,5 @@
 use super::*;
 
-/// Attaches the asymmetric instant-enter / 160 ms exit transition used so `Route::Draft` mounts
-/// at once (`Transition::none()`) while fading out behind (`paint_order(-1)`) strictly during a
-/// draft-to-session launch (`scope_draft_exit`).
-pub(super) fn apply_draft_root_transition(s: &App, root: El) -> El {
-    let root = root.paint_order(-1);
-    if super::composer::composer_launch_token(s).is_some()
-        && !session_view::TimelineHost::reduced_motion(s)
-    {
-        root.transition(rune::Transition::asymmetric(
-            rune::Transition::none(),
-            rune::Transition::opacity(),
-        ))
-        .transition_opacity_motion(
-            rune::Anim::INSTANT,
-            rune::Curve::tween(0.16, rune::Easing::EXIT),
-        )
-    } else {
-        root.transition(rune::Transition::none())
-    }
-}
-
-/// Allows an outgoing `Route::Draft` child's 160 ms exit fade to run strictly when this commit
-/// transitions into the `Route::Session` launched from that draft, cutting `draft` removal to
-/// `Transition::none()` whenever `settings_open()` toggles or another route mounts.
-pub(crate) fn scope_draft_exit(s: &App, container: El) -> El {
-    let launching_session = !s.settings_open()
-        && matches!(rune::Tracked::untracked(&s.route), Route::Session { .. })
-        && !session_view::TimelineHost::reduced_motion(s)
-        && super::composer::composer_launch_token(s).is_some();
-    if launching_session {
-        container
-    } else {
-        container
-            .child_exit(rune::Transition::none())
-            .child_exit_opacity_motion(rune::Anim::INSTANT)
-    }
-}
-
 /// Untracked inputs shared between `draft` and its nested `draft-composer` region.
 pub(super) fn composer_stamp(s: &App, p: &Pal) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -65,7 +27,6 @@ pub(super) fn composer_stamp(s: &App, p: &Pal) -> u64 {
             rune::Tracked::id(&s.composer),
             rune::Tracked::version(&s.composer),
             super::composer::composer_launch_token(s),
-            session_view::TimelineHost::reduced_motion(s),
         ),
     )
         .hash(&mut h);
@@ -128,6 +89,8 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
             .child(composer(s, p).max_w(880.0))
             .child(super::draft_location::location(s, p, show_folder))
     });
+    let first_run = super::home::first_run::card(s, p);
+    let has_first_run = first_run.is_some();
     let after = crate::plugin_host::draft_composer_after_slots(s, p);
     let wordmark = row()
         .key("wordmark-row")
@@ -140,12 +103,17 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
         .max_w(880.0)
         .child(wordmark)
         .child(wrap)
+        .children(first_run)
         .children((!after.is_empty()).then(|| col().key("plugin-draft-composer-after").w_full().mt(12.0).gap(8.0).children(after)));
     let above = match above_h {
         Some(h) => el().key("above").h(h).shrink(),
         None => el().key("above").grow(0.3),
     };
-    let root = apply_draft_root_transition(s, col().key("draft")).grow(1.0).w_full();
+    // Cut the outgoing `Route::Draft` root on frame 0 (`Transition::none()`) so the wordmark and
+    // location footer never ghost behind the descending composer; `capture_launch` and
+    // `match_elements` run before `retire_removed_nodes`, so the prompt launch and editor match
+    // still take off cleanly.
+    let root = col().key("draft").transition(rune::Transition::none()).grow(1.0).w_full();
     #[cfg(not(target_arch = "wasm32"))]
     let root = root.children(crate::egg::view::under(s).into_iter().flatten());
     let root = root
@@ -153,7 +121,7 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
         .child(above)
         .child(col().key("draft-column").w_full().px(24.0).center().child(content))
         .child(el().key("below").grow(0.7))
-        .children(super::home::tip::new_session(s, p));
+        .children((!has_first_run).then(|| super::home::tip::new_session(s, p)).flatten());
     #[cfg(not(target_arch = "wasm32"))]
     let root = root.children(crate::egg::view::over(s, p));
     root

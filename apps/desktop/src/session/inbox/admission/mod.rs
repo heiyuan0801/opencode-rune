@@ -250,7 +250,7 @@ impl App {
                 if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()
                     || session
                         .as_deref()
-                        .and_then(|sid| self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(sid))
+                        .and_then(|sid| self.kernel.slots.get(&crate::queue::QUEUE_OPS).for_server(self.checkout.active_untracked()).get(sid))
                         .is_some_and(|queue| queue.editing().is_some())
                 {
                     return None;
@@ -305,7 +305,7 @@ impl App {
             Action::Edit { id, .. } | Action::Steer(id) => {
                 let sid = session.as_deref()?;
                 if matches!(action, Action::Edit { .. })
-                    && self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(sid)?.editing() != Some(id.as_str())
+                    && self.kernel.slots.get(&crate::queue::QUEUE_OPS).for_server(self.checkout.active_untracked()).get(sid)?.editing() != Some(id.as_str())
                 {
                     return None;
                 }

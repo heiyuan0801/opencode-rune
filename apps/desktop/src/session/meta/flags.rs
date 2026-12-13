@@ -9,7 +9,7 @@
 //! the server-returned canonical `location.directory`. Each fetch carries a request id; a reply
 //! whose id no longer matches a pending entry is stale and ignored.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use opencode_kit::client::{FlagsOutcome, Request};
 use opencode_kit::servers::ServerKey;
@@ -72,6 +72,8 @@ struct FlagsPollStamp {
     flags_slot: (u64, u64),
     shows_sidebar: bool,
     settings_open: bool,
+    free_limit_active: bool,
+    connect_open: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,9 +182,9 @@ impl LocationFlags {
             Event::ConfigUpdated { server, raw_dir: Some(raw) } => {
                 self.entries.contains_key(&self.resolve_key(server, Some(raw))) || self.any(server, pending)
             }
-            Event::ConfigUpdated { server, raw_dir: None } | Event::ConnectionReplaced(server) => {
-                self.any(server, active)
-            }
+            Event::ConfigUpdated { server, raw_dir: None }
+            | Event::ModelsDevKilled(server)
+            | Event::ConnectionReplaced(server) => self.any(server, active),
             Event::ServerReconnected(server) => {
                 self.shown.contains_key(server) || self.any(server, active)
             }
@@ -208,6 +210,7 @@ enum Event {
     Hidden(ServerKey),
     Answered { server: ServerKey, req: u64, raw_dir: Option<String>, outcome: FlagsOutcome },
     ConfigUpdated { server: ServerKey, raw_dir: Option<String> },
+    ModelsDevKilled(ServerKey),
     LocationShutdown { server: ServerKey, raw_dir: String },
     ServerReconnected(ServerKey),
     /// The server's connection was replaced: replies to its in-flight fetches went to the old inbox.
@@ -325,7 +328,7 @@ fn step(state: &mut LocationFlags, event: Event, now: f64) -> Vec<Effect> {
             }
             keys.into_iter().map(|key| state.refresh(key)).collect()
         }
-        Event::ConfigUpdated { server, raw_dir: None } => {
+        Event::ConfigUpdated { server, raw_dir: None } | Event::ModelsDevKilled(server) => {
             // Refetch active entries, keeping their last values meanwhile; Dormant entries stay
             // untouched so an evicted location is not booted again (`solid-flag.test.ts:95-113`).
             let keys = state.keys(&server, |e| !matches!(e, FlagEntry::Dormant(_)));
@@ -436,6 +439,8 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
     }
     let shows_sidebar = s.shows_sidebar();
     let settings_open = s.settings_open();
+    let free_limit_active = crate::free_limit::is_active_untracked(s);
+    let connect_open = s.kernel.slots.try_untracked(&crate::connect::CONNECT).is_some_and(|c| c.is_open() || c.is_go_onboarding_open());
     let stamp = FlagsPollStamp {
         source: (rune::Tracked::id(&s.source), rune::Tracked::version(&s.source)),
         checkout: (rune::Tracked::id(s.checkout.tracked()), rune::Tracked::version(s.checkout.tracked())),
@@ -446,6 +451,8 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
         flags_slot: (s.kernel.slots.cell_id(&FLAGS), s.kernel.slots.version(&FLAGS)),
         shows_sidebar,
         settings_open,
+        free_limit_active,
+        connect_open,
     };
     let now = *s.clock;
     if let Some(cached) = s.kernel.slots.untracked(&FLAGS).poll_stamp.get()
@@ -457,7 +464,7 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
     let finish = |s: &App, mut stamp: FlagsPollStamp, check_shown: bool| {
         let store = s.kernel.slots.untracked(&FLAGS);
         let srv = crate::servers::runtime::active(s);
-        let default_due = (stamp.shows_sidebar || stamp.settings_open)
+        let default_due = (stamp.shows_sidebar || stamp.settings_open || stamp.free_limit_active || stamp.connect_open)
             .then(|| store.retry_due(srv, None))
             .flatten();
         let shown_due = check_shown
@@ -475,8 +482,8 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
         store.poll_stamp.set(Some(FlagsPollCache { stamp, retry_due }));
     };
     let server = crate::servers::runtime::active(s).clone();
-    if shows_sidebar {
-        // Sidebar multi-select reads default-location flags (`createSidebarMultiSelectEnabled`).
+    if shows_sidebar || free_limit_active || connect_open {
+        // Sidebar multi-select, the free-limit Go entry, and the Connect picker read default-location flags.
         apply(s, Event::EnsureDefault(server.clone()), Some(tx));
     }
     if settings_open {
@@ -502,7 +509,8 @@ pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
                 return false;
             }
             let d = s.draft_dir();
-            (!d.is_empty()).then(|| Some(d.to_owned()))
+            // Undefined directory reads the server's default Location (first-run.tsx, opencode#70458).
+            Some((!d.is_empty()).then(|| d.to_owned()))
         }
         Route::Home | Route::Automations | Route::ImageGen => None,
     };
@@ -521,14 +529,15 @@ pub(crate) fn answered(s: &mut App, req: u64, directory: Option<String>, outcome
     apply(s, Event::Answered { server, req, raw_dir: directory, outcome }, Some(tx));
 }
 
-/// Handles `config.updated` and `location.shutdown` SSE events (`packages/client/src/solid/data.ts:147-173`).
+/// Handles `config.updated`, `location.shutdown`, and `experimental.models-dev.killed` SSE events (`solid/data.ts`).
 pub(crate) fn on_sse_event(s: &mut App, ty: &str, data: &serde_json::Value) -> bool {
-    if !matches!(ty, "config.updated" | "location.shutdown") {
+    if !matches!(ty, "config.updated" | "location.shutdown" | "experimental.models-dev.killed") {
         return false;
     }
     let loc = data["eventLocation"]["directory"].as_str().filter(|d| !d.is_empty()).map(str::to_owned);
     let server = crate::servers::runtime::active(s).clone();
     let event = match (ty, loc) {
+        ("experimental.models-dev.killed", _) => Event::ModelsDevKilled(server),
         ("config.updated", raw_dir) => Event::ConfigUpdated { server, raw_dir },
         (_, Some(raw_dir)) => Event::LocationShutdown { server, raw_dir },
         (_, None) => return false,
@@ -577,10 +586,7 @@ pub(crate) fn flag(s: &App, session: &str, name: &str) -> bool {
             None => return false,
         },
     };
-    let server = crate::servers::runtime::active(s);
-    let store = s.kernel.slots.get(&FLAGS);
-    let key = store.resolve_key(server, directory);
-    store.entries.get(&key).and_then(FlagEntry::map).and_then(|m| m.get(name).copied()).unwrap_or(false)
+    flag_for_dir(s, directory, name)
 }
 
 /// The server's `full_codemode` flag (`packages/app/src/session/timeline/message-timeline.tsx:126`).
@@ -614,18 +620,176 @@ pub(crate) fn any_server_flag(s: &App, name: &str) -> bool {
     crate::servers::registry::list(s).iter().any(|e| check(&e.key()))
 }
 
-/// The server's opt-in `env_secrets` flag at the active composer's workspace directory
-/// (`packages/app/src/secrets/enabled.ts`).
+impl LocationFlags {
+    fn live_key_sets(
+        &self,
+        keep_servers: &[ServerKey],
+        live_dirs: &[(ServerKey, String)],
+    ) -> (HashSet<Key>, HashSet<(ServerKey, String)>) {
+        let mut live_keys = HashSet::with_capacity(live_dirs.len() + self.defaults.len() + self.shown.len());
+        let mut live_norms = HashSet::with_capacity(live_dirs.len());
+        for (srv, raw) in live_dirs {
+            if !keep_servers.contains(srv) {
+                continue;
+            }
+            if let Some(norm) = normalize_dir(raw) {
+                live_norms.insert((srv.clone(), norm));
+            }
+            live_keys.insert(self.resolve_key(srv, Some(raw)));
+        }
+        for (srv, canon) in &self.defaults {
+            if keep_servers.contains(srv) {
+                live_keys.insert(Key { server: srv.clone(), directory: Some(canon.clone()) });
+            }
+        }
+        for (srv, key) in &self.shown {
+            if keep_servers.contains(srv) {
+                live_keys.insert(key.clone());
+            }
+        }
+        (live_keys, live_norms)
+    }
+
+    fn has_prunable(&self, keep_servers: &[ServerKey], live_dirs: &[(ServerKey, String)]) -> bool {
+        let slack = |len: usize, cap: usize| (len == 0 && cap > 0) || cap > len.max(16).saturating_mul(2);
+        if slack(self.entries.len(), self.entries.capacity())
+            || slack(self.aliases.len(), self.aliases.capacity())
+            || slack(self.defaults.len(), self.defaults.capacity())
+            || slack(self.raw_dirs.len(), self.raw_dirs.capacity())
+            || slack(self.shown.len(), self.shown.capacity())
+        {
+            return true;
+        }
+        if self.shown.keys().any(|srv| !keep_servers.contains(srv))
+            || self.defaults.keys().any(|srv| !keep_servers.contains(srv))
+        {
+            return true;
+        }
+        let (live_keys, live_norms) = self.live_key_sets(keep_servers, live_dirs);
+        let kept_entry = |k: &Key, e: &FlagEntry| {
+            keep_servers.contains(&k.server)
+                && (k.directory.is_none() || live_keys.contains(k) || matches!(e, FlagEntry::Pending { .. }))
+        };
+        self.entries.iter().any(|(k, e)| !kept_entry(k, e))
+            || self.raw_dirs.keys().any(|k| !self.entries.get(k).is_some_and(|e| kept_entry(k, e)))
+            || self.aliases.iter().any(|((srv, req), canon)| {
+                if !keep_servers.contains(srv) {
+                    return true;
+                }
+                if live_norms.contains(&(srv.clone(), req.clone())) {
+                    return false;
+                }
+                let target = Key { server: srv.clone(), directory: Some(canon.clone()) };
+                !self.entries.get(&target).is_some_and(|e| kept_entry(&target, e))
+            })
+    }
+
+    fn prune_dead(&mut self, keep_servers: &[ServerKey], live_dirs: &[(ServerKey, String)]) -> bool {
+        let (live_keys, live_norms) = self.live_key_sets(keep_servers, live_dirs);
+        let before = self.entries.len() + self.aliases.len() + self.defaults.len() + self.raw_dirs.len() + self.shown.len();
+        self.shown.retain(|srv, _| keep_servers.contains(srv));
+        self.defaults.retain(|srv, _| keep_servers.contains(srv));
+        self.entries.retain(|k, e| {
+            keep_servers.contains(&k.server)
+                && (k.directory.is_none() || live_keys.contains(k) || matches!(e, FlagEntry::Pending { .. }))
+        });
+        self.raw_dirs.retain(|k, _| self.entries.contains_key(k));
+        self.aliases.retain(|(srv, req), canon| {
+            keep_servers.contains(srv)
+                && (live_norms.contains(&(srv.clone(), req.clone()))
+                    || self.entries.contains_key(&Key { server: srv.clone(), directory: Some(canon.clone()) }))
+        });
+        shrink_flag_map(&mut self.entries);
+        shrink_flag_map(&mut self.aliases);
+        shrink_flag_map(&mut self.defaults);
+        shrink_flag_map(&mut self.raw_dirs);
+        shrink_flag_map(&mut self.shown);
+        let after = self.entries.len() + self.aliases.len() + self.defaults.len() + self.raw_dirs.len() + self.shown.len();
+        if after != before {
+            self.poll_stamp.set(None);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Approximate heap bytes retained by `LocationFlags` tables, directory keys, and flag maps.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let btree_bytes = |map: &Flags| -> usize {
+            let mut n = map.len().saturating_mul(size_of::<String>() + size_of::<bool>() + 16);
+            for k in map.keys() {
+                n = n.saturating_add(k.capacity());
+            }
+            n
+        };
+        let key_bytes = |k: &Key| k.directory.as_ref().map_or(0, String::capacity);
+        let mut total = self.entries.capacity().saturating_mul(size_of::<Key>() + size_of::<FlagEntry>() + 1)
+            .saturating_add(self.aliases.capacity().saturating_mul(size_of::<(ServerKey, String)>() + size_of::<String>() + 1))
+            .saturating_add(self.defaults.capacity().saturating_mul(size_of::<ServerKey>() + size_of::<String>() + 1))
+            .saturating_add(self.raw_dirs.capacity().saturating_mul(size_of::<Key>() + size_of::<String>() + 1))
+            .saturating_add(self.shown.capacity().saturating_mul(size_of::<ServerKey>() + size_of::<Key>() + 1));
+        for (k, entry) in &self.entries {
+            total = total.saturating_add(key_bytes(k));
+            match entry {
+                FlagEntry::Loaded(m) => total = total.saturating_add(btree_bytes(m)),
+                FlagEntry::Dormant(m) | FlagEntry::Retry { previous: m, .. } => {
+                    if let Some(m) = m { total = total.saturating_add(btree_bytes(m)); }
+                }
+                FlagEntry::Pending { previous, shut, .. } => {
+                    if let Some(m) = previous { total = total.saturating_add(btree_bytes(m)); }
+                    total = total.saturating_add(shut.capacity().saturating_mul(size_of::<String>()));
+                    for s in shut { total = total.saturating_add(s.capacity()); }
+                }
+            }
+        }
+        for ((_, req), canon) in &self.aliases {
+            total = total.saturating_add(req.capacity()).saturating_add(canon.capacity());
+        }
+        for canon in self.defaults.values() {
+            total = total.saturating_add(canon.capacity());
+        }
+        for (k, raw) in &self.raw_dirs {
+            total = total.saturating_add(key_bytes(k)).saturating_add(raw.capacity());
+        }
+        for k in self.shown.values() {
+            total = total.saturating_add(key_bytes(k));
+        }
+        total
+    }
+}
+
+fn shrink_flag_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() {
+        if map.capacity() > 0 { map.shrink_to_fit(); }
+    } else if map.capacity() > map.len().max(16).saturating_mul(2) {
+        let len = map.len();
+        map.shrink_to(len);
+    }
+}
+
+/// Prunes dead directories and removed servers from `FLAGS` on maintenance/rest sweeps without
+/// bumping the tracked slot when clean.
+pub(crate) fn prune_maintenance(s: &mut App, keep_servers: &[ServerKey], live_dirs: &[(ServerKey, String)]) {
+    if s.kernel.slots.try_untracked(&FLAGS).is_some_and(|st| st.has_prunable(keep_servers, live_dirs)) {
+        let _ = s.kernel.slots.get_mut(&FLAGS).prune_dead(keep_servers, live_dirs);
+    }
+}
+
+/// Reads boolean flag `name` at `dir` (or the default location when `None`) on the active server.
+pub(crate) fn flag_for_dir(s: &App, dir: Option<&str>, name: &str) -> bool {
+    let store = s.kernel.slots.get(&FLAGS);
+    let key = store.resolve_key(crate::servers::runtime::active(s), dir.filter(|d| !d.is_empty()));
+    store.entries.get(&key).and_then(FlagEntry::map).and_then(|m| m.get(name).copied()).unwrap_or(false)
+}
+
+/// Whether the Go onboarding treatment arm is enabled on Desktop at the default location.
+pub(crate) fn go_onboarding(s: &App) -> bool { super::go_arm::enabled_for_dir(s, None) }
+
+/// Whether the Go onboarding treatment arm is enabled on Desktop at `dir` (or default location).
+pub(crate) fn go_onboarding_for_dir(s: &App, dir: Option<&str>) -> bool { super::go_arm::enabled_for_dir(s, dir) }
+
+/// The server's opt-in `env_secrets` flag at the active composer's workspace directory.
 pub(crate) fn env_secrets_for_composer(s: &App) -> bool {
     let dir = s.composer_directory();
-    let raw = (!dir.is_empty()).then_some(dir.as_str());
-    let server = crate::servers::runtime::active(s);
-    let store = s.kernel.slots.get(&FLAGS);
-    let key = store.resolve_key(server, raw);
-    store
-        .entries
-        .get(&key)
-        .and_then(FlagEntry::map)
-        .and_then(|m| m.get("env_secrets").copied())
-        .unwrap_or(false)
+    flag_for_dir(s, Some(dir.as_str()), "env_secrets")
 }

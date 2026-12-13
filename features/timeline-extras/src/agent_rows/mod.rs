@@ -150,6 +150,55 @@ impl Live {
         }
     }
 
+    /// Last 1 Hz polled wall clock while any running subagent tile is visible (`None` when idle).
+    #[inline]
+    pub fn polled_ms(&self) -> Option<i64> { self.polled }
+
+    #[inline]
+    fn prune_due(&self, now_clock: f64) -> bool {
+        self.ended_count > 0
+            && !matches!(self.next_prune_clock.get(), Some((a, d)) if now_clock.is_finite() && now_clock >= a && now_clock + 1e-6 < d)
+    }
+
+    /// True when the 1 Hz subagent clock is requested/due or an ended-entry prune is due at `now_clock`.
+    pub fn has_due_timer(&self, now_clock: f64) -> bool {
+        let clock_due = match self.wake.get() {
+            ClockWake::Idle => false,
+            ClockWake::Requested => true,
+            ClockWake::Armed { armed_at, due_clock, .. } => !now_clock.is_finite() || now_clock < armed_at || now_clock + 1e-6 >= due_clock,
+        };
+        clock_due || self.prune_due(now_clock)
+    }
+
+    /// True when subagent `id` currently has a `LiveRun::Running` observation.
+    #[inline]
+    pub fn is_child_running(&self, id: &str) -> bool {
+        matches!(self.runs.get(id), Some(LiveRun::Running { .. }))
+    }
+
+    /// Narrow stamp of live subagent step logs, start/end records, and run state for `id`.
+    pub fn child_stamp(&self, id: &str) -> u64 {
+        let steps = self.steps.get(id);
+        let began = self.began.get(id);
+        let run = self.runs.get(id);
+        let ends = self.ends.get(id);
+        if steps.is_none() && began.is_none() && run.is_none() && ends.is_none() {
+            return 0;
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        (
+            steps.map(|l| (l.list.len(), l.dropped, l.dropped_at, l.list.back().map(|(at, s)| (*at, s.as_str())))),
+            began.copied(),
+            run.map(|r| match r {
+                LiveRun::Running { started_at } => (1u8, *started_at, false, None),
+                LiveRun::Ended { ended_at, outcome } => (2u8, *ended_at, outcome.is_failed(), outcome.error()),
+            }),
+            ends.map(|e| (e.len(), e.back().copied())),
+        )
+            .hash(&mut h);
+        h.finish().max(1)
+    }
+
     fn ended_run(&self, id: &str) -> Option<(i64, &RunOutcome)> {
         match self.runs.get(id) {
             Some(LiveRun::Ended { ended_at, outcome }) => Some((*ended_at, outcome)),
@@ -441,20 +490,7 @@ pub fn poll(host: &mut dyn AgentRowsHost, tx: &mut Tx) -> bool {
     let mut cached_now_ms: Option<i64> = None;
     // Skip `SystemTime::now()` for 1-hour expiry unless at least one ended entry exists and its
     // monotonic `tx.clock()` deadline has elapsed (or has not been anchored yet).
-    let needs_prune_check = {
-        let rows = host.agent_rows();
-        if rows.ended_count == 0 {
-            false
-        } else {
-            !matches!(
-                rows.next_prune_clock.get(),
-                Some((armed_at, due_clock))
-                    if now_clock.is_finite()
-                        && now_clock >= armed_at
-                        && now_clock + 1e-6 < due_clock
-            )
-        }
-    };
+    let needs_prune_check = host.agent_rows().prune_due(now_clock);
     if needs_prune_check {
         let now = host.now_ms();
         cached_now_ms = Some(now);

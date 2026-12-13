@@ -1,6 +1,6 @@
 //! Model picker sections, supplier rail entries, WeiLai group summaries, and provider ordering.
 
-use crate::pickers::order::{collapse_aliases, dedup_aliases, newest_first};
+use crate::pickers::order::{balance_twins, collapse_aliases, dedup_aliases, newest_first};
 use crate::pickers::{Item, Model, ModelVendorFilter, Pickers, search};
 
 /// Whether `provider` belongs to WeiLai.Chat (either its direct API key provider or a group).
@@ -108,6 +108,24 @@ pub(crate) fn weilai_groups(pk: &Pickers) -> Vec<(String, String, usize)> {
     groups
 }
 
+fn score_model<'a>(query: &str, m: &'a Model) -> Option<(i64, &'a Model)> {
+    let label = if is_weilai(m.provider()) { "WeiLai" } else { m.provider() };
+    let fields = [m.name.as_ref(), m.group.as_ref(), label, m.provider(), m.id()];
+    search::score(query, &fields).map(|score| (score, m))
+}
+
+fn is_exact_name_or_id(query: &str, m: &Model) -> bool {
+    let needle = search::normalize(query);
+    if needle.is_empty() {
+        return false;
+    }
+    let tight = needle.replace(' ', "");
+    [m.name.as_ref(), m.id()].into_iter().any(|field| {
+        let text = search::normalize(field);
+        text == needle || text.replace(' ', "") == tight
+    })
+}
+
 /// Groups `models` by provider id in the order each provider first appears.
 fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(String, Vec<&'a Model>)> {
     let mut out: Vec<(String, Vec<&'a Model>)> = Vec::new();
@@ -123,6 +141,7 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
 /// Models organized strictly by **Supplier → (WeiLai Group) → Model**, filtered by the active
 /// left-rail supplier / WeiLai group tab and optional search query.
 pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
+    let balance = balance_twins(&pk.catalog.models);
     let item = |m: &Model| {
         let heading = if is_weilai(m.provider()) && m.provider().starts_with("weilai-chat-group-") {
             format!("WeiLai · {}", m.group)
@@ -136,44 +155,65 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
             heading,
             note: String::new(),
             free: m.free(),
+            balance: m.provider() == "opencode" && balance.contains(m.id()),
             latest: m.latest(),
             workspace: None,
         }
     };
     let current = &pk.standard_key(current);
     let searching = !pk.search.text.trim().is_empty();
-    let filter = &pk.vendor_filter;
-
+    let matches_provider = |m: &Model| match pk.provider_filter.as_deref() {
+        Some(provider) => m.provider() == provider,
+        None => matches_vendor(m.provider(), &pk.vendor_filter, searching),
+    };
     let raw_groups = if searching {
-        let hits = pk
-            .catalog
-            .models
-            .iter()
-            .filter(|m| !m.is_speed() && pk.visible(m) && matches_vendor(m.provider(), filter, true))
-            .filter_map(|m| {
-                let vendor_label = if is_weilai(m.provider()) { "WeiLai" } else { m.provider() };
-                let fields = [m.name.as_ref(), m.group.as_ref(), vendor_label, m.provider(), m.id()];
-                search::score(&pk.search.text, &fields).map(|score| (score, m))
-            });
-        let mut kept: Vec<(usize, i64, &Model)> = collapse_aliases(hits, current, &pk.prefs)
+        let visible_hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
+            .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m))
+            .filter_map(|m| score_model(&pk.search.text, m))
+            .collect();
+        let has_named_visible = visible_hits.iter().any(|(score, _)| search::named(*score));
+        let hidden_hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
+            .filter(|m| pk.discoverable_in_search(m) && matches_provider(m))
+            .filter(|m| !has_named_visible || search::score(&pk.search.text, &[m.name.as_ref(), m.id()]).is_some_and(search::named))
+            .filter_map(|m| score_model(&pk.search.text, m))
+            .filter(|(score, _)| search::named(*score))
+            .collect();
+        let hits: Vec<(i64, &Model)> = if has_named_visible {
+            visible_hits.into_iter().chain(hidden_hits).collect()
+        } else if !hidden_hits.is_empty() {
+            hidden_hits
+        } else {
+            visible_hits
+        };
+        let mut kept: Vec<(usize, u8, i64, &Model)> = collapse_aliases(hits, current, &pk.prefs)
             .into_iter()
             .enumerate()
-            .map(|(seq, (score, m))| (seq, score, m))
+            .map(|(seq, (score, m))| {
+                let tier = if pk.visible(m) {
+                    if search::named(score) { 2 } else { 0 }
+                } else if is_exact_name_or_id(&pk.search.text, m) {
+                    2
+                } else {
+                    1
+                };
+                (seq, tier, score, m)
+            })
             .collect();
         kept.sort_unstable_by(|a, b| {
-            cmp_provider_rank(a.2, b.2)
+            cmp_provider_rank(a.3, b.3)
                 .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| newest_first(a.2, b.2))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| newest_first(a.3, b.3))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        group_by_provider(kept.into_iter().map(|(_, _, m)| m))
+        group_by_provider(kept.into_iter().map(|(_, _, _, m)| m))
     } else {
         let prefs = &pk.prefs;
         let mut rest: Vec<(usize, &Model)> = dedup_aliases(
             pk.catalog
                 .models
                 .iter()
-                .filter(|m| !m.is_speed() && pk.visible(m) && matches_vendor(m.provider(), filter, false)),
+                .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m)),
             current,
             prefs,
         )

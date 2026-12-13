@@ -9,18 +9,27 @@ if (needsSlash) location.replace(`${location.pathname}/${location.search}${locat
 // a moment later too. Until it's here the page shows nothing that has words.
 /* bounded-response-reader */
 // When `scripts/web-page.mjs` runs, it injects `crates/ureq-web/src/body.js` above (`boundedBody`).
-// Keep an inline fallback with identical limits and `{ status, headers, body }` shape so
-// `startFirstReads()` still works if this script is loaded directly without that build step.
-const readBoundedBody = typeof boundedBody === 'function' ? boundedBody : async function (response, url) {
+// Keep an inline fallback with identical limits and
+// `{ status, headers, body, type, redirected, exceeded, limit, length }` shape so
+// `startFirstReads()` and `knock()` still work if this script is loaded directly without that build step.
+const readBoundedBody = typeof boundedBody === 'function' ? boundedBody : async function (response, url, maxBytes) {
+  if (response.type === 'opaqueredirect') {
+    return { status: 302, headers: [], body: new Uint8Array(0), type: 'opaqueredirect', redirected: true, exceeded: false, limit: 0, length: null };
+  }
   const path = new URL(url, location.href).pathname;
   const message = /\/api\/session\/[^/]+\/message(?:\/|$)/.test(path);
   const single = message && (/[?&]limit=1(?:&|$)/.test(url) || /\/api\/session\/[^/]+\/message\/[^/?]+$/.test(path));
-  const large = path.includes('/api/fs/read/') && /\.(?:docx|xlsx|pptx|pdf)$/i.test(path);
-  const limit = response.status >= 300 ? 65536 : single ? 64 << 20 : message ? 32 << 20 : large ? 64 << 20 : path.includes('/api/fs/read/') ? 16 << 20 : 64 << 20;
-  const length = Number(response.headers.get('content-length'));
-  const budget = response.status >= 300 ? limit : length > limit ? (message ? 8192 : 0) : limit + 1;
+  const explicit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0 ? Math.floor(maxBytes) : null;
+  const defaultLimit = single ? 64 << 20 : message ? 32 << 20 : 64 << 20;
+  const limit = response.status >= 300 ? 65536 : explicit !== null ? explicit : defaultLimit;
+  const rawLength = response.headers.get('content-length');
+  const parsedLength = rawLength !== null && rawLength.trim() !== '' ? Number(rawLength) : NaN;
+  const length = Number.isFinite(parsedLength) && parsedLength >= 0 ? parsedLength : null;
+  const declaredOver = response.status < 300 && length !== null && length > limit;
+  const budget = response.status >= 300 ? limit : declaredOver ? (message ? 8192 : 0) : limit + 1;
   const chunks = [];
   let size = 0;
+  let truncated = declaredOver;
   if (response.body) {
     const reader = response.body.getReader();
     try {
@@ -31,13 +40,28 @@ const readBoundedBody = typeof boundedBody === 'function' ? boundedBody : async 
         chunks.push(n === value.length ? value : value.slice(0, n));
         size += n;
       }
-      if (size === budget) await reader.cancel();
+      if (size === budget) {
+        if (response.status < 300 && !declaredOver && size > limit) {
+          truncated = true;
+        }
+        await reader.cancel();
+      }
     } finally { reader.releaseLock(); }
   }
+  const exceeded = response.status < 300 && (declaredOver || truncated || size > limit);
   const body = new Uint8Array(size);
   let pos = 0;
   for (const chunk of chunks) { body.set(chunk, pos); pos += chunk.length; }
-  return { status: response.status, headers: [...response.headers], body };
+  return {
+    status: response.status,
+    headers: [...response.headers],
+    body,
+    type: response.type ?? 'default',
+    redirected: !!response.redirected,
+    exceeded,
+    limit,
+    length,
+  };
 };
 const PAGE = JSON.parse(document.querySelector('#page')?.textContent ?? '{}');
 const isPlayground = PAGE.playground === true;
@@ -439,13 +463,14 @@ let password = rawCredential?.trim() || null;
 if (!needsSlash && (rawPassword !== null || rawAuthToken !== null)) {
   params.delete('password');
   params.delete('auth_token');
-  history.replaceState(null, '', location.pathname + (params.size ? `?${params}` : ''));
+  const q = params.toString();
+  history.replaceState(null, '', location.pathname + (q ? `?${q}` : '') + location.hash);
 }
 // The module, fetched and stream-compiled as the page starts so every supported browser
 // (including Safari/WebKit) compiles Wasm in the background during `/api/info`, sign-in, i18n,
 // and `app.js` loading, while keeping compiled code beside its HTTP cache copy. Nothing else
 // reads or clones the fetch response (a clone kept ~58 MB alive until the next GC).
-const wasmUrl = new URL('app_bg.wasm', import.meta.url);
+const wasmUrl = new URL(PAGE.build ? `app_bg.wasm?v=${PAGE.build}` : 'app_bg.wasm', import.meta.url);
 const download = url => fetch(url);
 const OFFLINE_RELOAD_KEY = 'opencode-rune.offline-module-reload';
 let loadedAppModule = null;
@@ -637,18 +662,38 @@ if (warmState.kind === 'active' && wasmLoad) {
     initialLanes.forEach((worker, lane) => run(worker, lane));
   }, () => stopWarming());
 }
-const originOf = url => URL.parse(url)?.origin ?? '';
+// `URL.parse` landed in Safari 18 / Chrome 126 / Firefox 126; guard with `new URL` so
+// pre-17.4 iOS Safari reaches the localized `needsJspi` error instead of throwing a `TypeError`.
+const parseUrl = (input, base) => {
+  try {
+    return base === undefined ? new URL(input) : new URL(input, base);
+  } catch {
+    return null;
+  }
+};
+const originOf = url => parseUrl(url)?.origin ?? '';
 const isSameOrigin = url => !!location.origin && location.origin !== 'null' && originOf(url) === location.origin;
 const loopback = host => ['localhost', '127.0.0.1', '[::1]'].includes(host);
 const basic = pw => `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(`opencode:${pw.trim()}`)))}`;
 const authOf = pw => pw?.trim() ? basic(pw) : '';
-const isBlockedHttp = base => location.protocol === 'https:' && /^http:\/\//i.test(base) && !loopback(URL.parse(base)?.hostname ?? '');
+const isBlockedHttp = base => location.protocol === 'https:' && /^http:\/\//i.test(base) && !loopback(parseUrl(base)?.hostname ?? '');
 // Explicit state for pre-started API reads handed off via `window.opencodeStarted`:
-// `{ kind: 'idle' } | { kind: 'active', base, auth, controller, map }`.
+// `{ kind: 'idle' } | { kind: 'active', base, auth, controllers, map }`.
 let firstReads = { kind: 'idle' };
+let lastKnockInfo = null;
+function stashKnockInfo(map, base, auth) {
+  if (!lastKnockInfo || lastKnockInfo.base !== base || lastKnockInfo.auth !== auth) return;
+  const done = lastKnockInfo.done;
+  map.set(`${base}/api/info`, {
+    auth,
+    controller: new AbortController(),
+    promise: Promise.resolve(done),
+    done,
+  });
+}
 function clearFirstReads() {
   if (firstReads.kind === 'active') {
-    firstReads.controller.abort();
+    for (const controller of firstReads.controllers) controller.abort();
     firstReads = { kind: 'idle' };
   }
   delete window.opencodeStarted;
@@ -657,43 +702,50 @@ function clearFirstReads() {
 // buffers (up to 32 MiB) can be garbage-collected instead of pinned for the tab's lifetime.
 function releaseFirstReads() {
   firstReads = { kind: 'idle' };
+  lastKnockInfo = null;
 }
-// The app's first reads (`boot.rs`'s FIRST_READS; keep the session list path in sync with
-// `opencode_kit::client::SESSION_INDEX_PATH`, and the `?session=` page size in sync with
-// `session_pages::LATEST` in `crates/opencode-runtime/src/machines/pages.rs` and `newest_page`
-// in `apps/desktop/src/workspace/lifecycle/launch/boot.rs`). Fired speculatively alongside
-// `knockAny()` when the target server is known and reused in `boot()` if auth matches, or
-// aborted and discarded cleanly on 401/error.
+// Tier-0 lightweight first reads only (3-4 requests, leaving room under HTTP/1.1's 6-socket
+// per-origin limit so `/api/info` and the active session never queue behind `/api/{model,agent,
+// provider,config}`). Keep the session list path in sync with `opencode_kit::client::SESSION_INDEX_PATH`
+// and the `?session=` page size in sync with `session_pages::LATEST` (`crates/opencode-runtime/src/
+// machines/pages.rs`). Fired alongside `knockAny()` (after `knock` claims socket #1) and reused in
+// `boot()` if auth matches, or aborted and discarded cleanly on 401/error.
 function startFirstReads(targetServer = server ?? params.get('server'), targetPassword = password) {
   const base = (targetServer ?? '').trim().replace(/\/+$/, '');
   if (!base || isBlockedHttp(base)) return;
   const auth = authOf(targetPassword);
   if (firstReads.kind === 'active' && firstReads.base === base && firstReads.auth === auth && window.opencodeStarted === firstReads.map) {
+    stashKnockInfo(firstReads.map, base, auth);
     return;
   }
   clearFirstReads();
-  const controller = new AbortController();
   const fetchCredentials = isSameOrigin(base) ? 'include' : 'same-origin';
-  const paths = ['/api/project', '/api/session?parentID=null&archived=false&order=desc&limit=500', '/api/model', '/api/agent', '/api/provider', '/api/session/active', '/api/config'];
+  const paths = ['/api/project', '/api/session?parentID=null&archived=false&order=desc&limit=500', '/api/session/active'];
   const rawSid = (params.get('session')?.trim() ?? '').replace(/^@session:/, '');
   const sessionPath = /^ses_[A-Za-z0-9_-]+$/.test(rawSid) ? `/api/session/${encodeURIComponent(rawSid)}/message?limit=12&order=desc` : null;
   if (sessionPath) paths.push(sessionPath);
+  const controllers = [];
   const map = new Map();
+  stashKnockInfo(map, base, auth);
   for (const path of paths) {
     const url = base + path;
     const headers = auth ? { Authorization: auth } : {};
     // Match `Server::read_message_page(..., explicit_open = true)` (`crates/opencode-kit/src/client/http.rs`).
     if (path === sessionPath) headers['X-OpenCode-Capabilities'] = 'experimental-media-uri';
-    // Read whole as it comes: `done` holds the answer once it's in, so the app takes it at once
-    // (`ureq_web::Started`), usually before its first frame.
-    const entry = { auth, done: undefined };
-    entry.promise = fetch(url, { headers, credentials: fetchCredentials, signal: controller.signal }).then(async (r) => {
-      // Only discard 401/403 while `map` is still speculative (`window.opencodeStarted === map`).
-      // Once Wasm has adopted `map`, preserve `{ status, headers, body }` so `ureq_web` observes
-      // the real HTTP status instead of turning it into a transient `CONN_FAILED`.
-      if ((r.status === 401 || r.status === 403) && window.opencodeStarted === map) {
+    // Per-entry AbortController so timing out one slow endpoint in `ureq_web` never aborts
+    // healthy prefetches. `done` holds the answer once it's in, so Wasm takes it in 0 ms.
+    const controller = new AbortController();
+    controllers.push(controller);
+    const entry = { auth, controller, promise: null, done: undefined };
+    entry.promise = fetch(url, { headers, credentials: fetchCredentials, cache: 'no-store', redirect: 'manual', signal: controller.signal }).then(async (r) => {
+      // Only discard 401/403 and opaque/explicit 3xx redirects while `map` is still speculative
+      // (`window.opencodeStarted === map`). Once Wasm has adopted `map`, preserve
+      // `{ status, headers, body, type, redirected }` so `ureq_web` surfaces HTTP 3xx / 401 / 403
+      // directly instead of turning them into `CONN_FAILED`.
+      const isRedirect = r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400);
+      if ((isRedirect || r.status === 401 || r.status === 403) && window.opencodeStarted === map) {
         map.delete(url);
-        throw new Error(`http status: ${r.status}`);
+        throw new Error(isRedirect ? `redirected: ${r.status || 302}` : `http status: ${r.status}`);
       }
       entry.done = await readBoundedBody(r, url);
       return entry.done;
@@ -705,7 +757,7 @@ function startFirstReads(targetServer = server ?? params.get('server'), targetPa
     });
     map.set(url, entry);
   }
-  firstReads = { kind: 'active', base, auth, controller, map };
+  firstReads = { kind: 'active', base, auth, controllers, map };
   window.opencodeStarted = map;
 }
 // True once we know this page is hosted directly by an OpenCode server (same-origin `/api/info`
@@ -733,9 +785,13 @@ function postDiag(payload) {
 }
 const unstarted = (stage, words) => postDiag({ stage, source: String(words ?? '').slice(0, 300), ua: navigator.userAgent, standalone: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true });
 // Explicit service-worker update prompt state:
-// `{ kind: 'idle' } | { kind: 'ready', worker: ServiceWorker } | { kind: 'dismissed', worker: ServiceWorker } | { kind: 'applying', worker: ServiceWorker } | { kind: 'reloading' }`.
+// `{ kind: 'idle' } | { kind: 'ready', worker: ServiceWorker } | { kind: 'dismissed', worker: ServiceWorker } | { kind: 'applying', worker: ServiceWorker } | { kind: 'superseded' } | { kind: 'supersededDismissed' } | { kind: 'reloading' }`.
 let swUpdate = { kind: 'idle' };
 let swControlWired = false;
+// Track the exact controller identity observed when this page booted so first-install activation
+// (initial controller === null) and duplicate events for the same controller never prompt reload.
+let activeSwController = navigator.serviceWorker?.controller ?? null;
+let activeSwScriptUrl = activeSwController?.scriptURL ?? null;
 const expectedSwScope = new URL('./', location.href).href;
 const watchedRegistrations = new WeakSet();
 const trackedWorkers = new WeakSet();
@@ -743,10 +799,17 @@ const updateBar = document.querySelector('#update');
 const updateReloadBtn = document.querySelector('#update-reload');
 const updateDismissBtn = document.querySelector('#update-dismiss');
 
+function reportClientBuildToSw(controller) {
+  if (!controller || !PAGE.build) return;
+  try {
+    controller.postMessage({ type: 'CLIENT_BUILD', build: PAGE.build });
+  } catch {}
+}
+
 function stepSwUpdate(state, event) {
   switch (event.type) {
     case 'waiting':
-      if (!event.worker || state.kind === 'reloading' || state.kind === 'applying') {
+      if (!event.worker || state.kind === 'reloading' || state.kind === 'applying' || state.kind === 'superseded') {
         return { state, effect: 'none' };
       }
       if ((state.kind === 'ready' || state.kind === 'dismissed') && state.worker === event.worker) {
@@ -754,17 +817,33 @@ function stepSwUpdate(state, event) {
       }
       return { state: { kind: 'ready', worker: event.worker }, effect: 'show' };
     case 'dismiss':
-      if (state.kind !== 'ready') return { state, effect: 'none' };
-      return { state: { kind: 'dismissed', worker: state.worker }, effect: 'hide' };
+      if (state.kind === 'ready') {
+        return { state: { kind: 'dismissed', worker: state.worker }, effect: 'hide' };
+      }
+      if (state.kind === 'superseded') {
+        return { state: { kind: 'supersededDismissed' }, effect: 'hide' };
+      }
+      return { state, effect: 'none' };
     case 'reload':
+      if (state.kind === 'superseded') {
+        return { state: { kind: 'reloading' }, effect: 'reload' };
+      }
       if (state.kind !== 'ready') return { state, effect: 'none' };
       if (state.worker.state === 'activated' || event.controller === state.worker) {
         return { state: { kind: 'reloading' }, effect: 'reload' };
       }
       return { state: { kind: 'applying', worker: state.worker }, effect: 'skipWaiting', worker: state.worker };
     case 'controllerchange':
-      if (state.kind !== 'applying') return { state, effect: 'none' };
-      return { state: { kind: 'reloading' }, effect: 'reload' };
+      if (state.kind === 'reloading') return { state, effect: 'none' };
+      if (state.kind === 'applying') {
+        return { state: { kind: 'reloading' }, effect: 'reload' };
+      }
+      // Only treat `controllerchange` as a sibling-tab upgrade when an existing active controller
+      // was replaced by a genuinely different ServiceWorker instance.
+      if (event.replaced) {
+        return { state: { kind: 'superseded' }, effect: 'show' };
+      }
+      return { state, effect: 'none' };
     case 'redundant':
       if ((state.kind === 'ready' || state.kind === 'dismissed' || state.kind === 'applying') && state.worker === event.worker) {
         return { state: { kind: 'idle' }, effect: 'hide' };
@@ -797,12 +876,33 @@ function dispatchSwUpdate(event) {
   }
 }
 
+function observeControllerChange(sw) {
+  const next = sw.controller ?? null;
+  if (!next) return;
+  const prev = activeSwController;
+  const prevUrl = activeSwScriptUrl;
+  activeSwController = next;
+  activeSwScriptUrl = next.scriptURL ?? null;
+  reportClientBuildToSw(next);
+  // First-install activation (`prev === null`) or duplicate signal for the identical controller.
+  if (!prev || next === prev) return;
+  const replaced = next !== prev || (prevUrl !== null && activeSwScriptUrl !== prevUrl);
+  dispatchSwUpdate({ type: 'controllerchange', replaced });
+}
+
 function watchServiceWorkerRegistration(reg) {
   const sw = navigator.serviceWorker;
   if (!reg || !sw || reg.scope !== expectedSwScope) return;
+  if (sw.controller) {
+    if (!activeSwController) {
+      activeSwController = sw.controller;
+      activeSwScriptUrl = sw.controller.scriptURL ?? null;
+    }
+    reportClientBuildToSw(sw.controller);
+  }
   if (!swControlWired) {
     swControlWired = true;
-    sw.addEventListener('controllerchange', () => dispatchSwUpdate({ type: 'controllerchange' }));
+    sw.addEventListener('controllerchange', () => observeControllerChange(sw));
     if (updateReloadBtn) updateReloadBtn.onclick = () => dispatchSwUpdate({ type: 'reload', controller: sw.controller ?? null });
     if (updateDismissBtn) updateDismissBtn.onclick = () => dispatchSwUpdate({ type: 'dismiss' });
   }
@@ -813,7 +913,7 @@ function watchServiceWorkerRegistration(reg) {
       if (worker.state === 'installed' && sw.controller) {
         dispatchSwUpdate({ type: 'waiting', worker });
       } else if (worker.state === 'activated' && sw.controller === worker) {
-        dispatchSwUpdate({ type: 'controllerchange' });
+        observeControllerChange(sw);
       } else if (worker.state === 'redundant') {
         dispatchSwUpdate({ type: 'redundant', worker });
       }
@@ -1117,13 +1217,118 @@ if (offlineRetryBtn) {
   offlineRetryBtn.onclick = () => dispatchOffline({ type: 'retry' });
 }
 
+const OPTIMISTIC_SKIP_KEY = 'opencode-rune.optimistic-skip';
+const OPTIMISTIC_REJECT_KEY = 'opencode-rune.optimistic-reject';
+function canWriteOptimisticSkip() {
+  try {
+    if (sessionStorage.getItem(OPTIMISTIC_SKIP_KEY) === '1') return false;
+    const probeKey = `${OPTIMISTIC_SKIP_KEY}.probe`;
+    sessionStorage.setItem(probeKey, '1');
+    const ok = sessionStorage.getItem(probeKey) === '1';
+    sessionStorage.removeItem(probeKey);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+function markOptimisticSkip(rejection = null) {
+  try {
+    sessionStorage.setItem(OPTIMISTIC_SKIP_KEY, '1');
+    if (rejection) sessionStorage.setItem(OPTIMISTIC_REJECT_KEY, JSON.stringify(rejection));
+    else sessionStorage.removeItem(OPTIMISTIC_REJECT_KEY);
+    return sessionStorage.getItem(OPTIMISTIC_SKIP_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+function clearOptimisticSkip() {
+  try {
+    sessionStorage.removeItem(OPTIMISTIC_SKIP_KEY);
+    sessionStorage.removeItem(OPTIMISTIC_REJECT_KEY);
+  } catch {}
+}
+function takeOptimisticRejection() {
+  try {
+    const raw = sessionStorage.getItem(OPTIMISTIC_REJECT_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(OPTIMISTIC_REJECT_KEY);
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && typeof parsed.at === 'string' && typeof parsed.kind === 'string'
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+function forgetRememberedServer(at) {
+  try {
+    if (localStorage.getItem(SERVER_KEY) === at) localStorage.removeItem(SERVER_KEY);
+  } catch {}
+  if (readCookie(SERVER_COOKIE) === at) writeCookie(SERVER_COOKIE, null);
+}
+const hasCachedProfileState = () => {
+  try {
+    return localStorage.getItem('opencode.global.dat:rune.settings') !== null
+      || localStorage.getItem('opencode.global.dat:settings.v3') !== null
+      || localStorage.getItem('opencode.global.dat:layout') !== null;
+  } catch {
+    return false;
+  }
+};
+// Explicit optimistic-boot verification state machine:
+// `{ kind: 'idle' } | { kind: 'pending', at, given, restoreUrl } | { kind: 'startedOptimistic', at, given, restoreUrl } | { kind: 'verified' } | { kind: 'rejected' }`.
+let bootGate = { kind: 'idle' };
+let bootSeq = 0;
+
+function stepBootGate(state, event) {
+  switch (event.type) {
+    case 'beginOptimistic':
+      return { state: { kind: 'pending', at: event.at, given: event.given, restoreUrl: event.restoreUrl }, action: 'none' };
+    case 'startApp':
+      if (state.kind === 'rejected') return { state, action: 'abortBoot' };
+      if (state.kind === 'pending') {
+        return {
+          state: { kind: 'startedOptimistic', at: state.at, given: state.given, restoreUrl: state.restoreUrl },
+          action: 'startOptimisticApp',
+        };
+      }
+      return { state: { kind: 'verified' }, action: 'startApp' };
+    case 'verifyOk':
+      return { state: { kind: 'verified' }, action: 'clearSkip' };
+    case 'reject':
+      if (state.kind === 'startedOptimistic') {
+        return { state: { kind: 'rejected' }, action: 'reloadForAuth' };
+      }
+      return { state: { kind: 'rejected' }, action: 'abortBoot' };
+    case 'reset':
+      return { state: { kind: 'idle' }, action: 'none' };
+    default:
+      return { state, action: 'none' };
+  }
+}
+
+function dispatchBootGate(event) {
+  const { state, action } = stepBootGate(bootGate, event);
+  bootGate = state;
+  if (action === 'clearSkip') clearOptimisticSkip();
+  return action;
+}
+
 async function boot() {
+  const seq = ++bootSeq;
   stage(isPlayground ? 'playground' : 'signedin', isPlayground ? 'preview' : signIn);
   setStatus({ kind: 'loading' });
   let drawn = false;
   let compiled = false;
   let currentLoad = null;
   const onDrawn = () => { drawn = true; };
+  const abortPendingBoot = () => {
+    document.removeEventListener('runepresent', onDrawn);
+    if (noFrameTimer !== null) {
+      clearTimeout(noFrameTimer);
+      noFrameTimer = null;
+    }
+  };
   document.addEventListener('runepresent', onDrawn, { once: true });
   if (noFrameTimer !== null) {
     clearTimeout(noFrameTimer);
@@ -1131,9 +1336,15 @@ async function boot() {
   }
   if (!isPlayground) {
     noFrameTimer = setTimeout(() => { if (!drawn) unstarted('no-frame-45s', status?.textContent ?? ''); }, 45000);
-    // Only a head start: reuses an in-flight speculative batch for the same `(server, auth)` or
-    // starts one now before messages finish loading.
-    try { startFirstReads(); } catch {}
+    // Keep pre-started Tier-0 reads when `knock()` validated 200 OK or is in flight for an
+    // optimistic returning-user boot; discard speculative reads on an unreachable server.
+    if (bootGate.kind === 'pending') {
+      try { startFirstReads(bootGate.at, bootGate.given); } catch {}
+    } else if (serverVerified) {
+      try { startFirstReads(); } catch {}
+    } else {
+      clearFirstReads();
+    }
   }
   try {
     // The app's work waits on the network on fibers (JS Promise Integration).
@@ -1156,12 +1367,34 @@ async function boot() {
     }
     currentLoad = wasmLoad;
     const { app } = await currentLoad.ready;
+    if (seq !== bootSeq || bootGate.kind === 'rejected') {
+      abortPendingBoot();
+      return;
+    }
     compiled = true;
     autoRetriedOffline = false;
     modulePoisoned = false;
     clearOfflineReloadGuard();
     stage('compiled');
     await localeLoadPromise;
+    if (seq !== bootSeq || bootGate.kind === 'rejected') {
+      abortPendingBoot();
+      return;
+    }
+    const startAction = dispatchBootGate({ type: 'startApp' });
+    if (startAction === 'abortBoot') {
+      abortPendingBoot();
+      return;
+    }
+    const optimisticAt = startAction === 'startOptimisticApp' ? bootGate.at : null;
+    const startPassword = startAction === 'startOptimisticApp' ? bootGate.given : password;
+    if (startAction === 'startOptimisticApp') {
+      // Keep URL & `server` untouched until `app.start()` actually launches so pre-start
+      // rejections leave zero optimistic connection state behind.
+      server = bootGate.at;
+      params.set('server', bootGate.at);
+      history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+    }
     // Terminate any remaining warming workers before Frame 0 begins so background V8 workers
     // never compete with `app.start()` for CPU or linear memory.
     stopWarming();
@@ -1169,7 +1402,7 @@ async function boot() {
     // atomically. Then the page offers to stay signed in, once, if this open came with a password;
     // then the preview notice, until its OK is pressed once (suppressed when hosted directly by
     // an OpenCode server).
-    const offer = !isPlayground && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
+    const offer = !isPlayground && startAction !== 'startOptimisticApp' && signIn === 'offer' && !readJson(DECLINED_KEY, []).includes(server) ? { server, password } : null;
     document.addEventListener('runepresent', () => {
       if (noFrameTimer !== null) {
         clearTimeout(noFrameTimer);
@@ -1177,6 +1410,7 @@ async function boot() {
       }
       stopWarming();
       clearWasmMismatchReloadGuard();
+      if (bootGate.kind === 'verified' || bootGate.kind === 'idle') clearOptimisticSkip();
       dispatchOffline({ type: 'clear' });
       offlineBox?.remove();
       setStatus({ kind: 'done' });
@@ -1190,7 +1424,7 @@ async function boot() {
       const notice = () => {
         const box = document.querySelector('#notice');
         if (!box) return;
-        if (hostedByServer) { box.remove(); return; }
+        if (hostedByServer || (optimisticAt && isSameOrigin(optimisticAt))) { box.remove(); return; }
         try { if (localStorage.getItem(NOTICE_KEY)) { box.remove(); return; } } catch {}
         box.style.display = 'block';
         box.querySelector('button').onclick = () => {
@@ -1217,15 +1451,12 @@ async function boot() {
         notice();
       };
     }, { once: true });
-    app.start(isPlayground ? undefined : (password ?? undefined));
+    app.start(isPlayground ? undefined : (startPassword ?? undefined));
     releaseFirstReads();
     password = null;
   } catch (error) {
-    document.removeEventListener('runepresent', onDrawn);
-    if (noFrameTimer !== null) {
-      clearTimeout(noFrameTimer);
-      noFrameTimer = null;
-    }
+    abortPendingBoot();
+    if (seq !== bootSeq || bootGate.kind === 'rejected') return;
     stopWarming();
     clearFirstReads();
     const failedLoad = currentLoad;
@@ -1332,12 +1563,15 @@ function cookieKept() {
   try { return JSON.parse(readCookie(COOKIE) ?? '{}') ?? {}; } catch { return {}; }
 }
 const setCookie = kept => writeCookie(COOKIE, Object.keys(kept).length ? JSON.stringify(kept) : null);
-async function keptPassword(server, { allowSilent = false } = {}) {
+function readKeptSync(server) {
   const page = readJson(SIGNIN_KEY, {});
   // A Home Screen app's first open: nothing in its own storage, the cookie copied from Safari.
-  const kept = (page[server] ?? cookieKept()[server] ?? null)?.trim() || null;
+  return (page[server] ?? cookieKept()[server] ?? null)?.trim() || null;
+}
+async function keptPassword(server, { allowSilent = false } = {}) {
+  const kept = readKeptSync(server);
   if (kept) {
-    writeJson(SIGNIN_KEY, { ...page, [server]: kept });
+    writeJson(SIGNIN_KEY, { ...readJson(SIGNIN_KEY, {}), [server]: kept });
     setCookie({ ...cookieKept(), [server]: kept });
     return kept;
   }
@@ -1371,33 +1605,65 @@ const hostOf = at => at.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
 // but not as an OpenCode server), 'insecure' (this page is on https and the server's address is
 // http, which the browser won't let a page call) or 'unreachable'. What the last answer looked
 // like stays for `report`.
+const KNOCK_TIMEOUT_MS = 4000;
 let lastKnock = null;
 async function knock(server, pw) {
   const base = server.trim().replace(/\/+$/, '');
   lastKnock = { status: 0, challenge: false, bodyTag: '' };
+  lastKnockInfo = null;
   if (isBlockedHttp(base)) return 'insecure';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), KNOCK_TIMEOUT_MS);
   try {
-    const response = await fetch(`${base}/api/info`, {
-      headers: pw?.trim() ? { Authorization: basic(pw) } : {},
+    const infoUrl = `${base}/api/info`;
+    const auth = authOf(pw);
+    const response = await fetch(infoUrl, {
+      headers: auth ? { Authorization: auth } : {},
       credentials: isSameOrigin(base) ? 'include' : 'same-origin',
       cache: 'no-store',
+      redirect: 'manual',
+      signal: controller.signal,
     });
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      lastKnock = { status: response.status || 302, challenge: false, bodyTag: 'redirect' };
+      clearFirstReads();
+      return 'notServer';
+    }
     lastKnock = { status: response.status, challenge: response.headers.has('www-authenticate'), bodyTag: '' };
     if (response.status === 401 || response.status === 403) {
-      lastKnock.bodyTag = await response.json().then(b => String(b?._tag ?? ''), () => 'not-json');
+      try {
+        const body = await response.json();
+        lastKnock.bodyTag = String(body?._tag ?? '');
+      } catch (err) {
+        if (controller.signal.aborted || err?.name === 'AbortError') throw err;
+        lastKnock.bodyTag = 'not-json';
+      }
       return 'password';
     }
     // Official `packages/server/src/process.ts:223-226, 244-258` returns 503 while starting or
     // stopping (and proxies return 502/504 during restarts): treat as unreachable so `open()`
     // proceeds into the app's retry loop instead of rejecting as `'notServer'`.
-    if (response.status === 502 || response.status === 503 || response.status === 504) return 'unreachable';
+    if (response.status === 502 || response.status === 503 || response.status === 504) { clearFirstReads(); return 'unreachable'; }
     if (!response.ok) return 'notServer';
     const contentType = response.headers.get('content-type') ?? '';
     if (contentType && !/\bjson\b/i.test(contentType)) return 'notServer';
-    const info = await response.json().catch(() => null);
-    return info && typeof info === 'object' && !Array.isArray(info) && typeof info.version === 'string' && info.version.length > 0 ? 'ok' : 'notServer';
+    const done = await readBoundedBody(response, infoUrl);
+    if (done.exceeded) return 'notServer';
+    let info = null;
+    try { info = JSON.parse(new TextDecoder().decode(done.body)); } catch {}
+    if (!(info && typeof info === 'object' && !Array.isArray(info) && typeof info.version === 'string' && info.version.length > 0)) {
+      return 'notServer';
+    }
+    lastKnockInfo = { base, auth, done };
+    if (firstReads.kind === 'active' && firstReads.base === base && firstReads.auth === auth && window.opencodeStarted === firstReads.map) {
+      stashKnockInfo(firstReads.map, base, auth);
+    }
+    return 'ok';
   } catch {
+    clearFirstReads();
     return 'unreachable';
+  } finally {
+    clearTimeout(timer);
   }
 }
 // Why the form asks again, for an answer that isn't 'ok' or 'password'.
@@ -1422,8 +1688,11 @@ async function knockWithStoredAuth(at, { recoverOnUnreachable = false } = {}) {
   const triedSilent = !fromUrl && credentials && authHinted(at);
   let kept = fromUrl ? null : await keptPassword(at);
   let given = fromUrl ?? kept;
+  // Fire `knock(/api/info)` ahead of Tier-0 prefetches so it claims socket #1 and never queues
+  // behind slower endpoints under HTTP/1.1's 6-socket per-origin cap.
+  const knockPromise = knockAny(at, given);
   try { startFirstReads(at, given); } catch {}
-  let result = await knockAny(at, given);
+  let result = await knockPromise;
   // If we fast-pathed past `credentials.get()` IPC and the server challenged (`401`/`403`),
   // record the auth hint and try silent browser credentials once before showing `#connect`.
   if (result.answer === 'password' && !given) {
@@ -1434,8 +1703,9 @@ async function knockWithStoredAuth(at, { recoverOnUnreachable = false } = {}) {
       if (silent) {
         kept = silent;
         given = silent;
+        const retryKnock = knockAny(at, given);
         try { startFirstReads(at, given); } catch {}
-        result = await knockAny(at, given);
+        result = await retryKnock;
       }
     }
   } else if (result.answer === 'password') {
@@ -1470,32 +1740,114 @@ async function report(stage, server, pw, source) {
 // How this open signed in: 'offer' (with a password typed or in the address: the page offers to
 // keep it), 'kept' (with the one kept on the device) or 'none'.
 let signIn = 'none';
-let server = isPlayground ? null : (params.get('server') ?? remembered());
-// Settings › Server › Sign out (the app calls it): the kept password goes, and the page asks again.
+let serverVerified = false;
+const queryServer = params.get('server');
+let server = isPlayground ? null : (queryServer ?? remembered());
+const serverFromRemembered = !isPlayground && !queryServer && !!server;
+// Explicit runtime panic recovery state (`runepanic`): `{ kind: 'idle' } | { kind: 'shown' }`.
+let panicView = { kind: 'idle' };
+
+function showPanicRecovery(detail) {
+  if (panicView.kind === 'shown') return;
+  panicView = { kind: 'shown' };
+  stopWarming();
+  clearFirstReads();
+  dispatchOffline({ type: 'clear' });
+  delete document.documentElement.dataset.connect;
+  for (const el of document.querySelectorAll('canvas[data-rune-canvas]')) {
+    el.remove();
+  }
+  for (const id of ['#shell-skeleton', '#status', '#update', '#offline', '#stay', '#notice', '#connect']) {
+    const el = document.querySelector(id);
+    if (el) el.hidden = true;
+  }
+  const message = typeof detail?.message === 'string' && detail.message.trim()
+    ? detail.message.trim().slice(0, 300)
+    : 'An unexpected error interrupted this tab.';
+  stage('panic', message);
+  if (!isPlayground) unstarted('panic', message);
+
+  const overlay = document.createElement('div');
+  overlay.id = 'panic-recovery';
+  overlay.setAttribute('role', 'alertdialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.style.cssText = 'position:fixed;inset:0;z-index:20;box-sizing:border-box;display:grid;place-items:center;padding:24px;background:var(--bg-deep);touch-action:manipulation;';
+
+  const card = document.createElement('div');
+  card.className = 'box';
+  card.style.cssText = 'box-sizing:border-box;width:100%;max-width:380px;padding:18px;border-radius:10px;color:var(--fg);box-shadow:var(--shadow);';
+
+  const heading = document.createElement('h2');
+  heading.textContent = 'OpenCode ran into a problem';
+  heading.style.cssText = 'margin:0 0 8px;font-size:14px;font-weight:600;color:var(--fg);';
+
+  const body = document.createElement('p');
+  body.textContent = 'Reload this tab to continue. Unsaved changes from the last few seconds may need to be re-entered.';
+  body.style.cssText = 'margin:0 0 10px;font-size:13px;line-height:19px;color:var(--fg-muted);';
+
+  const errText = document.createElement('pre');
+  errText.textContent = message;
+  errText.style.cssText = 'margin:0 0 14px;padding:8px 10px;font:11px/16px ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;border:1px solid var(--border);border-radius:6px;background:var(--bg-deep);color:var(--fg-muted);max-height:120px;overflow:auto;';
+
+  const actions = document.createElement('div');
+  actions.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;';
+
+  const reloadBtn = document.createElement('button');
+  reloadBtn.type = 'button';
+  reloadBtn.textContent = 'Reload';
+  reloadBtn.style.cssText = 'border-radius:6px;font-weight:500;';
+  reloadBtn.onclick = () => location.reload();
+
+  actions.append(reloadBtn);
+  card.append(heading, body, errText, actions);
+  overlay.append(card);
+  document.body.append(overlay);
+  reloadBtn.focus();
+}
+
+window.addEventListener('runepanic', (event) => {
+  event.preventDefault();
+  showPanicRecovery(event.detail);
+});
+
+// Settings › Server › Sign out (the app calls it): the kept password goes, and the page asks again,
+// preserving `?session=<id>` and other active URL query params across re-authentication.
 window.opencodeSignOut = async () => {
   if (server) await forget(server);
-  location.replace(server ? `${folder}?server=${encodeURIComponent(server)}` : folder);
+  const target = new URL(folder, window.location.origin);
+  const next = new URLSearchParams(window.location.search);
+  next.delete('password');
+  next.delete('auth_token');
+  next.delete('settings');
+  if (server) next.set('server', server);
+  else next.delete('server');
+  target.search = next.toString();
+  window.location.replace(target.href);
 };
 // Remembered only once it answered, so a mistyped address never becomes the next start.
 function connect(next, answered) {
+  dispatchBootGate({ type: 'reset' });
   server = next;
+  serverVerified = !!answered;
   if (isSameOrigin(next)) hostedByServer = true;
   params.set('server', next);
-  history.replaceState(null, '', `${location.pathname}?${params}`);
+  history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
   if (answered) {
     try { localStorage.setItem(SERVER_KEY, next); } catch {}
     writeCookie(SERVER_COOKIE, next);
+  } else {
+    clearFirstReads();
   }
   boot();
 }
 // When neither `?server=` nor a saved server is present, probe `location.origin` with cookie
 // credentials (`opencode serve` / `opencode pair` after `/auth/connect/<code>`). If it answers
 // 200 JSON as an OpenCode server, auto-connect seamlessly; otherwise fall back to the form.
-async function probeSameOrigin() {
+async function probeSameOrigin({ fallback = true } = {}) {
   const origin = location.origin;
   if (!origin || origin === 'null') {
-    ask(null, null, 'no server');
-    return;
+    if (fallback) ask(null, null, 'no server');
+    return false;
   }
   const { result, given, kept, nextPassword } = await knockWithStoredAuth(origin);
   if (result.answer === 'ok') {
@@ -1503,16 +1855,17 @@ async function probeSameOrigin() {
     password = nextPassword;
     signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
     connect(origin, true);
-    return;
+    return true;
   }
   if (result.answer === 'password') {
     hostedByServer = true;
     if (given) report('open', origin, given, kept ? 'kept' : 'address');
     if (kept) await forget(origin);
     ask(origin, given ? () => refused(origin, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
-    return;
+    return true;
   }
-  ask(null, null, 'no server');
+  if (fallback) ask(null, null, 'no server');
+  return false;
 }
 // Asks for a server URL and password (offering the page's origin when not on loopback), and
 // starts without reloading so the password never enters an address. A server that wants a
@@ -1537,7 +1890,7 @@ async function ask(at, error, why) {
   // An http address of this page's own host, which an https page can't call: its https
   // address is one tap away.
   const offerOrigin = address => {
-    const same = location.protocol === 'https:' && /^http:\/\//i.test(address ?? '') && URL.parse(address)?.hostname === location.hostname;
+    const same = location.protocol === 'https:' && /^http:\/\//i.test(address ?? '') && parseUrl(address)?.hostname === location.hostname;
     useOrigin.hidden = !same;
     if (same) useOrigin.textContent = say('rune.web.connect.useOrigin', { origin: location.origin });
   };
@@ -1555,8 +1908,9 @@ async function ask(at, error, why) {
     const seq = ++submitSeq;
     const next = url.value.trim();
     const typed = field.value.trim() || null;
+    const knockPromise = knockAny(next, typed);
     try { startFirstReads(next, typed); } catch {}
-    const result = await knockAny(next, typed);
+    const result = await knockPromise;
     if (connected || seq !== submitSeq) return;
     const nextPassword = result.pw?.trim() || null;
     if (result.answer !== 'ok' || authOf(nextPassword) !== authOf(typed)) clearFirstReads();
@@ -1585,25 +1939,151 @@ async function ask(at, error, why) {
 // here starts at once; one that turns the credential down asks for its password first (and a
 // kept one it turned down is forgotten). A server that doesn't answer starts too: the app says
 // it can't reach it, and keeps trying.
-async function open(at) {
-  const { result, given, kept, nextPassword } = await knockWithStoredAuth(at, { recoverOnUnreachable: true });
+function canOptimisticBoot(at, { fromUrl, keptSync }) {
+  return !isPlayground
+    && !fromUrl
+    && !!at
+    && !isBlockedHttp(at)
+    && at === remembered()
+    && hasCachedProfileState()
+    && (keptSync !== null || !authHinted(at))
+    && canWriteOptimisticSkip();
+}
+function reloadWithOptimisticFallback(restoreUrl, rejection = null) {
+  if (!markOptimisticSkip(rejection)) return false;
+  if (restoreUrl) history.replaceState(null, '', restoreUrl);
+  location.reload();
+  return true;
+}
+async function open(at, { fromRemembered = false } = {}) {
+  const fromUrl = password?.trim() || null;
+  const keptSync = fromUrl ? null : readKeptSync(at);
+  const optimistic = canOptimisticBoot(at, { fromUrl, keptSync });
+  const optimisticGiven = keptSync;
+  const restoreUrl = `${location.pathname}${location.search}${location.hash}`;
+  const knockPromise = knockWithStoredAuth(at, { recoverOnUnreachable: true });
+  if (optimistic) {
+    // Returning user with a previously verified server, cached profile state, writable
+    // sessionStorage guard, and synchronous auth: overlap `boot()` with `/api/info` while
+    // keeping `hostedByServer`, URL params, and persisted server records isolated until verified.
+    serverVerified = false;
+    dispatchBootGate({ type: 'beginOptimistic', at, given: optimisticGiven, restoreUrl });
+    boot();
+  }
+  const { result, given, kept, nextPassword } = await knockPromise;
   if (isSameOrigin(at) && (result.answer === 'ok' || result.answer === 'password')) hostedByServer = true;
   if (result.answer === 'password') {
+    const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
     if (given) report('open', at, given, kept ? 'kept' : 'address');
     if (kept) await forget(at);
-    ask(at, given ? () => refused(at, given) : () => say('rune.web.connect.needsPassword'), given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password');
+    const why = given ? (kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
+    if (action === 'reloadForAuth') {
+      const rejection = {
+        kind: 'password',
+        at,
+        why,
+        refusedCount: given ? [...given.trim()].length : null,
+      };
+      if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
+    }
+    ask(at, given ? () => refused(at, given) : () => say('rune.web.connect.needsPassword'), why);
     return;
   }
   // An address that isn't an OpenCode server, or that this page may not call, never starts the app.
   if (result.answer === 'notServer' || result.answer === 'insecure') {
+    const action = optimistic ? dispatchBootGate({ type: 'reject' }) : 'abortBoot';
+    forgetRememberedServer(at);
+    if (action === 'reloadForAuth') {
+      const rejection = { kind: result.answer, at, why: result.answer };
+      if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
+    }
     ask(at, () => problem(result.answer), result.answer);
+    return;
+  }
+  // When a stale cross-origin server came from `remembered()` (not an explicit `?server=`),
+  // probe same-origin before falling into offline retry so a page hosted by a live server recovers.
+  if (fromRemembered && result.answer === 'unreachable' && !isSameOrigin(at)) {
+    if (optimistic && bootGate.kind === 'startedOptimistic') {
+      const origin = location.origin;
+      if (origin && origin !== 'null') {
+        const probe = await knockWithStoredAuth(origin);
+        if (probe.result.answer === 'ok') {
+          try { localStorage.setItem(SERVER_KEY, origin); } catch {}
+          writeCookie(SERVER_COOKIE, origin);
+          const nextParams = new URLSearchParams(params);
+          nextParams.set('server', origin);
+          const targetUrl = `${location.pathname}?${nextParams}${location.hash}`;
+          if (reloadWithOptimisticFallback(targetUrl)) return;
+        }
+        if (probe.result.answer === 'password') {
+          if (probe.given) report('open', origin, probe.given, probe.kept ? 'kept' : 'address');
+          if (probe.kept) await forget(origin);
+          forgetRememberedServer(at);
+          const why = probe.given ? (probe.kept ? 'kept password refused' : 'password in the address refused') : 'needs a password';
+          const rejection = {
+            kind: 'password',
+            at: origin,
+            why,
+            refusedCount: probe.given ? [...probe.given.trim()].length : null,
+          };
+          if (reloadWithOptimisticFallback(restoreUrl, rejection)) return;
+        }
+      }
+    } else {
+      if (optimistic) dispatchBootGate({ type: 'reject' });
+      if (await probeSameOrigin({ fallback: false })) return;
+      if (optimistic) {
+        password = nextPassword;
+        signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
+        connect(at, false);
+        return;
+      }
+    }
+  }
+  if (optimistic) {
+    // Compare strictly against the immutable credential captured at `beginOptimistic` (never
+    // `given`, which `knockWithStoredAuth` may mutate after late silent `credentials.get()` IPC).
+    const authChanged = authOf(nextPassword) !== authOf(optimisticGiven);
+    if (authChanged && bootGate.kind === 'startedOptimistic') {
+      if (kept && !nextPassword) await forget(at);
+      if (nextPassword) setAuthHint(at, true);
+      if (reloadWithOptimisticFallback(restoreUrl)) return;
+    }
+    password = nextPassword;
+    signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
+    if (result.answer === 'ok') {
+      serverVerified = true;
+      try { localStorage.setItem(SERVER_KEY, at); } catch {}
+      writeCookie(SERVER_COOKIE, at);
+      if (authChanged) {
+        try { startFirstReads(at, nextPassword); } catch {}
+      }
+    }
+    if (bootGate.kind === 'pending') {
+      // `knock` verified before `app.start()`: commit verified server state and let `boot()` finish.
+      server = at;
+      params.set('server', at);
+      history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+    }
+    dispatchBootGate({ type: 'verifyOk' });
     return;
   }
   password = nextPassword;
   signIn = kept && password === kept ? 'kept' : password ? 'offer' : 'none';
   connect(at, result.answer === 'ok');
 }
+function showOptimisticRejection(rejection) {
+  if (rejection.kind === 'password') {
+    const err = typeof rejection.refusedCount === 'number'
+      ? () => say('rune.web.connect.refused', { host: hostOf(rejection.at), count: String(rejection.refusedCount) })
+      : () => say('rune.web.connect.needsPassword');
+    ask(rejection.at, err, rejection.why || 'needs a password');
+    return;
+  }
+  ask(rejection.at, () => problem(rejection.kind), rejection.why || rejection.kind);
+}
 if (!needsSlash) {
+  const optimisticRejection = !isPlayground ? takeOptimisticRejection() : null;
   if (!hasJspi) {
     messagesReady.then(() => {
       const text = say('rune.web.needsJspi');
@@ -1613,8 +2093,10 @@ if (!needsSlash) {
     });
   } else if (isPlayground) {
     boot();
+  } else if (optimisticRejection) {
+    showOptimisticRejection(optimisticRejection);
   } else if (server) {
-    open(server);
+    open(server, { fromRemembered: serverFromRemembered });
   } else {
     probeSameOrigin();
   }

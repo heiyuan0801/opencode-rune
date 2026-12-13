@@ -148,11 +148,15 @@ impl App {
             }
         }
         for (server, id) in closed_sessions {
-            crate::shell::memory_reclaim::on_tab_closed(self, &server, &id, on_removed);
+            crate::shell::memory_reclaim::on_tab_closed(self, &server, &id, on_removed, tx);
+            if !self.tabs.iter().any(|t| t.is(&server, &id))
+                && !matches!(&*self.route, crate::Route::Session { id: rid, server: srv } if rid == &id && srv == &server)
+            {
+                self.leave_server_queue_edit(&server, &id);
+            }
             let still_open = self.tabs.iter().any(|t| !t.is_draft() && t.id == id)
                 || matches!(&*self.route, crate::Route::Session { id: rid, .. } if rid == &id);
             if !still_open {
-                self.leave_session_queue_edit(&id);
                 self.hibernate_browser_tabs_for_session(&id);
             }
         }
@@ -164,6 +168,7 @@ impl App {
         {
             crate::servers::runtime::switch(self, &first.key());
         }
+        self.forget_server_queues(key);
     }
 }
 

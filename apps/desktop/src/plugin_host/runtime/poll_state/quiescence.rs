@@ -98,30 +98,173 @@ fn capture_zero_vm_stamp(app: &App, tx: &Tx, has_dormant_due: bool) -> ZeroVmSta
 
 #[inline]
 fn zero_vm_queues_clean(app: &App, tx: &Tx) -> bool {
-    let plugins = Tracked::untracked(&app.plugins);
     let focused_pill = tx.focused().and_then(|k| k.strip_prefix("plugin-titlebar-"));
     allow_quiesce()
         && lifecycle::running_vm_count(app) == 0
         && !app_half::has_running()
-        && !plugins.asked.get()
-        && plugins.titlebar_focus.as_deref() == focused_pill
-        && plugins.dormant.asked.borrow().is_empty()
-        && plugins.events.borrow().is_empty()
-        && plugins.pending_requests.borrow().is_empty()
-        && plugins.watcher.as_ref().is_none_or(|w| !w.has_ready())
+        && app.plugin_cert_queues_clean(focused_pill)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CertTranscriptScope {
+    None,
+    Raw((u64, u64)),
+    SessionSignal((u64, u64)),
+    Both { raw: (u64, u64), signal: (u64, u64) },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CertScope {
+    ZeroVm(ZeroVmStamp),
+    RunningVm { watched_stamp: u64, transcript: CertTranscriptScope, cells: [(u64, u64); 10] },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QuiescentCleanKey {
+    wake_seq: u64,
+    media_wake_seq: u64,
+    servers: (u64, u64, u64, u64, u64),
+    epochs: [u64; 10],
+    theme_active: usize,
+    locale: usize,
+    flags: u16,
+}
+
+/// Window-owned O(1) clean certificate stored directly on [`PluginPollSlot`] (scoped to watched
+/// fast-key + raw/signal transcript versions so streaming token deltas never bust `clean_cert`).
+#[derive(Clone, Copy)]
+pub(super) struct QuiescentCleanEntry {
+    armed_at_bits: u64,
+    pub(super) next_due_clock: f64,
+    active_render_anchor: u64,
+    has_dormant_due: bool,
+    key: QuiescentCleanKey,
+    scope: CertScope,
+}
+
+#[inline]
+fn capture_running_vm_cells(app: &App) -> [(u64, u64); 10] {
+    #[cfg(not(target_arch = "wasm32"))]
+    let embeds = slot_tv(app, &crate::plugin_host::native::embeds::machine::EMBEDS);
+    #[cfg(target_arch = "wasm32")]
+    let embeds = (0, 0);
+    [
+        cell_tv(&app.plugins), cell_tv(&app.route), cell_tv(&app.tabs),
+        crate::panels::structural_version(app), slot_tv(app, &crate::settings::SETTINGS_SCREEN),
+        slot_tv(app, &crate::settings::SETTINGS_PAGES),
+        (Tracked::id(app.checkout.tracked()), app.checkout.version()),
+        slot_tv(app, &crate::plugin_host::aux_windows::AUX_MANAGER), embeds,
+        slot_tv(app, &services::timeline::TIMELINE_NAV),
+    ]
+}
+
+#[inline]
+fn capture_quiescent_clean_key(app: &App, plugins: &PluginHost, tx: &Tx, has_dormant_due: bool) -> QuiescentCleanKey {
+    let flags = u16::from(plugins.dark.get()) | (u16::from(plugins.window_blurred.get()) << 1)
+        | (u16::from(crate::storage::is_ready()) << 2) | (u16::from(crate::menubar::is_active()) << 3)
+        | (u16::from(crate::updater::shared_enabled()) << 4)
+        | (u16::from(crate::launch::trace::held().is_some()) << 5)
+        | (u16::from(has_dormant_due && tx.input_waiting()) << 6)
+        | (u16::from(app.settings_open()) << 7) | (u16::from(app.narrow()) << 8);
+    QuiescentCleanKey {
+        wake_seq: plugins.wake_seq.load(Ordering::Acquire),
+        media_wake_seq: plugins.media_wake_seq.load(Ordering::Acquire),
+        servers: services::servers_version_parts(app),
+        epochs: [
+            epoch(), crate::plugin_host::contrib::epoch(), crate::plugin_host::signal_epoch(),
+            services::store::generation(), dormant::goal_epoch(app), crate::updater::revision_untracked(app),
+            opencode_kit::model::project_sandboxes_version(), crate::themes::generation(),
+            services::app_meta::host_window_closed_seq(), services::app_meta::workspace_removed_seq(),
+        ],
+        theme_active: crate::themes::active(),
+        locale: opencode_i18n::I18N.locale_untracked(),
+        flags,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn publish_quiescent_clean(
+    app: &App, slot: &PluginPollSlot, plugins: &PluginHost, pre_key: QuiescentCleanKey,
+    armed_at: f64, next_due_clock: f64, active_render_anchor: u64, has_dormant_due: bool, scope: CertScope,
+) {
+    if plugins.wake_seq.load(Ordering::Acquire) == pre_key.wake_seq
+        && plugins.media_wake_seq.load(Ordering::Acquire) == pre_key.media_wake_seq
+        && epoch() == pre_key.epochs[0]
+        && services::store::generation() == pre_key.epochs[3]
+        && dormant::goal_epoch(app) == pre_key.epochs[4]
+    {
+        slot.clean_cert.set(Some(QuiescentCleanEntry {
+            armed_at_bits: armed_at.to_bits(), next_due_clock, active_render_anchor,
+            has_dormant_due, key: pre_key, scope,
+        }));
+    }
+}
+
+fn try_quiescent_clean_hit(app: &App, slot: &PluginPollSlot, now: f64, tx: &Tx, armed_at: f64) -> bool {
+    let Some(entry) = slot.clean_cert.get() else { return false };
+    if entry.armed_at_bits != armed_at.to_bits() || now < armed_at || now + 1e-6 >= entry.next_due_clock || app_half::has_running() {
+        return false;
+    }
+    let plugins = Tracked::untracked(&app.plugins);
+    let focused_pill = tx.focused().and_then(|k| k.strip_prefix("plugin-titlebar-"));
+    if !app.plugin_cert_queues_clean(focused_pill) || capture_quiescent_clean_key(app, plugins, tx, entry.has_dormant_due) != entry.key {
+        return false;
+    }
+    match entry.scope {
+        CertScope::ZeroVm(stamp) => lifecycle::running_vm_count(app) == 0 && capture_zero_vm_stamp(app, tx, entry.has_dormant_due) == stamp,
+        CertScope::RunningVm { watched_stamp, transcript, cells } => {
+            if capture_running_vm_cells(app) != cells || !crate::panels::plugin_watched_stamp_matches(app, watched_stamp)
+                || services::timeline::render_anchor_state(app) != (entry.active_render_anchor, true)
+            {
+                return false;
+            }
+            match transcript {
+                CertTranscriptScope::None => true,
+                CertTranscriptScope::Raw(raw) => cell_tv(&app.transcripts) == raw,
+                CertTranscriptScope::SessionSignal(sig) => {
+                    let cur = cell_tv(&app.transcripts);
+                    app.transcript_edits.session_signal_version(cur.0, cur.1) == sig
+                }
+                CertTranscriptScope::Both { raw, signal } => {
+                    let cur = cell_tv(&app.transcripts);
+                    cur == raw && app.transcript_edits.session_signal_version(cur.0, cur.1) == signal
+                }
+            }
+        }
+    }
+}
+
+impl App {
+    /// Earliest clock deadline (`f64`, or `f64::INFINITY` if none) for this window's quiescent plugin certificate.
+    #[inline]
+    pub(crate) fn plugin_quiescent_clean_due(&self) -> Option<f64> {
+        if app_half::has_running() { return None; }
+        self.kernel.slots.try_untracked(&PLUGIN_POLL_STATE)?.clean_cert.get().map(|e| e.next_due_clock)
+    }
+
+    #[inline]
+    pub(crate) fn plugin_has_running_app_half(&self) -> bool { app_half::has_running() }
+
+    #[inline]
+    pub(crate) fn plugin_cert_queues_clean(&self, focused_pill: Option<&str>) -> bool {
+        let p = Tracked::untracked(&self.plugins);
+        !p.asked.get() && p.titlebar_focus.as_deref() == focused_pill
+            && p.dormant.asked.borrow().is_empty() && p.events.borrow().is_empty()
+            && p.pending_requests.borrow().is_empty() && p.watcher.as_ref().is_none_or(|w| !w.has_ready())
+    }
 }
 
 fn arm_zero_vm_quiescent(app: &App, now: f64, tx: &Tx, next_dormant_at: Option<f64>) {
     let Some(slot) = app.kernel.slots.try_untracked(&PLUGIN_POLL_STATE) else {
         return;
     };
-    let can_arm = allow_quiesce()
-        && !lifecycle::metrics_flag_enabled()
-        && crate::plugin_host::server_sources::version() == 0;
+    let can_arm = allow_quiesce() && !lifecycle::metrics_flag_enabled();
     let stamp = capture_zero_vm_stamp(app, tx, next_dormant_at.is_some());
     let mut state = slot.state.get();
     let _ = step(&mut state, PollEvent::SettledZeroVm { now, next_dormant_at, stamp, can_arm });
     slot.state.set(state);
+    slot.clean_cert.set(None);
 }
 
 /// Steps [`PluginPollState::ZeroVmQuiescent`] at the top of `lifecycle::poll`, skipping
@@ -142,27 +285,143 @@ pub(crate) fn check_zero_vm_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
         // State transitions to `Dirty` immediately when `queues_clean == false`; avoid stamp work.
         let _ = step(&mut state, PollEvent::MarkDirty);
         slot.state.set(state);
+        slot.clean_cert.set(None);
         return false;
     };
     let effect = step(&mut state, PollEvent::CheckZeroVm { now, stamp, queues_clean });
     slot.state.set(state);
+    if effect != PollEffect::SkipQuiescent {
+        slot.clean_cert.set(None);
+    }
     effect == PollEffect::SkipQuiescent
 }
 
-/// Read-only probe sharing the exact [`ZeroVmStamp`] + queue + wake/store generation predicate
-/// with [`check_zero_vm_quiescent`] for `tick_cadence::quiet_extra_skip_mask`.
-pub(crate) fn is_zero_vm_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
+/// Read-only probe for `tick_cadence::quiet_extra_skip_mask` (`SKIP_PLUGINS_QUIET`): returns
+/// `true` when either [`PluginPollState::ZeroVmQuiescent`] or [`PluginPollState::Quiescent`]
+/// remains clean (no due timers/sleep checks, unchanged watermarks, clean host/VM/app-half queues).
+pub(crate) fn is_plugins_quiescent(app: &App, now: f64, tx: &Tx) -> bool {
     let Some(slot) = app.kernel.slots.try_untracked(&PLUGIN_POLL_STATE) else {
         return false;
     };
-    let PluginPollState::ZeroVmQuiescent { armed_at, due, stamp } = slot.state.get() else {
+    if !allow_quiesce() || !now.is_finite() {
         return false;
-    };
-    now.is_finite()
-        && now >= armed_at
-        && now + 1e-6 < due
-        && zero_vm_queues_clean(app, tx)
-        && capture_zero_vm_stamp(app, tx, due.is_finite()) == stamp
+    }
+    match slot.state.get() {
+        PluginPollState::Dirty => false,
+        PluginPollState::ZeroVmQuiescent { armed_at, due, stamp } => {
+            if try_quiescent_clean_hit(app, slot, now, tx, armed_at) {
+                return true;
+            }
+            let plugins = Tracked::untracked(&app.plugins);
+            let has_dormant_due = due.is_finite();
+            let pre_key = capture_quiescent_clean_key(app, plugins, tx, has_dormant_due);
+            let ok = now >= armed_at
+                && now + 1e-6 < due
+                && zero_vm_queues_clean(app, tx)
+                && capture_zero_vm_stamp(app, tx, has_dormant_due) == stamp;
+            if ok {
+                publish_quiescent_clean(app, slot, plugins, pre_key, armed_at, due, 0, has_dormant_due, CertScope::ZeroVm(stamp));
+            }
+            ok
+        }
+        PluginPollState::Quiescent {
+            armed_at, next_vm_timer_at, next_dormant_at, next_sleep_check_at, watched_stamp,
+            transcript_stamp, session_signal_seq, active_render_anchor, epoch: cached_epoch,
+            store_gen, wake_seq, vm_fingerprint,
+        } => {
+            if try_quiescent_clean_hit(app, slot, now, tx, armed_at) {
+                return true;
+            }
+            let plugins = Tracked::untracked(&app.plugins);
+            let pre_key = capture_quiescent_clean_key(app, plugins, tx, next_dormant_at.is_some());
+            if now < armed_at
+                || now + 1e-6 >= next_sleep_check_at
+                || next_vm_timer_at.is_some_and(|t| now + 1e-6 >= t)
+                || next_dormant_at.is_some_and(|t| now + 1e-6 >= t)
+                || epoch() != cached_epoch
+                || services::store::generation() != store_gen
+                || !crate::panels::plugin_watched_stamp_matches(app, watched_stamp)
+            {
+                return false;
+            }
+            let focused_pill = tx.focused().and_then(|k| k.strip_prefix("plugin-titlebar-"));
+            if plugins.wake_seq.load(Ordering::Acquire) != wake_seq
+                || plugins.asked.get()
+                || plugins.titlebar_focus.as_deref() != focused_pill
+            {
+                return false;
+            }
+            let scan = scan_running_vms(app, plugins);
+            if !scan.queues_clean || scan.fingerprint != vm_fingerprint {
+                return false;
+            }
+            let cur_transcript = (Tracked::id(&app.transcripts), Tracked::version(&app.transcripts));
+            if scan.any_watches_raw_transcript && cur_transcript != transcript_stamp {
+                return false;
+            }
+            if scan.any_watches_session_transcript
+                && app.transcript_edits.session_signal_version(cur_transcript.0, cur_transcript.1)
+                    != session_signal_seq
+            {
+                return false;
+            }
+            let (cur_anchor, anchor_synced) = services::timeline::render_anchor_state(app);
+            if cur_anchor != active_render_anchor || !anchor_synced {
+                return false;
+            }
+            let dormant_state = dormant::readiness(app, tx.input_waiting());
+            if matches!(dormant_state, DormantReadiness::ReadyNow) {
+                return false;
+            }
+            let dormant_live_due = match dormant_state {
+                DormantReadiness::DueAfter(rem) => {
+                    let due = now + rem.max(0.0);
+                    if next_dormant_at.is_none_or(|c| due + 1e-2 < c) || now + 1e-6 >= due {
+                        return false;
+                    }
+                    Some(due)
+                }
+                _ => None,
+            };
+            if !host_queues_clean(app, plugins, cached_epoch, store_gen, false, anchor_synced) {
+                return false;
+            }
+            let app_now = app_half::clock_now(now);
+            let (app_clean, app_next) = app_half::probe_idle(app, app_now, cached_epoch, store_gen);
+            if !app_clean {
+                return false;
+            }
+            let translated_app = app_next.map(|due| translate_app_deadline(slot, now, app_now, due));
+            let live_next_timer_at = merge_deadline(scan.earliest_deadline, translated_app);
+            let timer_armed_earlier = match (next_vm_timer_at, live_next_timer_at) {
+                (None, Some(_)) => true,
+                (Some(c), Some(l)) => l < c,
+                _ => false,
+            };
+            let ok = !timer_armed_earlier && live_next_timer_at.is_none_or(|t| now + 1e-6 < t);
+            if ok && !app_half::has_running() {
+                let mut next_due = next_sleep_check_at;
+                for due in [next_vm_timer_at, next_dormant_at, live_next_timer_at, dormant_live_due]
+                    .into_iter()
+                    .flatten()
+                {
+                    next_due = next_due.min(due);
+                }
+                let has_dormant_due = next_dormant_at.is_some() || dormant_live_due.is_some();
+                if has_dormant_due == next_dormant_at.is_some() {
+                    let transcript = match (scan.any_watches_raw_transcript, scan.any_watches_session_transcript) {
+                        (false, false) => CertTranscriptScope::None,
+                        (true, false) => CertTranscriptScope::Raw(transcript_stamp),
+                        (false, true) => CertTranscriptScope::SessionSignal(session_signal_seq),
+                        (true, true) => CertTranscriptScope::Both { raw: transcript_stamp, signal: session_signal_seq },
+                    };
+                    let scope = CertScope::RunningVm { watched_stamp, transcript, cells: capture_running_vm_cells(app) };
+                    publish_quiescent_clean(app, slot, plugins, pre_key, armed_at, next_due, cur_anchor, has_dormant_due, scope);
+                }
+            }
+            ok
+        }
+    }
 }
 
 /// Maximum tolerated per-frame sample jitter (seconds) before re-anchoring a window's cached
@@ -238,6 +497,20 @@ struct VmScan {
 #[inline]
 fn mix(acc: u64, v: u64) -> u64 {
     acc.rotate_left(13) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+fn scan_running_vms(app: &App, plugins: &PluginHost) -> VmScan {
+    if lifecycle::running_vm_count(app) == 0 {
+        return VmScan {
+            has_running_vm: false,
+            any_watches_raw_transcript: false,
+            any_watches_session_transcript: false,
+            queues_clean: true,
+            earliest_deadline: None,
+            fingerprint: 0,
+        };
+    }
+    scan_vms(plugins, services::app_meta::host_window_closed_seq(), services::app_meta::workspace_removed_seq())
 }
 
 fn scan_vms(plugins: &PluginHost, cur_closed_seq: u64, cur_removed_seq: u64) -> VmScan {
@@ -346,35 +619,14 @@ pub(crate) fn check_quiescent(app: &App, snap: PollSnap, tx: &mut Tx) -> bool {
     if !allow_quiesce() {
         return false;
     }
-    let running_vms = lifecycle::running_vm_count(app);
     let has_app_half = app_half::has_running();
     let plugins = rune::Tracked::untracked(&app.plugins);
-    let scan = if running_vms == 0 {
-        VmScan {
-            has_running_vm: false,
-            any_watches_raw_transcript: false,
-            any_watches_session_transcript: false,
-            queues_clean: true,
-            earliest_deadline: None,
-            fingerprint: 0,
-        }
-    } else {
-        let cur_closed_seq = services::app_meta::host_window_closed_seq();
-        let cur_removed_seq = services::app_meta::workspace_removed_seq();
-        scan_vms(plugins, cur_closed_seq, cur_removed_seq)
-    };
+    let scan = scan_running_vms(app, plugins);
     let dormant_state = dormant::readiness(app, tx.input_waiting());
     let dormant_ready = matches!(dormant_state, dormant::DormantReadiness::ReadyNow);
     let (active_render_anchor, timeline_anchor_synced) = services::timeline::render_anchor_state(app);
     let host_idle_clean = scan.queues_clean
-        && host_queues_clean(
-            app,
-            plugins,
-            snap.entry_epoch,
-            snap.entry_store_gen,
-            dormant_ready,
-            timeline_anchor_synced,
-        );
+        && host_queues_clean(app, plugins, snap.entry_epoch, snap.entry_store_gen, dormant_ready, timeline_anchor_synced);
     let (app_half_clean, app_now, app_next_timer) = if host_idle_clean {
         let app_now = app_half::clock_now(snap.now);
         let (clean, next) = app_half::probe_idle(app, app_now, snap.entry_epoch, snap.entry_store_gen);
@@ -412,27 +664,16 @@ pub(crate) fn check_quiescent(app: &App, snap: PollSnap, tx: &mut Tx) -> bool {
     let session_signal_seq =
         app.transcript_edits.session_signal_version(snap.transcript_stamp.0, snap.transcript_stamp.1);
     let mut state = slot.state.get();
-    let effect = step(
-        &mut state,
-        PollEvent::Check(QuiescentProbe {
-            now: snap.now,
-            live_next_timer_at,
-            live_dormant_at,
-            watched_stamp: snap.watched_stamp,
-            transcript_stamp: snap.transcript_stamp,
-            session_signal_seq,
-            active_render_anchor,
-            any_running_watches_raw_transcript: scan.any_watches_raw_transcript,
-            any_running_watches_session_transcript: scan.any_watches_session_transcript,
-            epoch: snap.entry_epoch,
-            store_gen: snap.entry_store_gen,
-            wake_seq: snap.entry_wake_seq,
-            vm_fingerprint: scan.fingerprint,
-            host_idle_clean,
-            app_half_clean,
-        }),
-    );
+    let effect = step(&mut state, PollEvent::Check(QuiescentProbe {
+        now: snap.now, live_next_timer_at, live_dormant_at, watched_stamp: snap.watched_stamp,
+        transcript_stamp: snap.transcript_stamp, session_signal_seq, active_render_anchor,
+        any_running_watches_raw_transcript: scan.any_watches_raw_transcript,
+        any_running_watches_session_transcript: scan.any_watches_session_transcript,
+        epoch: snap.entry_epoch, store_gen: snap.entry_store_gen, wake_seq: snap.entry_wake_seq,
+        vm_fingerprint: scan.fingerprint, host_idle_clean, app_half_clean,
+    }));
     slot.state.set(state);
+    slot.clean_cert.set(None);
     if effect == PollEffect::SkipQuiescent {
         sync_timer_wake(slot, snap.now, live_next_timer_at, tx);
         true
@@ -466,6 +707,7 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dorm
         let mut st = slot.state.get();
         let _ = step(&mut st, PollEvent::MarkDirty);
         slot.state.set(st);
+        slot.clean_cert.set(None);
         return;
     }
     let exit_epoch = epoch();
@@ -478,35 +720,14 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dorm
         && exit_store_gen == snap.entry_store_gen
         && exit_wake_seq == snap.entry_wake_seq
         && exit_transcript == snap.transcript_stamp;
-    let running_vms = lifecycle::running_vm_count(app);
     let has_app_half = app_half::has_running();
-    let scan = if running_vms == 0 {
-        VmScan {
-            has_running_vm: false,
-            any_watches_raw_transcript: false,
-            any_watches_session_transcript: false,
-            queues_clean: true,
-            earliest_deadline: None,
-            fingerprint: 0,
-        }
-    } else {
-        let cur_closed_seq = services::app_meta::host_window_closed_seq();
-        let cur_removed_seq = services::app_meta::workspace_removed_seq();
-        scan_vms(plugins, cur_closed_seq, cur_removed_seq)
-    };
+    let scan = scan_running_vms(app, plugins);
     let any_live_vm = scan.has_running_vm || has_app_half;
     let dormant_ready = matches!(dormant_state, dormant::DormantReadiness::ReadyNow);
     let (active_render_anchor, timeline_anchor_synced) = services::timeline::render_anchor_state(app);
     let queues_ok = no_concurrent_wake
         && scan.queues_clean
-        && host_queues_clean(
-            app,
-            plugins,
-            exit_epoch,
-            exit_store_gen,
-            dormant_ready,
-            timeline_anchor_synced,
-        );
+        && host_queues_clean(app, plugins, exit_epoch, exit_store_gen, dormant_ready, timeline_anchor_synced);
     let host_idle_clean = queues_ok && any_live_vm;
     let app_now = app_half::clock_now(snap.now);
     let (app_half_clean, app_next_timer) = if queues_ok {
@@ -522,6 +743,7 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dorm
             let mut st = slot.state.get();
             let _ = step(&mut st, PollEvent::MarkDirty);
             slot.state.set(st);
+            slot.clean_cert.set(None);
         }
         return;
     }
@@ -530,23 +752,12 @@ pub(crate) fn settle(app: &App, snap: PollSnap, changed: bool, asked: bool, dorm
     let next_vm_timer_at = merge_deadline(scan.earliest_deadline, translated_app_timer);
     sync_timer_wake(slot, snap.now, next_vm_timer_at, tx);
     let mut state = slot.state.get();
-    let _ = step(
-        &mut state,
-        PollEvent::Settled {
-            now: snap.now,
-            next_vm_timer_at,
-            next_dormant_at,
-            watched_stamp: snap.watched_stamp,
-            transcript_stamp: snap.transcript_stamp,
-            session_signal_seq,
-            active_render_anchor,
-            epoch: exit_epoch,
-            store_gen: exit_store_gen,
-            wake_seq: exit_wake_seq,
-            vm_fingerprint: scan.fingerprint,
-            host_idle_clean,
-            app_half_clean,
-        },
-    );
+    let _ = step(&mut state, PollEvent::Settled {
+        now: snap.now, next_vm_timer_at, next_dormant_at, watched_stamp: snap.watched_stamp,
+        transcript_stamp: snap.transcript_stamp, session_signal_seq, active_render_anchor,
+        epoch: exit_epoch, store_gen: exit_store_gen, wake_seq: exit_wake_seq,
+        vm_fingerprint: scan.fingerprint, host_idle_clean, app_half_clean,
+    });
     slot.state.set(state);
+    slot.clean_cert.set(None);
 }

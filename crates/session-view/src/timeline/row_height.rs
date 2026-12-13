@@ -12,7 +12,7 @@ use super::{RowContent, RowSpec};
 
 pub(super) use text_scan::{
     FLAG_FENCE, FLAG_IMG, FLAG_INDENT_FENCE, FLAG_LINK, FLAG_MATH, FLAG_MERMAID, FLAG_PIPE,
-    FLAG_SES, FLAG_TICK, FLAG_UI, FLAG_VIDEO, TextScan, text_scan, text_scan_prefix, text_scan_prose,
+    FLAG_SES, FLAG_TICK, FLAG_UI, FLAG_VIDEO, TextScan, reply_facts, with_reply, text_scan, text_scan_prefix, text_scan_prose,
 };
 
 /// Minimum column width (pt) below which cold estimation bails out rather than clamping upward.
@@ -86,7 +86,7 @@ pub(super) fn layout<S: TimelineHost>(s: &S, p: &Pal, scroll_key: &str) -> Layou
         s.transcript_source_id(),
         [s.content_width().to_bits(), max_w.to_bits(), sides.to_bits(), crate::scroller::device_scale().to_bits()],
         (held.is_some(), bucket), p.generation, p.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
-        s.timeline_detail(), [s.wrap_code_blocks(), s.timeline_tiles()], s.knobs().get(&crate::compaction::DIVIDER_GAP).to_bits(),
+        s.timeline_detail(), [s.wrap_code_blocks(), s.timeline_tiles()],
     ).hash(&mut h);
     LayoutInfo { hash: h.finish(), col_w: col_width_from_bucket(bucket, max_w) }
 }
@@ -134,17 +134,17 @@ pub(super) fn math_row_version_tracked(key: &str) -> u64 {
 /// `timeline-fade` region to extra cells (`media_store`, `speech`, etc.). Covers every
 /// non-`Tracked` / session-wide input read inside `.virtual_row_heights(...)`,
 /// `Marks::height_for`, `layout`, and `shape` so steady-state commits (composer keystrokes,
-/// `plugin:perf` ticks, warm tab returns) skip scanning `0..specs.len()`.
+/// `plugin:perf` ticks, live scrolling, warm tab returns) skip scanning `0..specs.len()`.
+/// `marks.resting_stamp()` is decoupled from live layout rect updates, new mark insertions,
+/// and LRU evictions so scrolling never triggers `invalidate_generation()` storms.
 ///
 /// Tail content and appended row count deliberately do not enter the stamp: the newest span
 /// of a busy turn has no supplied known heights, so Rune measures it while keeping the prefix. Edits
 /// before that span and new turn boundaries advance `Projection::heights_generation`.
 ///
-/// `Tracked` cells read by `shape` (`expanded`, `code_wrap_overrides`, `working_state`,
-/// `diagrams`, `media_store`, `user_status_version`, `user_glow_at`,
-/// and `MATH_GEN`) are captured per-scan by Rune's `tracked_reads` inside
-/// `sync_known_heights_checked` (including across warm `RecentVirtuals` restores), avoiding both
-/// `timeline-fade` over-invalidation and `O(disclosures)` scans on streaming deltas.
+/// Includes per-session stamps for untracked `TimelineHost` accessors (`expanded`, `working_state`,
+/// `line_hold`, `code_wrap_overrides`) so warm `RecentVirtuals` height scans stay reactive without
+/// subscribing to global `Tracked` cells across unrelated tabs.
 pub(super) fn heights_version<S: TimelineHost>(
     s: &S,
     session: &str,
@@ -160,7 +160,7 @@ pub(super) fn heights_version<S: TimelineHost>(
         (layout, marks.resting_stamp(), [crate::style::narrow(), s.fold_user_messages(), s.assistive()]),
         (opencode_kit::model::prompt_extras_generation(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation()),
         (media.markdown.version(), media.videos.version(), math_version(), rune::text::font_epoch(), s.session_directory(session)),
-        // A clip's tile shows once its file is known to be there, which makes its row taller.
+        (s.expanded().session_stamp(session), s.working_state().settling_activity(session).is_some(), s.line_hold().session_stamp(session), s.code_wrap_overrides().filter(|m| !m.is_empty()).map_or(0u64, |m| m.iter().fold(m.len() as u64, |a, p| { let mut x = DefaultHasher::new(); p.hash(&mut x); a.wrapping_add(x.finish()) }))),
         s.transcript_media().then(|| s.reply_media_version(session)),
     )
         .hash(&mut h);
@@ -193,12 +193,11 @@ fn quote_open_stamp(expanded: &crate::disclosure::Disclosures, id: &str) -> Opti
     Some(sum)
 }
 
-/// Whether the nearest preceding prompt before `message` is still in `Handoff::Settling`.
+/// Whether `TurnText` row `row_key` on `session` is currently in `Handoff::Settling`.
 /// Reads `working_state` tracked so `VirtualList::row_reads` invalidates on `Settling -> Settled`.
 #[inline]
-pub(super) fn is_turn_text_settling<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> bool {
-    let w = s.working_state();
-    super::prompt_before(t, message).is_some_and(|id| w.is_settling(&t.session, id))
+pub(super) fn is_turn_text_settling<S: TimelineHost>(s: &S, session: &str, row_key: &str) -> bool {
+    s.working_state().is_settling_row_key(session, row_key)
 }
 
 pub(super) fn shape<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64) -> Option<u64> {
@@ -280,7 +279,7 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
         let col_w = exact_col_w(s);
         ((layout, col_w, rune::text::font_epoch(), &t.session, &r.key, *start, pt.to_bits()),
             (*after_changes, eff_script, group.as_ref(), script_diffs, flatten_cm, s.session_directory(&t.session),
-            super::group_hash::steps_disclosure_stamp(expanded, &t.session, None, &steps))).hash(&mut h);
+            super::group_hash::steps_disclosure_stamp(expanded, &t.session, &steps))).hash(&mut h);
         for st in &steps {
             if let Some(tp) = st.tool_ref() { (tp.summary().metadata_hash, tp.summary().input.input_hash).hash(&mut h); }
             else if let crate::turns::Step::Change { file, payload, .. } = st {
@@ -295,7 +294,7 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
     {
         let _paused = prefix.then(rune::tracked::Paused::new);
         if !s.line_hold().is_empty() && s.line_hold().paced(&t.session, &a.id, *part).is_some() { return None; }
-        if is_turn_text_settling(s, t, *message) { return None; }
+        if is_turn_text_settling(s, &t.session, &r.key) { return None; }
     }
     let Part::Text { text: body } = a.parts.get(*part)? else { return None };
     let scan = text_scan_prose(a.part_gen(*part), t.text_append_proof(*message, *part), body, false);
@@ -322,31 +321,19 @@ fn shape_inner<S: TimelineHost>(s: &S, t: &Transcript, r: &RowSpec, layout: u64,
 /// Version stamp for `El::virtual_row_estimates_version`: omits `marks.resting_stamp()` and async
 /// media/math versions so recalled writes, image decodes, and tail token deltas never trigger a
 /// `0..specs.len()` scan. Rune skips already-measured rows even when this version bumps.
-pub(super) fn estimates_version<S: TimelineHost>(s: &S, session: &str, specs: &super::Projection, layout: u64) -> u64 {
+pub(super) fn estimates_version<S: TimelineHost>(s: &S, session: &str, specs: &super::Projection, layout: u64, settling: Option<&str>) -> u64 {
     let _paused = rune::tracked::Paused::new();
     let mut h = DefaultHasher::new();
     (s.transcript_source_id(), session, specs.heights_generation, layout, s.session_directory(session),
-        s.expanded().file_diff_stamp(), crate::style::narrow(), s.fold_user_messages(), s.wrap_code_blocks()).hash(&mut h);
+        s.expanded().file_diff_stamp(), crate::style::narrow(), s.fold_user_messages(), s.wrap_code_blocks(), settling).hash(&mut h);
     h.finish()
 }
 
-/// First `User` message index of the active settling turn (if any), computed once per timeline
-/// view under `Paused` so `estimate` skips settling rows in O(1). `last_activity` clears on
-/// `Idle`/`Settled` and persists across `Handoff::Settling` (`working.rs:482-486`).
-pub(super) fn settling_from<S: TimelineHost>(s: &S, t: &Transcript) -> Option<usize> {
+/// Active `Handoff::Settling` `TurnText` row key on `session` (if any), snapshotted once per
+/// timeline build under `Paused` so `estimate` skips only that settling row in O(1).
+pub(super) fn settling_row<S: TimelineHost>(s: &S, session: &str) -> Option<Box<str>> {
     let _paused = rune::tracked::Paused::new();
-    let w = s.working_state();
-    if w.settling_activity(&t.session).is_none() || s.is_session_live(&t.session) { return None; }
-    let vis = &t.messages[..t.visible_len(s.session_revert(&t.session))];
-    let mut saw_body = false;
-    for (i, m) in vis.iter().enumerate().rev() {
-        match m {
-            Message::Notice(n) if n.kind == opencode_kit::model::NoticeKind::Idle => if saw_body { break; },
-            Message::User { id, .. } => { saw_body = true; if w.is_settling(&t.session, id) { return Some(i); } }
-            _ => saw_body = true,
-        }
-    }
-    None
+    (!s.is_session_live(session)).then(|| s.working_state().settling_row_key(session).map(Box::from)).flatten()
 }
 
 pub(super) fn rest_trim(has_active: bool, full_rest: bool) {
@@ -367,16 +354,16 @@ fn has_unwrap_override<S: TimelineHost>(s: &S, row_key: &str) -> bool {
 /// Only estimates `User` prompts and settled `TurnText` rows; collapsible/media rows return `None`.
 /// Caller (`timeline/mod.rs`) holds `rune::tracked::Paused` around this call.
 pub(super) fn estimate<S: TimelineHost>(
-    s: &S, t: &Transcript, r: &RowSpec, col_w: f32, fold_user: bool, wrap_code: bool, settling_from: Option<usize>,
+    s: &S, t: &Transcript, r: &RowSpec, col_w: f32, fold_user: bool, wrap_code: bool, settling_row: Option<&str>,
 ) -> Option<f32> {
     if !col_w.is_finite() || col_w < MIN_ESTIMATE_COL_W { return None; }
     match &r.content {
         RowContent::User { message, .. } => match t.messages.get(*message)? {
-            Message::User { id, text, .. } => text.with_str(|t_str| estimate_user(id, t_str, col_w, fold_user)),
+            Message::User { id, text, .. } => summary::cached_user_estimate(id, text, col_w, fold_user),
             _ => None,
         },
         RowContent::TurnText { message, part, live: false, .. } => {
-            if r.streaming || settling_from.is_some_and(|from| *message > from) { return None; }
+            if r.streaming || settling_row == Some(r.key.as_str()) { return None; }
             let Message::Assistant(a) = t.messages.get(*message)? else { return None };
             let Part::Text { text: body } = a.parts.get(*part)? else { return None };
             if body.is_empty() || crate::disclosure::is_shutting(s, &r.key) { return None; }

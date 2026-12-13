@@ -271,7 +271,8 @@ fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
         .on_input_change(|s: &mut S, _: &mut Tx| s.pickers_mut().query_changed())
         .on_input_key(|s: &mut S, ev, tx| s.picker_key(ev, tx) || s.picker_search_key(ev, tx));
     let trailing: Vec<El> = s.picker_model_actions().into_iter().map(|a| model_action::<S>(p, a)).collect();
-    let group_bar = weilai_group_bar(s, p);
+    let show_vendors = pk.provider_filter.is_none();
+    let group_bar = show_vendors.then(|| weilai_group_bar(s, p)).flatten();
     let main_pane = col()
         .key("picker-main-pane")
         .grow(1.0)
@@ -311,8 +312,8 @@ fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
                         .grow(1.0)
                         .shrink()
                         .min_h(0.0)
-                        .child(vendor_rail(s, p))
-                        .child(el().w(1.0).h_full().fill(p.border_muted))
+                        .children(show_vendors.then(|| vendor_rail(s, p)))
+                        .children(show_vendors.then(|| el().w(1.0).h_full().fill(p.border_muted)))
                         .child(main_pane),
                 )
                 .child(footer_bar(s, p)),
@@ -419,7 +420,7 @@ fn memo_model_row<S: PickerHost>(
     let mut h = FxHasher::default();
     (TypeId::of::<S>(), p.theme, p.generation, p.dark, p.forced, p.readable).hash(&mut h);
     (opencode_i18n::locale().id(), opencode_i18n::direction() as u8).hash(&mut h);
-    (item.key.as_str(), item.label.as_str(), item.group.as_str(), item.note.as_str(), item.free, item.latest).hash(&mut h);
+    (item.key.as_str(), item.label.as_str(), item.group.as_str(), item.note.as_str(), item.free, item.balance, item.latest).hash(&mut h);
     (lit, selected, starred, has_flyout).hash(&mut h);
     (
         mark.as_ref().map(|r| (r.start, r.end)),
@@ -450,6 +451,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, inputs: ModelRowInputs)
         .children(starred.then(|| favorite_star(p)))
         .children((!item.note.is_empty()).then(|| text(item.note.clone()).key("note").font(UI).color(p.faint).shrink().truncate()))
         .children(show_free_badge.then(|| pop::badge(p, opencode_i18n::t!("model.tag.free"))))
+        .children(item.balance.then(|| pop::badge(p, opencode_i18n::t!("model.tag.balance"))))
         .children(item.latest.then(|| pop::badge(p, opencode_i18n::t!("model.tag.latest"))));
     let variant = effort.as_ref().map(|label| {
         row().key("variant").shrink().min_w(0.0).max_w(VARIANT_W).center_y()
@@ -467,6 +469,9 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, inputs: ModelRowInputs)
     }
     if show_free_badge {
         desc_parts.push(opencode_i18n::t!("model.tag.free"));
+    }
+    if item.balance {
+        desc_parts.push(opencode_i18n::t!("model.tag.balance"));
     }
     if item.latest {
         desc_parts.push(opencode_i18n::t!("model.tag.latest"));

@@ -9,6 +9,8 @@ use rune::{Play, Tx};
 use crate::App;
 use crate::stories::{Trigger, replay, sid};
 
+#[path = "tool_group/drip.rs"] mod tool_group_drip;
+
 pub const KEYS: &[Trigger] = &[
     replay(open),
     Trigger { key: 'o', label: "Open or shut the group", run: |s, tx| flip(s, tx) },
@@ -31,13 +33,20 @@ const GROUP_VARIANTS: &[(&str, usize)] = &[
     ("In progress (50 actions)", 1),
     ("Interactive (50 in progress)", 2),
     ("Tall Code Mode (64 actions)", 3),
+    ("Settled (40 tools, measured)", 4),
+    ("Simultaneous drip", 5),
+    ("Settled (400 tools, measured)", 6),
 ];
 
 /// Ends session `session` with a prompt, a turn that used [`TOOLS`] tools, and its answer.
 pub fn add_long_group(s: &mut App, session: &str) {
+    add_settled_group(s, session, TOOLS);
+}
+
+fn add_settled_group(s: &mut App, session: &str, count: usize) {
     let Some(t) = s.transcripts.get_mut(session) else { return };
     let names = ["read", "grep", "shell", "glob", "read", "execute", "skill"];
-    let parts: Vec<Part> = (0..TOOLS)
+    let parts: Vec<Part> = (0..count)
         .map(|k| {
             let name = names[k % names.len()];
             Part::tool(
@@ -76,6 +85,8 @@ fn tall_tool_part(k: usize) -> Part {
 /// Code Mode `execute` blocks, as in Kit's capture (Hex annotation `1796882700705`): a group of
 /// 64 rows that used to open with a 1-2 frame slam to the top.
 fn add_tall_group(s: &mut App, session: &str) {
+    // Keep one row per execute: flattening changes the trigger to the first nested call.
+    s.settings.new_code_mode_timeline = Some(false);
     let dir = s.session(session).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
     crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
     let Some(t) = s.transcripts.get_mut(session) else { return };
@@ -155,6 +166,13 @@ fn open(s: &mut App, tx: &mut Play<App>) {
             tx.after(0.8, |s, tx| flip(s, tx));
             tx.after(2.2, |s, tx| flip(s, tx));
         }
+        4 | 6 => {
+            add_settled_group(s, &id, if *s.fixture_run.variant == 6 { 400 } else { TOOLS });
+            tx.after(0.6, |s, tx| flip(s, tx));
+            tx.after(if *s.fixture_run.variant == 6 { 1.6 } else { 0.95 }, |s, tx| scroll(s, tx));
+            tx.after(2.8, |s, tx| flip(s, tx));
+        }
+        5 => tool_group_drip::open(s, tx, &id),
         _ => {
             add_long_group(s, &id);
             tx.after(0.6, |s, tx| flip(s, tx));
@@ -164,24 +182,25 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     }
 }
 
-/// Opens or shuts the group, as a press on its header does. The tall variant calls
-/// [`session_view::turns::press_group`] directly so the story exercises the real lazy backward
-/// row-height estimator on the session's transcript.
+/// Opens or shuts the group, as a press on its header does. Variants 3–6 call
+/// [`session_view::turns::press_group`] directly to exercise the lazy backward height estimator.
 fn flip(s: &mut App, tx: &mut Tx) {
-    if *s.fixture_run.variant == 3 {
-        let id = sid(s);
-        crate::turns::press_group(s, tx, &id, TALL_GROUP);
-        return;
+    match *s.fixture_run.variant {
+        3 => return crate::turns::press_group(s, tx, &sid(s), TALL_GROUP),
+        4..=6 => return crate::turns::press_group(s, tx, &sid(s), GROUP),
+        _ => {}
     }
-    let count = if *s.fixture_run.variant >= 1 { LIVE_TOOLS } else { TOOLS };
+    let count = if matches!(*s.fixture_run.variant, 1 | 2) { LIVE_TOOLS } else { TOOLS };
     crate::disclosure::toggle_group_rows(GROUP.into(), count as f32 * 32.0, count)(s, tx);
 }
 
-/// Scrolls the open group's twentieth step to the middle of the timeline, under its stuck header.
+/// Scrolls into the open group under its stuck header (picking a mounted tail step while rising).
 fn scroll(s: &mut App, tx: &mut Tx) {
-    let (group, step) = if *s.fixture_run.variant == 3 { (TALL_GROUP, "tool-call_tall_20") } else { (GROUP, "tool-call_fold_20") };
+    let (v, (group, stem, count)) = (*s.fixture_run.variant, match *s.fixture_run.variant { 3 => (TALL_GROUP, "call_tall_", TALL_TOOLS), 6 => (GROUP, "call_fold_", 400), _ => (GROUP, "call_fold_", TOOLS) });
     if s.timeline_fx.expanded.contains(group) {
-        tx.scroll_key_to(step, 160.0);
+        let idx = s.timeline_fx.expanded.opening_tail_skip(group).map_or(20, |skip| (skip + 4).min(count - 1));
+        let kind = match v { 3 if idx % 8 == 7 => "reads", 1 | 2 | 5 if idx % 6 == 1 => "reads", 1 | 2 | 5 if idx % 6 == 5 => "skills", 0 | 4 | 6 if matches!(idx % 7, 0 | 4) => "reads", _ => "step" };
+        tx.scroll_key_to(crate::turns::group_step_path(group, &format!("{kind}-{stem}{idx:02}")), 160.0);
     }
 }
 
@@ -210,23 +229,31 @@ rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
 const ROW_KEYS: &[Trigger] = &[
     replay(open_rows),
     Trigger { key: 'o', label: "Open or shut the Shell", run: |s, tx| press(s, tx, SHELL) },
-    Trigger { key: 'e', label: "Open or shut the Execute", run: |s, tx| press(s, tx, EXECUTE) },
+    Trigger { key: 'e', label: "Open or shut Execute output", run: |s, tx| press(s, tx, EXECUTE) },
 ];
 
 const SHELL: &str = "call_shell_tour";
 const EXECUTE: &str = "call_execute_tour";
 
 fn open_rows(s: &mut App, tx: &mut Play<App>) {
+    // The tour's completed Execute returns four lines of JSON. Keep the
+    // call intact so the real Output disclosure is mounted on every replay.
+    s.settings.new_code_mode_timeline = Some(false);
     tour(s, Some("c-call_shell_tour"), &[]);
+    let dir = s.session(crate::stories::fixture_ids::TOUR).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    crate::disclosure::set_open(s, &session_view::tools::sub_key(EXECUTE, "output"), false);
+    crate::disclosure::set_open(s, &session_view::tools::key(SHELL), false);
     tx.after(0.6, |s, tx| press(s, tx, SHELL));
     tx.after(1.5, |s, tx| press(s, tx, EXECUTE));
     tx.after(2.4, |s, tx| press(s, tx, EXECUTE));
     tx.after(3.3, |s, tx| press(s, tx, SHELL));
 }
 
-/// Opens or shuts tool `id` (both shut by default in Compact), as a press on its row does.
+/// Press the same disclosure as the Shell trigger or Execute's Output row.
 fn press(s: &mut App, tx: &mut Tx, id: &str) {
-    crate::disclosure::toggle(session_view::tools::key(id), format!("tool-{id}"))(s, tx);
+    let key = if id == EXECUTE { session_view::tools::sub_key(id, "output") } else { session_view::tools::key(id) };
+    crate::disclosure::toggle(key, format!("tool-{id}"))(s, tx);
 }
 
 const ROW_KNOBS: &[rune_knobs::Group] = &[rune_knobs::Group::new("Tool rows", "stage", &[crate::disclosure::FOLD_SPEED, crate::disclosure::FOLD_FEATHER])];
@@ -690,91 +717,5 @@ fn codemode_flattened_experiment_scene(s: &mut App) {
     ];
     s.timeline_fx.expanded.insert("c-call_cm_exp:call:0".into());
 }
-fn execute_sheet_variant(s: &mut App, variant: usize) {
-    use serde_json::json;
-    let sid = crate::stories::fixture_ids::TOUR;
-    let open = format!("execute-details:{sid}:call_execute_tour");
-    tour(s, Some("c-call_shell_tour"), &[&open]);
-    if variant == 0 {
-        return;
-    }
-    let Some(t) = s.transcripts.get_mut(sid) else { return };
-    for m in &mut t.messages {
-        let Message::Assistant(a) = m else { continue };
-        a.parts.update_each(|_, part| {
-            let Part::Tool(t) = part else { return false };
-            if &*t.id != "call_execute_tour" {
-                return false;
-            }
-            let (next_status, input, metadata) = match variant {
-                1 => (
-                    ToolStatus::Completed,
-                    json!({ "code": "const res = await fetch(\"https://kiln.example.com/health\");\nreturn res.status;" }),
-                    json!({ "output": "200" }),
-                ),
-                2 => (
-                    ToolStatus::Completed,
-                    json!({
-                        "code": "const r = await tools.shell({ workdir: \"/workspace/kiln\", command: `curl -s -o /dev/null -w \"%{http_code}\\\\n\" https://kiln.example.com/health; curl -s -o /dev/null -w \"%{http_code}\\\\n\" https://kiln.example.com/v1/artifacts/latest` });\nreturn r.output;"
-                    }),
-                    json!({ "output": "200\n200" }),
-                ),
-                3 => {
-                    let mut code_lines = vec![
-                        "const env = await tools.read({ path: \"ci/toolchain.env\" });".to_owned(),
-                        "const crates = await tools.read({ path: \"crates\" });".to_owned(),
-                        "const targets = [".to_owned(),
-                    ];
-                    for target in [
-                        "aarch64-apple-darwin",
-                        "x86_64-apple-darwin",
-                        "x86_64-unknown-linux-gnu",
-                        "aarch64-unknown-linux-gnu",
-                        "x86_64-pc-windows-msvc",
-                        "aarch64-pc-windows-msvc",
-                        "wasm32-unknown-unknown",
-                        "wasm32-wasip2",
-                    ] {
-                        code_lines.push(format!("  \"{target}\","));
-                    }
-                    code_lines.extend([
-                        "];".to_owned(),
-                        "const report = targets.map((triple, idx) => ({".to_owned(),
-                        "  triple,".to_owned(),
-                        "  tier: idx < 5 ? 1 : 2,".to_owned(),
-                        "  cached: true,".to_owned(),
-                        "}));".to_owned(),
-                        "return { toolchain: \"2026.1\", crates: crates.entries, report };".to_owned(),
-                    ]);
-                    let out = serde_json::to_string_pretty(&json!({
-                        "toolchain": "2026.1",
-                        "ok": true,
-                        "crates": [
-                            "kiln-core", "kiln-graph", "kiln-cache", "kiln-cli", "kiln-plugin-rust",
-                            "kiln-plugin-go", "kiln-plugin-swift", "kiln-plugin-node", "kiln-plugin-python", "kiln-plugin-zig"
-                        ],
-                        "checks": { "arch": "ok", "dialogSize": "ok", "cursorAllow": "ok", "locales": 62 }
-                    }))
-                    .unwrap_or_default();
-                    (ToolStatus::Completed, json!({ "code": code_lines.join("\n") }), json!({ "output": out }))
-                }
-                4 => (
-                    ToolStatus::Error,
-                    json!({ "code": "const manifest = JSON.parse(await Bun.file(\"ci/release-manifest.json\").text());\nreturn manifest.artifacts.map((a) => a.sha256);" }),
-                    json!({
-                        "error": true,
-                        "output": "Error: ENOENT: no such file or directory, open 'ci/release-manifest.json'\n    at async <anonymous> (codemode.js:1:29)"
-                    }),
-                ),
-                _ => (
-                    ToolStatus::Running,
-                    json!({ "code": "const check = await tools.shell({ command: \"./scripts/release.sh --verify-signatures\" });\nreturn { exitCode: check.exitCode, seconds: check.wallTimeSeconds };" }),
-                    json!({}),
-                ),
-            };
-            t.status = next_status;
-            t.payload = ToolPayload::new(&t.name, input, metadata);
-            true
-        });
-    }
-}
+#[path = "tool_group/execute_sheet.rs"] mod execute_sheet;
+use execute_sheet::execute_sheet_variant;

@@ -9,6 +9,7 @@ pub(crate) mod list;
 pub(crate) mod projects;
 mod search;
 mod servers;
+pub(crate) mod first_run;
 pub(crate) mod tip;
 
 pub(crate) use projects::home_projects_popover;
@@ -108,7 +109,7 @@ pub(super) fn shared_stamp(s: &App, p: &Pal) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     (
         super::shell_region_stamp(p),
-        (crate::icons::finish(s), super::project_servers_stamp(), crate::projects::home::store_version(), s.session_search.version()),
+        (super::project_servers_stamp(), crate::projects::home::store_version(), s.session_search.version()),
         crate::plugin_host::ui::slots::slot_surfaces_version(s, opencode_plugin_spec::SlotName::HomeMain),
         ["home-projects-scroll", "home-projects-menu-scroll", "home-search-list", "browse-projects-scroll"]
             .map(|k| session_view::scroller::gutter(k) > 0.0),
@@ -632,7 +633,10 @@ fn no_server_home(s: &App, p: &Pal) -> El {
                     tx.copy(SERVE_CMD);
                     s.mark_copied(copy_key, tx);
                 })
-                .child(crate::copied::glyph(s, copy_key, 14.0, p.icon_muted)),
+                .child({
+                    let _ = &*s.timeline_fx.copied;
+                    crate::copied::glyph(s, copy_key, 14.0, p.icon_muted)
+                }),
         );
 
     let mut retry = row()

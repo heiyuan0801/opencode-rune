@@ -213,7 +213,7 @@ impl ProjectSwitcherHost for App {
             let draft_id = tab.id.clone();
             tab.server = server.clone();
             crate::servers::runtime::switch(self, server);
-            self.set_draft_dir(directory);
+            App::set_draft_dir(self, directory);
             self.save_tabs();
             crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
             return;

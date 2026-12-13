@@ -76,8 +76,76 @@ struct SyncInputs {
     stage: bool,
 }
 
+/// Per-window explicit timer-arming state for in-flight plugin MCP call timeouts so sibling
+/// windows never suppress each other's wake deadlines.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum McpWake {
+    #[default]
+    Idle,
+    Armed(rune::time::Instant),
+}
+
+const SYNC_DEFER_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x7275_6e65_6d63_7031);
+const SYNC_DEFER_DELAY_SECS: f64 = 0.016;
+
+/// Explicit state machine deferring non-call `run_sync_window` off `pollCount == 2` tab-switch
+/// input frames by `16 ms` while flushing immediately on MCP call arrival or once due.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum SyncDefer {
+    #[default]
+    Idle,
+    Deferred {
+        due: f64,
+    },
+}
+
+enum SyncDeferEvent {
+    Defer { now: f64 },
+    Synced,
+}
+
+enum SyncDeferEffect {
+    None,
+    Arm(f64),
+    Cancel,
+}
+
+fn step_sync_defer(state: &mut SyncDefer, event: SyncDeferEvent) -> SyncDeferEffect {
+    match (*state, event) {
+        (SyncDefer::Idle, SyncDeferEvent::Synced) => SyncDeferEffect::None,
+        (SyncDefer::Deferred { .. }, SyncDeferEvent::Synced) => {
+            *state = SyncDefer::Idle;
+            SyncDeferEffect::Cancel
+        }
+        (SyncDefer::Deferred { due }, SyncDeferEvent::Defer { now }) if due > now + 1e-4 => {
+            SyncDeferEffect::None
+        }
+        (_, SyncDeferEvent::Defer { now }) => {
+            let due = now + SYNC_DEFER_DELAY_SECS;
+            *state = SyncDefer::Deferred { due };
+            SyncDeferEffect::Arm(due)
+        }
+    }
+}
+
+fn apply_sync_defer(slot: &PollStamp, event: SyncDeferEvent, tx: &mut Tx) {
+    let mut state = slot.sync_defer.get();
+    let effect = step_sync_defer(&mut state, event);
+    slot.sync_defer.set(state);
+    match effect {
+        SyncDeferEffect::None => {}
+        SyncDeferEffect::Arm(due) => tx.wake_at_key(SYNC_DEFER_WAKE_KEY, due),
+        SyncDeferEffect::Cancel => tx.cancel_wake(SYNC_DEFER_WAKE_KEY),
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct PollStamp(std::cell::Cell<Option<SyncInputs>>);
+pub(crate) struct PollStamp {
+    sync: std::cell::Cell<Option<SyncInputs>>,
+    held_call: std::cell::RefCell<Option<RoutedCall>>,
+    mcp_wake: std::cell::Cell<McpWake>,
+    sync_defer: std::cell::Cell<SyncDefer>,
+}
 
 pub(crate) static RUNE_MCP_STAMP: opencode_kernel::Slot<PollStamp> = opencode_kernel::Slot::new();
 
@@ -305,41 +373,155 @@ fn run_sync_window(s: &App) {
     // misses next poll.
     let after = sync_inputs(s);
     if let Some(cell) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
-        cell.0.set(Some(after));
+        cell.sync.set(Some(after));
     }
+}
+
+/// Resets this window's per-window plugin MCP timeout wake state to `Idle`.
+pub(crate) fn reset_mcp_wake(app: &App) {
+    if let Some(slot) = app.kernel.slots.try_untracked(&RUNE_MCP_STAMP)
+        && !matches!(slot.mcp_wake.get(), McpWake::Idle)
+    {
+        slot.mcp_wake.set(McpWake::Idle);
+    }
+}
+
+/// Steps this window's per-window plugin MCP timeout wake state against `next` and schedules
+/// `tx.wake_after` once per deadline without cross-window interference.
+pub(crate) fn sync_mcp_wake(
+    app: &App,
+    now: rune::time::Instant,
+    next: Option<rune::time::Instant>,
+    tx: &mut Tx,
+) {
+    let Some(slot) = app.kernel.slots.try_untracked(&RUNE_MCP_STAMP) else {
+        if let Some(at) = next {
+            tx.wake_after(at.saturating_duration_since(now));
+        }
+        return;
+    };
+    match (slot.mcp_wake.get(), next) {
+        (_, None) => slot.mcp_wake.set(McpWake::Idle),
+        (McpWake::Armed(prev), Some(at)) if prev > now && prev <= at => {}
+        (_, Some(at)) => {
+            slot.mcp_wake.set(McpWake::Armed(at));
+            tx.wake_after(at.saturating_duration_since(now));
+        }
+    }
+}
+
+/// Lock-free O(1) check for whether `rune_mcp` has a buffered or queued incoming MCP call.
+#[inline]
+pub(crate) fn has_pending_mail(s: &App) -> bool {
+    opencode_feature_workspace_tools::rune_mcp::has_pending_mail(s)
+        || s.kernel
+            .slots
+            .try_untracked(&RUNE_MCP_STAMP)
+            .is_some_and(|c| c.held_call.borrow().is_some())
+}
+
+/// Earliest armed `SyncDefer` deadline (`f64` window clock), if any.
+#[inline]
+pub(crate) fn next_defer_due(s: &App) -> Option<f64> {
+    match s.kernel.slots.try_untracked(&RUNE_MCP_STAMP)?.sync_defer.get() {
+        SyncDefer::Idle => None,
+        SyncDefer::Deferred { due } => Some(due),
+    }
+}
+
+/// O(1) quiet-settled predicate for `workspace_tools.rune_mcp` (`SKIP_RUNE_MCP_QUIET`): returns
+/// `true` when zero routed MCP calls are buffered or queued on `WindowMcp::rx` (gated by its
+/// lock-free `AtomicBool` mail flag), zero in-flight plugin MCP calls need timeout expiration
+/// (resetting this window's `McpWake` on empty), no 16 ms tab-switch sync defer has come due, and
+/// either route sync is deferred or `sync_inputs` needs no immediate `sync_window` pass for this
+/// tick mode.
+pub(crate) fn is_quiet_settled(s: &App, now: f64, full_mode: bool, input_waiting: bool) -> bool {
+    let Some(slot) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) else {
+        return false;
+    };
+    if slot.held_call.borrow().is_some() {
+        return false;
+    }
+    if rune::Tracked::untracked(&s.plugins).mcp_calls.borrow().is_empty() {
+        if !matches!(slot.mcp_wake.get(), McpWake::Idle) {
+            slot.mcp_wake.set(McpWake::Idle);
+        }
+    } else {
+        return false;
+    }
+    if opencode_feature_workspace_tools::rune_mcp::has_pending_mail(s)
+        && let Some(call) = opencode_feature_workspace_tools::rune_mcp::try_recv_call(s)
+    {
+        *slot.held_call.borrow_mut() = Some(call);
+        return false;
+    }
+    let defer_state = slot.sync_defer.get();
+    if matches!(defer_state, SyncDefer::Deferred { due } if now + 1e-4 >= due) {
+        return false;
+    }
+    if !is_deferring_route_sync(s) {
+        let inputs = sync_inputs(s);
+        let prev = slot.sync.get();
+        if prev != Some(inputs) {
+            let routing_changed = prev.is_none_or(|p| p.route != inputs.route || p.tabs != inputs.tabs);
+            let still_deferred =
+                input_waiting && matches!(defer_state, SyncDefer::Deferred { due } if now + 1e-4 < due);
+            if !still_deferred && (full_mode || routing_changed) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Syncs MCP folder attachments and drains incoming routed calls. During `RapidRepeat` tab
 /// switching, `sync_window` defers while `PENDING_SIDE_EFFECTS` is armed; recovery relies on
 /// `tabs.navigation` (`INGEST_HYDRATE`) disarming `PENDING_SIDE_EFFECTS` on settle/cancel and the
 /// still-stale `RUNE_MCP_STAMP` route version re-triggering `sync_window` in `REACT_PANELS`.
-/// During `PollMode::{Quiet, Drag, SameFrame}` without a route or tab-strip change, `sync_window`
-/// defers to the next `PollMode::Full` tick (at most `QUIET_FULL_INTERVAL_SECS` /
-/// `DRAG_BG_INTERVAL_SECS`), while routed MCP calls always execute immediately (`0 ms` latency)
-/// and flush any deferred window sync before execution.
+/// On `pollCount == 2` tab-switch input frames (`tx.input_waiting()`), non-call `run_sync_window`
+/// defers by `16 ms` (`SyncDefer`) off the interactive switch frame, and during
+/// `PollMode::{Quiet, Drag, SameFrame}` without a route or tab-strip change, `sync_window` defers
+/// to the next `PollMode::Full` tick, while routed MCP calls always execute immediately (`0 ms`
+/// latency) and flush any deferred window sync before execution.
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
-    let mut deferred_sync = false;
+    let now = *s.clock;
+    let held = s
+        .kernel
+        .slots
+        .try_untracked(&RUNE_MCP_STAMP)
+        .and_then(|c| c.held_call.borrow_mut().take());
+    let first = held.or_else(|| opencode_feature_workspace_tools::rune_mcp::try_recv_call(s));
     if !is_deferring_route_sync(s) {
         let inputs = sync_inputs(s);
-        let prev = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP).and_then(|c| c.0.get());
+        let prev = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP).and_then(|c| c.sync.get());
         if prev != Some(inputs) {
             let routing_changed = prev.is_none_or(|p| p.route != inputs.route || p.tabs != inputs.tabs);
-            if routing_changed || crate::tick::is_full_poll_mode() {
+            let defer_expired = s
+                .kernel
+                .slots
+                .try_untracked(&RUNE_MCP_STAMP)
+                .is_some_and(|c| matches!(c.sync_defer.get(), SyncDefer::Deferred { due } if now + 1e-4 >= due));
+            let defer_tab_switch = first.is_none()
+                && routing_changed
+                && prev.is_some()
+                && tx.input_waiting()
+                && crate::tick::can_throttle(s)
+                && !defer_expired;
+            if defer_tab_switch {
+                if let Some(slot) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
+                    apply_sync_defer(slot, SyncDeferEvent::Defer { now }, tx);
+                }
+            } else if first.is_some() || routing_changed || crate::tick::is_full_poll_mode() {
                 run_sync_window(s);
-            } else {
-                deferred_sync = true;
+                if let Some(slot) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
+                    apply_sync_defer(slot, SyncDeferEvent::Synced, tx);
+                }
             }
+        } else if let Some(slot) = s.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
+            apply_sync_defer(slot, SyncDeferEvent::Synced, tx);
         }
     }
-    if deferred_sync {
-        let first = opencode_feature_workspace_tools::rune_mcp::try_recv_call(s);
-        if first.is_some() {
-            run_sync_window(s);
-        }
-        opencode_feature_workspace_tools::rune_mcp::finish_poll_calls(s, first, tx)
-    } else {
-        opencode_feature_workspace_tools::rune_mcp::poll_calls_only(s, tx)
-    }
+    opencode_feature_workspace_tools::rune_mcp::finish_poll_calls(s, first, tx)
 }
 
 impl App {
@@ -347,14 +529,18 @@ impl App {
         init();
         opencode_feature_workspace_tools::rune_mcp::setup_rune_mcp(self, waker);
         if let Some(cell) = self.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
-            cell.0.set(None);
+            cell.sync.set(None);
+            cell.sync_defer.set(SyncDefer::Idle);
         }
     }
 
     pub fn close_rune_mcp(&mut self) {
         opencode_feature_workspace_tools::rune_mcp::close_rune_mcp(self);
         if let Some(cell) = self.kernel.slots.try_untracked(&RUNE_MCP_STAMP) {
-            cell.0.set(None);
+            cell.sync.set(None);
+            cell.mcp_wake.set(McpWake::Idle);
+            cell.sync_defer.set(SyncDefer::Idle);
+            drop(cell.held_call.borrow_mut().take());
         }
     }
 }

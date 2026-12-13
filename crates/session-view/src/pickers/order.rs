@@ -3,9 +3,104 @@
 use std::collections::hash_map::Entry;
 
 use opencode_kit::model::Model;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ModelPrefs;
+
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(suffix.len())?;
+    let (head, tail) = s.split_at_checked(split)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(head)
+}
+
+fn is_digits(b: &[u8]) -> bool {
+    !b.is_empty() && b.iter().all(u8::is_ascii_digit)
+}
+
+fn strip_trailing_snapshot(s: &str) -> Option<&str> {
+    if let Some(head) = strip_ascii_suffix_ci(s, "-latest").filter(|h| !h.is_empty()) {
+        return Some(head);
+    }
+    let bytes = s.as_bytes();
+    // `-YYYY-MM-DD` (11 bytes)
+    if let Some(split) = bytes.len().checked_sub(11)
+        && split > 0
+        && bytes[split] == b'-'
+        && is_digits(&bytes[split + 1..split + 5])
+        && bytes[split + 5] == b'-'
+        && is_digits(&bytes[split + 6..split + 8])
+        && bytes[split + 8] == b'-'
+        && is_digits(&bytes[split + 9..split + 11])
+    {
+        return s.get(..split);
+    }
+    // `-YYYYMMDD` (9 bytes)
+    if let Some(split) = bytes.len().checked_sub(9)
+        && split > 0
+        && bytes[split] == b'-'
+        && is_digits(&bytes[split + 1..split + 9])
+    {
+        return s.get(..split);
+    }
+    // `-MM-DD` (6 bytes)
+    if let Some(split) = bytes.len().checked_sub(6)
+        && split > 0
+        && bytes[split] == b'-'
+        && is_digits(&bytes[split + 1..split + 3])
+        && bytes[split + 3] == b'-'
+        && is_digits(&bytes[split + 4..split + 6])
+    {
+        return s.get(..split);
+    }
+    // `-MMDD` / `-YYMM` (5 bytes)
+    if let Some(split) = bytes.len().checked_sub(5)
+        && split > 0
+        && bytes[split] == b'-'
+        && is_digits(&bytes[split + 1..split + 5])
+    {
+        return s.get(..split);
+    }
+    None
+}
+
+/// Speed-tier suffix inferred from a model ID after stripping trailing `-latest` or dated
+/// snapshot suffixes (`-YYYY-MM-DD`, `-YYYYMMDD`, `-MM-DD`, `-MMDD`), or `""` for standard.
+pub(super) fn speed_tier_of_id(id: &str) -> &'static str {
+    const SUFFIXES: &[(&str, &str)] = &[
+        ("-ultra-fast", "ultrafast"),
+        (":ultra-fast", "ultrafast"),
+        ("-ultrafast", "ultrafast"),
+        (":ultrafast", "ultrafast"),
+        ("-ultra-speed", "ultraspeed"),
+        (":ultra-speed", "ultraspeed"),
+        ("-ultraspeed", "ultraspeed"),
+        (":ultraspeed", "ultraspeed"),
+        ("-high-speed", "highspeed"),
+        (":high-speed", "highspeed"),
+        ("-highspeed", "highspeed"),
+        (":highspeed", "highspeed"),
+        ("-fast", "fast"),
+        (":fast", "fast"),
+        ("-priority", "priority"),
+        (":priority", "priority"),
+        ("-flex", "flex"),
+        (":flex", "flex"),
+        ("-standby", "standby"),
+        (":standby", "standby"),
+    ];
+    let mut stem = id.rsplit('/').next().unwrap_or(id);
+    while let Some(next) = strip_trailing_snapshot(stem) {
+        stem = next;
+    }
+    for &(suffix, tier) in SUFFIXES {
+        if let Some(prefix) = strip_ascii_suffix_ci(stem, suffix)
+            && !prefix.is_empty()
+        {
+            return tier;
+        }
+    }
+    ""
+}
 
 /// The row to keep when a provider lists one model under two ids: the session's model, then a
 /// favorite, then a recent pick, then the better search match.
@@ -15,17 +110,17 @@ fn row_pref(m: &Model, score: i64, current: &str, prefs: &ModelPrefs) -> (u8, i6
     (rank, score)
 }
 
-/// Collapses scored models that share `(provider, name)` to one row each, keeping the one
-/// [`row_pref`] prefers (or the first seen on a tie).
+/// Collapses scored models that share `(provider, name, speed_tier)` to one row each, keeping the
+/// one [`row_pref`] prefers (or the first seen on a tie).
 pub(super) fn collapse_aliases<'a>(
     hits: impl IntoIterator<Item = (i64, &'a Model)>,
     current: &str,
     prefs: &ModelPrefs,
 ) -> Vec<(i64, &'a Model)> {
     let mut kept: Vec<(i64, &'a Model)> = Vec::new();
-    let mut at: FxHashMap<(&'a str, &'a str), usize> = FxHashMap::default();
+    let mut at: FxHashMap<(&'a str, &'a str, &'static str), usize> = FxHashMap::default();
     for (score, m) in hits {
-        let name = (m.provider(), m.name.as_ref());
+        let name = (m.provider(), m.name.as_ref(), speed_tier_of_id(m.id()));
         match at.entry(name) {
             Entry::Occupied(e) => {
                 let i = *e.get();
@@ -103,4 +198,24 @@ fn name_version_first(a: &str, b: &str) -> std::cmp::Ordering {
         if o != Ordering::Equal { return o; }
     }
     ta.len().cmp(&tb.len()).then_with(|| rune::text::compare_names(a, b))
+}
+
+/// IDs of OpenCode's pay-as-you-go models that OpenCode Go also serves (`packages/util/src/go-models.ts`
+/// `balanceTwins`, `opencode#70491`). Both copies share a name, but the OpenCode copy always bills
+/// the balance, so with Go connected the model picker labels it. Free models are left out, and
+/// without Go models the set is empty.
+pub(super) fn balance_twins(models: &[Model]) -> FxHashSet<&str> {
+    let go: FxHashSet<&str> = models
+        .iter()
+        .filter(|m| !m.is_speed() && m.provider() == "opencode-go")
+        .map(Model::id)
+        .collect();
+    if go.is_empty() {
+        return go;
+    }
+    models
+        .iter()
+        .filter(|m| !m.is_speed() && m.provider() == "opencode" && !m.free() && go.contains(m.id()))
+        .map(Model::id)
+        .collect()
 }

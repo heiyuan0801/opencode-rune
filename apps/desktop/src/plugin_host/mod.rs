@@ -155,6 +155,8 @@ pub struct PluginHost {
     pub list: Vec<Plugin>,
     /// The plugins turned off in Settings › Plugins.
     disabled: BTreeSet<String>,
+    /// Whether plugin enabled/disabled overrides have been loaded from storage (or the boot packet).
+    records_known: bool,
     /// Plugins from outside the app the user OKed: plugin id → the SHA-256 of their files.
     trusted: BTreeMap<String, String>,
     pub(crate) shared: bridge::shared::Shared,
@@ -242,7 +244,7 @@ pub struct PluginHost {
     /// Next MCP tool call id for this window.
     pub(crate) next_mcp_call: Cell<u64>,
     /// Server events plugins listen for, waiting for the next poll: `(server_id, ty, data)`.
-    events: RefCell<Vec<(String, String, serde_json::Value)>>,
+    events: RefCell<Vec<(String, String, std::sync::Arc<serde_json::Value>)>>,
     watcher: Option<runtime::hot::Watcher>,
     /// Surface renders that ran a script, and those a memo answered, for the metrics.
     pub renders: Cell<u64>,
@@ -354,6 +356,12 @@ impl PluginHost {
         self.list.iter().any(|p| p.half.is_builtin(id) && p.running())
     }
 
+    /// Whether plugin enabled/disabled overrides have been loaded from storage (or the boot packet).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn records_known(&self) -> bool {
+        self.records_known
+    }
+
     /// Whether the user explicitly disabled plugin `id`.
     pub fn is_disabled(&self, id: &str) -> bool {
         self.disabled.contains(id)
@@ -456,11 +464,46 @@ fn has_running_listener(app: &App, ty: &str) -> bool {
         .any(|(_, p)| p.half.events.borrow().iter().any(|(_, prefix, _, _)| ty.starts_with(prefix.as_str())))
 }
 
-/// Whether any dormant or currently running plugin listens for server event `ty`.
-pub fn listens_to(app: &App, ty: &str) -> bool { dormant::listens(app, ty) || has_running_listener(app, ty) }
+/// Offloads dropping a uniquely owned large JSON event payload off the UI thread.
+pub(crate) fn drop_arc_value_off_ui(val: std::sync::Arc<serde_json::Value>) {
+    const LARGE_VALUE_DROP_BYTES: usize = 16 * 1024;
+    if let Some(inner) = std::sync::Arc::into_inner(val)
+        && opencode_kit::json::value_heap_bytes_capped(&inner, LARGE_VALUE_DROP_BYTES)
+            >= LARGE_VALUE_DROP_BYTES
+    {
+        opencode_ui::drop_off_ui(inner);
+    }
+}
 
-/// Queues a server event for the plugins listening for its type, delivered on the next poll.
-pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
+/// Whether a currently running plugin registered a matching listener for `ty` on the checked-out
+/// server (`Some("*")`, exact server match, or default window server match).
+pub fn has_running_listener_for_active_server(app: &App, ty: &str) -> bool {
+    if !has_running_listener(app, ty) {
+        return false;
+    }
+    let srv = services::session::server_id(crate::servers::runtime::active(app));
+    let window_srv = services::session::server_id(&crate::servers::runtime::desired(app));
+    rune::Tracked::untracked(&app.plugins).running().any(|(_, p)| {
+        p.half.events.borrow().iter().any(|(_, prefix, server, _)| {
+            ty.starts_with(prefix.as_str())
+                && match server.as_deref() {
+                    Some("*") => true,
+                    Some(f) => f == srv,
+                    None => srv == window_srv,
+                }
+        })
+    })
+}
+
+/// Whether any dormant plugin or a currently running plugin listening on the checked-out server
+/// subscribes to server event `ty`.
+pub fn wants_event_for_active_server(app: &App, ty: &str) -> bool {
+    dormant::listens(app, ty) || has_running_listener_for_active_server(app, ty)
+}
+
+/// Queues a server event for the plugins listening for its type, delivered on the next poll
+/// with zero deep `serde_json::Value` clones via shared `Arc<Value>`.
+pub fn server_event(app: &mut App, ty: &str, data: &std::sync::Arc<serde_json::Value>) {
     let dormant_hit = dormant::listens(app, ty);
     let has_prefix_listener = has_running_listener(app, ty);
     let deferred_goal =
@@ -493,7 +536,7 @@ pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
         })
     });
     if wanted {
-        app.plugins.events.borrow_mut().push((srv, ty.to_owned(), data.clone()));
+        app.plugins.events.borrow_mut().push((srv, ty.to_owned(), std::sync::Arc::clone(data)));
         runtime::poll_state::mark_dirty(app);
     }
 }
