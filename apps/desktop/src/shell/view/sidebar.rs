@@ -308,10 +308,11 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
             s.active_session_id().map(str::to_owned),
         ),
         // Action-row active states read untracked so `sidebar-contents` avoids a direct `&*s.route`
-        // subscription across Session A -> Session B switches while still updating on Home/Automations.
+        // subscription across Session A -> Session B switches while tracking each standalone page.
         (
             matches!(rune::Tracked::untracked(&s.route), Route::Home),
             matches!(rune::Tracked::untracked(&s.route), Route::Automations),
+            matches!(rune::Tracked::untracked(&s.route), Route::ImageGen),
         ),
         // Native gutters are measured after layout, outside Tracked state. A list must
         // rebuild once when its scrollbar appears/disappears, even if its rows are unchanged.

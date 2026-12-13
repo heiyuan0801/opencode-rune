@@ -75,7 +75,7 @@ impl ProjectsHost for App {
                     .iter()
                     .find(|t| t.id == root && !t.is_draft() && t.server == *server)
             }
-            Route::Home | Route::Automations => None,
+            Route::Home | Route::Automations | Route::ImageGen => None,
         };
         tab.map(crate::tabs::Tab::summary)
     }
