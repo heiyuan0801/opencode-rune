@@ -51,9 +51,8 @@ pub(super) fn recover_removed(s: &mut App, key: &ServerKey, session: &str, edit:
     if shown {
         *s.kernel.slots.get_mut(&EDITOR) = None;
     }
-    // A parked edit already put its stash back into the parked composer.
-    let mut draft = if shown { edit.stash.clone() } else { machine::Draft::default() };
-    if edit.draft != edit.loaded { draft.append_edit(edit.draft.clone()); }
+    let holds = shown && s.composer_holds(session);
+    let draft = super::edit::removed_editor_draft(s, edit, holds);
     recover(s, QueueOrigin { server: key.clone(), directory }, draft);
 }
 

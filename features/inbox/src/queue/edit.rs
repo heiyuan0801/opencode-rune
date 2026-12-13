@@ -355,9 +355,27 @@ pub fn leave_edits(host: &mut dyn QueueHost) {
 /// Steps [`Event::Leave`] on a removed `(session, queue)` entry and applies any resulting
 /// [`Effect::Restore`] directly onto `host` (used when dropping a server's queue map).
 pub fn leave_removed_queue(host: &mut dyn QueueHost, session: &str, queue: &mut Queue) {
-    for effect in queue.step(Event::Leave, &[], &[]) {
+    // A server replacement isn't an explicit Escape. Preserve edits made since the row loaded.
+    let mut loaded = queue.edit().map(|edit| edit.loaded.clone());
+    for mut effect in queue.step(Event::Leave, &[], &[]) {
+        if let Effect::Restore(r) = &mut effect {
+            r.keep = loaded.take();
+        }
         let _ = apply_draft_effect(host, session, effect);
     }
+}
+
+/// A removed background server can no longer be checked out. Only its own editor
+/// may claim the visible input. A parked editor already returned its stash.
+pub fn removed_editor_draft(host: &mut dyn QueueHost, edit: &Edit, shown: bool) -> Draft {
+    let (stash, current) = if shown {
+        let input = composer_draft(host);
+        put_draft(host, Draft::default(), false);
+        (edit.stash.clone(), input)
+    } else {
+        (Draft::default(), edit.draft.clone())
+    };
+    restored_draft(stash, current, Some(edit.loaded.clone()))
 }
 
 /// Escape cancels an open edit; Mod+Up opens the first queued prompt.
