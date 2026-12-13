@@ -158,6 +158,7 @@ jobs:
         with:
           name: weilai-macos-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
           retention-days: 7
 
   build-windows:
@@ -252,11 +253,16 @@ jobs:
         with:
           name: weilai-windows-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
           retention-days: 7
 
   publish-release:
     needs: [prepare, build-macos, build-windows]
-    if: always() && (needs.build-macos.result == 'success' || needs.build-windows.result == 'success')
+    # Only an explicitly unselected platform may be skipped.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.build-macos.result == 'success' || (inputs.platforms == 'windows' && needs.build-macos.result == 'skipped')) &&
+      (needs.build-windows.result == 'success' || (inputs.platforms == 'macos' && needs.build-windows.result == 'skipped'))
     runs-on: ubuntu-latest
     concurrency:
       group: weilai-publish-${{ needs.prepare.outputs.tag }}
@@ -270,10 +276,23 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify requested packages and generate SHA256SUMS.txt
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
         run: |
           set -euo pipefail
           cd release-assets
+          for arch in arm64 x64; do
+            if [[ "$PLATFORMS" != windows ]]; then
+              test -s "WeiLai-$TAG-macos-$arch.dmg"
+              test -s "WeiLai-$TAG-macos-$arch.app.zip"
+            fi
+            if [[ "$PLATFORMS" != macos ]]; then
+              test -s "WeiLai-$TAG-windows-$arch-setup.exe"
+              test -s "WeiLai-$TAG-windows-$arch.zip"
+            fi
+          done
           sha256sum WeiLai-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -303,6 +322,7 @@ jobs:
               > /tmp/release-notes.md
             gh release create "$TAG" release-assets/* \
               --repo "${{ github.repository }}" \
+              --target "$GITHUB_SHA" \
               --title "WeiLai ${TAG}" \
               --notes-file /tmp/release-notes.md \
               --generate-notes
