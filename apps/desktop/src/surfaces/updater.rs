@@ -8,11 +8,16 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use opencode_feature_updater::{
     BuildInfo, Polled, StateView, Updater, UpdaterConfig, UpdaterHost, finish_quit, handoff_quit,
-    installs_on_quit, poll, poll_owed, shared_enabled,
+    installs_on_quit, poll, poll_owed, shared_enabled, supports_install_on_quit,
 };
 
 #[cfg(target_arch = "wasm32")]
 pub fn shared_enabled() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn supports_install_on_quit(_: &App) -> bool {
     false
 }
 
@@ -78,6 +83,7 @@ fn state_from_view(view: StateView) -> UpdaterState {
         bytes_downloaded: view.bytes_downloaded.and_then(|b| i64::try_from(b).ok()),
         total_bytes: view.total_bytes.and_then(|b| i64::try_from(b).ok()),
         staging_version: view.staging_version,
+        supports_install_on_quit: view.supports_install_on_quit,
     }
 }
 
@@ -495,7 +501,7 @@ pub(crate) fn display_version(s: &App) -> String {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub mod apply {
     pub fn run_if_asked() {
         #[cfg(windows)]
@@ -507,7 +513,7 @@ pub mod apply {
             }
             opencode_feature_updater::apply::run_if_asked(crate::launch::product);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             opencode_feature_updater::apply::run_if_asked(crate::dirs::data);
         }

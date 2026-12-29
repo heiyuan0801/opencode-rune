@@ -39,6 +39,7 @@
 
 mod driver;
 mod inspect;
+mod near_top;
 
 pub(crate) use self::driver::ParkedFingerprint;
 pub(super) use self::driver::Driver;
@@ -51,16 +52,18 @@ use self::driver::{
 pub(crate) use self::inspect::{
     ColdPackInspector, ColdPackTiming, IneligibleReason, TranscriptPackClass,
 };
+pub(super) use self::near_top::NearTopState;
+use self::near_top::due_row_cold_chunk;
 
 use std::time::Duration;
 
-use opencode_kit::model::Transcript;
+use opencode_kit::model::{SessionInfo, Transcript};
 use opencode_kit::servers::ServerKey;
 use rune::time::Instant;
 use rune::{Tracked, WakeKey};
 
 use self::inspect::{has_running_descendant, is_line_draining};
-use super::machines::HistoryEvent;
+use super::machines::{History, HistoryEvent};
 use crate::{App, Route};
 
 /// Hot message window kept uncompressed on idle background tabs (`0.00 ms` instant tab switch).
@@ -108,6 +111,8 @@ const ACTIVE_VEC_CUSHION: usize = 8;
 const UNPACK_GRACE: Duration = Duration::from_secs(30);
 /// Pacing between consecutive 1-chunk pack ticks when more chunks remain eligible.
 const CHUNK_PACE: Duration = Duration::from_millis(250);
+/// Per-frame budget for draining local RAM cold chunks while returning to a saved scroll place.
+const COLD_UNPACK_RETURN_BUDGET: Duration = Duration::from_millis(4);
 /// Quiet input window after user scroll/click/key before native desktop scans 40 tabs for cold packing.
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_PACK_INPUT_IDLE: Duration = Duration::from_millis(750);
@@ -201,14 +206,14 @@ impl App {
             > 0
     }
 
-    /// Unpacks only the cold suffix down to the chunk containing a staged/committed revert
-    /// `boundary` (or one chunk earlier when `boundary` sits at that chunk's start) using
-    /// `ColdChunks`'s `O(1)` directory, instead of unpacking every cold chunk back to turn 0
-    /// (IDs do not sort in transcript order, `opencode#68219`).
+    /// Unpacks the cold suffix needed for a staged/committed revert `boundary` (down to the
+    /// chunk containing `boundary`, or one chunk earlier when `boundary` sits at that chunk's
+    /// start, or all cold chunks when `boundary` is absent from the cold directory so pre-revert
+    /// turns remain visible instead of leaving a blank timeline).
     pub(crate) fn unpack_cold_for_revert(&mut self, id: &str, boundary: &str) -> bool {
-        let needs = Tracked::untracked(&self.transcripts).get(id).is_some_and(|t| {
-            t.has_cold() && !t.contains_hot_id(boundary) && t.cold.contains_id(boundary)
-        });
+        let needs = Tracked::untracked(&self.transcripts)
+            .get(id)
+            .is_some_and(|t| t.has_cold() && t.hot_index_of(boundary).is_none_or(|pos| pos == 0));
         if !needs {
             return false;
         }
@@ -221,19 +226,75 @@ impl App {
             > 0
     }
 
-    /// A place coming back whose row is older than what's loaded (`session_view::returning`)
-    /// unpacks local cold chunks first, then reads HTTP history a page at a time.
-    pub(crate) fn read_toward_place(&mut self, id: &str, tx: &mut rune::Tx) {
-        if self.unpack_one_cold(id, tx) {
-            return;
-        }
-        if self.pages.pool.is_some() {
-            self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx);
-        }
+    fn is_return_history_exhausted(&self, id: &str) -> bool {
+        self.pages.sync.live(id)
+            && matches!(self.pages.histories.get(self.pages.server(), id), Some(History::Exhausted))
+            && !self.pages.bridges.contains_key(id)
+            && !self.pages.is_fetching_newest(id)
+            && !self.pages.gap(id)
+            && !self.pages.pool.as_ref().is_some_and(super::Pages::has_pending_results)
     }
 
-    /// Unpacks one local cold chunk or reads the page before `id`'s oldest loaded message (Find
-    /// opened on a message not loaded yet).
+    /// A place coming back whose row is older than what's loaded (`session_view::returning`)
+    /// unpacks local cold chunks one at a time within a 4 ms frame budget (checking `land_place`
+    /// once the indexed target chunk is reached), then reads HTTP history a page at a time —
+    /// giving up immediately only when live history is explicitly `Exhausted`.
+    pub(crate) fn read_toward_place(&mut self, id: &str, tx: &mut rune::Tx) -> bool {
+        let is_due = Tracked::untracked(&self.timeline_fx.ends).due(id);
+        let target_idx = is_due
+            .then(|| {
+                Tracked::untracked(&self.timeline_fx.ends).due_row(id).and_then(|row| {
+                    Tracked::untracked(&self.transcripts).get(id).filter(|t| t.has_cold()).and_then(|t| due_row_cold_chunk(t, row))
+                })
+            })
+            .flatten();
+        let started = Instant::now();
+        let mut unpacked_any = false;
+        while Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold) {
+            let (added, left) = self
+                .transcript_edits
+                .edit(&mut self.transcripts, id, |t| {
+                    let n = t.unpack_latest_cold();
+                    ((n > 0).then_some(0), (n, t.cold_chunks().len()))
+                })
+                .unwrap_or((0, 0));
+            if added == 0 { break; }
+            unpacked_any = true;
+            let reached = target_idx.is_none_or(|idx| left <= idx);
+            if reached {
+                self.pages.note_page_landed(id, tx);
+                if self.land_place(id, tx) { return true; }
+                self.timeline_fx.ends.progress(id);
+            }
+            if !Tracked::untracked(&self.timeline_fx.ends).due(id) {
+                if !reached { self.pages.note_page_landed(id, tx); }
+                return true;
+            }
+            if started.elapsed() >= COLD_UNPACK_RETURN_BUDGET {
+                if !reached {
+                    self.pages.note_page_landed(id, tx);
+                    self.timeline_fx.ends.progress(id);
+                }
+                if left > 0 {
+                    tx.wake_after(Duration::ZERO);
+                    return true;
+                }
+                break;
+            }
+        }
+        let has_cold = Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold);
+        if is_due && !has_cold && self.is_return_history_exhausted(id) {
+            self.timeline_fx.ends.forget(id);
+            tx.wake_after(Duration::ZERO);
+            return true;
+        }
+        if self.pages.pool.is_some() {
+            return self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx) || unpacked_any;
+        }
+        unpacked_any
+    }
+
+    /// Unpack one cold chunk first, then use the same older-page request for Find and scrolling.
     pub(crate) fn read_older(&mut self, id: &str, tx: &mut rune::Tx) -> bool {
         if self.unpack_one_cold(id, tx) {
             return true;
@@ -242,6 +303,20 @@ impl App {
             return false;
         }
         self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx)
+    }
+
+    /// A pinned page with nowhere to scroll still needs history. Leave the spinner and
+    /// context-window reads tied to a real top scroll. The history machine owns retries.
+    pub(super) fn needs_history_fill(&self, id: &str, landed: bool) -> bool {
+        let pages = Tracked::untracked(&self.pages);
+        let ends = Tracked::untracked(&self.timeline_fx.ends);
+        !ends.due(id)
+            && ends.at_end(id)
+            && (landed || ends.recall.fits_viewport(id))
+            && (Tracked::untracked(&self.transcripts).get(id).is_some_and(Transcript::has_cold)
+                || (pages.pool.is_some() && matches!(pages.histories.get(pages.server(), id),
+                    Some(History::Idle { .. } | History::Failed { .. }))))
+            && crate::view::session_timeline_visible(self)
     }
 
     /// Unpacks one local cold chunk FIRST before sending an older HTTP history request when the
@@ -263,17 +338,25 @@ impl App {
         if touched {
             rune::Tracked::touch(self.pages.near_top_track.as_ref());
         }
-        if !is_near {
-            return false;
-        }
+        let revert_blank = self
+            .session(id)
+            .and_then(SessionInfo::revert)
+            .is_some_and(|b| {
+                Tracked::untracked(&self.transcripts)
+                    .get(id)
+                    .is_some_and(|t| t.visible_len(Some(b)) == 0)
+            });
+        let fill = !is_near && !revert_blank;
+        if fill && !self.needs_history_fill(id, landed_this_poll) { return false; }
         let id = id.clone();
-        if self.unpack_one_cold(&id, tx) {
-            return true;
+        if !fill { return self.read_older(&id, tx); }
+        // Multiple polls can run before a paint. Never use a pre-prepend height twice.
+        let changed = !landed_this_poll && self.read_older(&id, tx);
+        if landed_this_poll || changed {
+            Tracked::untracked(&self.timeline_fx.ends).recall.clear_viewport(&id);
+            tx.wake_after(Duration::ZERO);
         }
-        if self.pages.pool.is_none() {
-            return false;
-        }
-        self.step_history(&id, HistoryEvent::NearTop { now: Instant::now() }, tx)
+        changed
     }
 
     /// Calm-tick incremental driver: packs **at most ONE** `~64 KiB` chunk of complete turns from
@@ -644,138 +727,5 @@ fn min_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
         (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
         (x, None) => x,
         (None, y) => y,
-    }
-}
-
-/// Explicit state machine tracking timeline top proximity across `El::on_near_top_if`,
-/// bottom-pinned short-overflow sessions (`max < 200 pt`), and post-page-load anchoring frames.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum NearTopState {
-    #[default]
-    Far,
-    /// Scrollport reported `offset < NEAR_TOP_PT` while pinned at the bottom (`at_end || due`).
-    AtBottomNear(String),
-    /// Actively near top and off bottom (`!at_end && !due`).
-    Near(String),
-    /// A history page / cold unpack just landed; wait one post-layout frame before reconciling.
-    Settling { session: String, raw_still_near: bool },
-}
-
-impl NearTopState {
-    #[inline]
-    pub(super) fn active_str(&self) -> &str {
-        match self {
-            Self::Near(s) => s.as_str(),
-            Self::Far | Self::AtBottomNear(_) | Self::Settling { .. } => "",
-        }
-    }
-
-    #[inline]
-    pub(super) fn is_active_for(&self, id: &str) -> bool {
-        matches!(self, Self::Near(s) if s == id)
-    }
-
-    #[inline]
-    pub(super) fn wants_poll(&self, id: &str) -> bool {
-        matches!(self, Self::Near(s) | Self::Settling { session: s, .. } if s == id)
-    }
-
-    /// Updates from an `El::on_near_top_if` crossing; returns whether `active_str()` changed.
-    pub(super) fn on_raw(&mut self, id: &str, raw_near: bool, at_end_or_due: bool) -> bool {
-        let was_active_for_id = self.is_active_for(id);
-        let was_active_any = matches!(self, Self::Near(_));
-        if raw_near {
-            *self = if at_end_or_due { Self::AtBottomNear(id.to_owned()) } else { Self::Near(id.to_owned()) };
-            (was_active_any && !was_active_for_id) || self.is_active_for(id) != was_active_for_id
-        } else {
-            if self.matches_session(id) { *self = Self::Far; }
-            was_active_for_id
-        }
-    }
-
-    /// Enters `Settling` after a history page or cold chunk lands; returns whether active changed.
-    pub(super) fn on_page_landed(&mut self, id: &str) -> bool {
-        let was_active = self.is_active_for(id);
-        let raw_still_near = matches!(
-            self,
-            Self::Near(s) | Self::AtBottomNear(s) if s == id
-        ) || matches!(self, Self::Settling { session: s, raw_still_near: true } if s == id);
-        if raw_still_near || was_active {
-            *self = Self::Settling { session: id.to_owned(), raw_still_near };
-        }
-        was_active
-    }
-
-    /// Clears state for `id` (or all sessions when `None`); returns whether active changed.
-    pub(super) fn clear(&mut self, id: Option<&str>) -> bool {
-        let was_active = match id {
-            Some(id) => self.is_active_for(id),
-            None => matches!(self, Self::Near(_)),
-        };
-        let hit = match id {
-            Some(id) => self.matches_session(id),
-            None => !matches!(self, Self::Far),
-        };
-        if hit {
-            *self = Self::Far;
-        }
-        was_active
-    }
-
-    /// Reconciles effective near-top state during `load_older`, returning `(is_near, active_changed)`.
-    pub(super) fn reconcile_poll(
-        &mut self,
-        id: &str,
-        at_end_or_due: bool,
-        landed_this_poll: bool,
-        rect_near: Option<bool>,
-    ) -> (bool, bool) {
-        let was_active = self.is_active_for(id);
-        if at_end_or_due {
-            if matches!(self, Self::Near(s) if s == id) {
-                *self = Self::AtBottomNear(id.to_owned());
-            }
-            return (false, self.is_active_for(id) != was_active);
-        }
-        match self {
-            Self::Near(s) if s == id => (true, false),
-            Self::AtBottomNear(s) if s == id => {
-                if rect_near != Some(false) {
-                    *self = Self::Near(id.to_owned());
-                    (true, true)
-                } else {
-                    *self = Self::Far;
-                    (false, false)
-                }
-            }
-            Self::Settling { session, raw_still_near } if session == id => {
-                if landed_this_poll {
-                    return (false, false);
-                }
-                if rect_near.unwrap_or(*raw_still_near) {
-                    *self = Self::Near(id.to_owned());
-                    (true, true)
-                } else {
-                    *self = Self::Far;
-                    (false, false)
-                }
-            }
-            _ => {
-                if !landed_this_poll && rect_near == Some(true) {
-                    *self = Self::Near(id.to_owned());
-                    (true, true)
-                } else {
-                    (false, false)
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn matches_session(&self, id: &str) -> bool {
-        matches!(
-            self,
-            Self::Near(s) | Self::AtBottomNear(s) | Self::Settling { session: s, .. } if s == id
-        )
     }
 }

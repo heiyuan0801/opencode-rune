@@ -184,13 +184,21 @@ fn draw_group<S: TimelineHost>(
         // found again from the transcript by its place (`Loc`), never the whole turn's fold.
         let fold = crate::disclosure::fold(s.knobs());
         let edge = rune::StreamEdge { word_fade: 0.0, ..rune::edge::FEATHER };
-        let tail_skip = s.expanded().opening_tail_skip(key);
-        let skip = tail_skip.map_or(0, |n| n.min(plan.runs.len().saturating_sub(1)));
-        let rising_tail = skip > 0;
-        let keys = &plan.keys[skip..];
+        let len = plan.keys.len();
+        let (skip, stop, rising_tail) = match s.expanded().opening_tail_range(key) {
+            Some((skip, end)) if skip > 0 => {
+                let start = skip.min(len);
+                (start, end.min(len).max(start), true)
+            }
+            _ => (0, len, false),
+        };
+        let settling_end = (open && !rising_tail).then(|| s.expanded().settling_tail_end(key)).flatten();
+        let settling_tail = settling_end.is_some();
+        let end = settling_end.map_or(stop, |e| e.min(len));
+        let keys = &plan.keys[skip..end];
         let script_diffs = s.full_codemode(session);
         let flat = script_diffs && !s.flatten_code_mode();
-        let edges = &plan.edges[skip..];
+        let edges = &plan.edges[skip..end];
         let first_head = edges.first().map_or(TRIGGER_INSET, |&(h, _)| h);
         let last_foot = edges.last().map_or(TRIGGER_INSET, |&(_, f)| f);
         let top_gap = (GROUP_GAP - TRIGGER_INSET - first_head).max(0.0);
@@ -204,7 +212,6 @@ fn draw_group<S: TimelineHost>(
             s.ends().recall.marks(session).set_tail_group(session, key, skip, rise, keys);
         }
         let sight = (rising_tail && open).then(|| (session.to_owned(), key.to_owned(), plan.clone()));
-        let settling_tail = open && !rising_tail && s.expanded().is_settling_tail(key);
         let flatten = s.flatten_code_mode();
         let media_ver = plan.deps.media_stamp(s, session);
         let diagram_ver = plan.deps.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation(), crate::genui::diagram_width(s).to_bits()));
@@ -225,7 +232,7 @@ fn draw_group<S: TimelineHost>(
                 let at = &items.at;
                 let (i, n) = items.runs[index];
                 let gap = if j == 0 { 0.0 } else { (GROUP_GAP - items.edges[index - 1].1 - items.edges[index].0).max(0.0) };
-                let (built, closing) = s.with_transcript(&session, |t| {
+                let (built, closing, placeholder) = s.with_transcript(&session, |t| {
                     let messages = t.messages.get(span.clone())?;
                     let steps: Vec<Step> = at.get(i..i + n)?.iter().map(|l| l.step(messages, script_diffs)).collect::<Option<_>>()?;
                     let cx = crate::tools::Ctx { session: &session, live, sticky: top + 28.0 + HEADER_PAD };
@@ -240,8 +247,10 @@ fn draw_group<S: TimelineHost>(
                     } else {
                         fade
                     };
-                    Some((step_item(s, &p, cx, &group_key, &items.keys[index], &steps, live, step_fade, &items.after, &items.output), closing_step(s, &group_key, &steps, &items.output)))
-                }).flatten().unwrap_or_else(|| (col(), false));
+                    let placeholder = steps.first().and_then(Step::tool_ref).is_some_and(|tool| tool.summary().input.empty_input);
+                    Some((step_item(s, &p, cx, &group_key, &items.keys[index], &steps, live, step_fade, &items.after, &items.output),
+                        closing_step(s, &group_key, &steps, &items.output), placeholder))
+                }).flatten().unwrap_or_else(|| (col(), false, false));
                 // The gap is the row's own, so the list holds rows alone. Each step is the
                 // innermost owner of the row it opens, so it feathers its own moving edge, and
                 // one folding shut clips at once so its own height drop springs it.
@@ -249,13 +258,17 @@ fn draw_group<S: TimelineHost>(
                 let row = col().w_full().pt(gap)
                     .child(col().key("content").w_full().child(built))
                     .fold_glide(crate::disclosure::fold(s.knobs())).fold_feather(feather);
+                let row = if placeholder && !s.reduced_motion() {
+                    row.transition(rune::Transition::asymmetric(rune::Transition::identity(), rune::Transition::opacity()))
+                        .transition_opacity_motion(crate::style::INSTANT, rune::Curve::tween(crate::working::STATUS_EXIT, rune::Easing::EXIT))
+                } else { row };
                 if closing { row.clip_soft(0.0) } else { row }
             })
             .virtual_rows_version(version)
             .virtual_overscan(0.5, 0.25);
         let list = if let Some((sight_session, sight_group, sight_keys)) = sight {
             list.on_visible_rows_detail(move |s: &mut S, visible: rune::VisibleRows| {
-                s.ends().recall.marks(&sight_session).set_tail_visible(&sight_session, &sight_group, &sight_keys.keys[skip..], &visible);
+                s.ends().recall.marks(&sight_session).set_tail_visible(&sight_session, &sight_group, &sight_keys.keys[skip..end], &visible);
                 false
             })
         } else {

@@ -2,6 +2,8 @@
 
 /// The app's executable in the install root.
 pub const EXE: &str = "opencode-desktop.exe";
+/// The app's packaged library beside [`EXE`] (`apps/desktop-thin` + `apps/desktop-library`).
+pub const DLL: &str = "opencode-desktop.dll";
 /// The publisher name shown in Apps & features and the Windows file properties.
 pub const PUBLISHER: &str = "WeiLai";
 pub const HOMEPAGE: &str = "https://weilai.chat";

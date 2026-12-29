@@ -2,6 +2,7 @@
 
 mod append_proof;
 mod eq;
+pub(super) mod order;
 mod retained;
 mod streaming;
 mod tool_events;
@@ -21,6 +22,9 @@ use self::streaming::{
 };
 
 use self::eq::message_eq;
+use self::order::{
+    all_unique_non_empty, merge_open_assistant_parts, new_stream_part, restamp_message, slot,
+};
 use super::{
     Assistant, CompactionStatus, Message, OptTimestamp, Part, Retry, StepError, Tokens, ToolStatus,
     compaction, intern_agent, model_of, notice, s, set_user_created, strings, tool,
@@ -180,12 +184,63 @@ impl Transcript {
         }
     }
 
-    /// [`Transcript::merge`] after a dropped stream (which, like any page read, keeps the text a
-    /// step shows where the page's copy is only a start of it): an open step this page brings
-    /// that the drop hid joins the barrier, and a step the page says ended leaves it.
-    pub fn merge_caught(&mut self, fresh: Vec<Message>, gapped: &mut HashSet<String>) {
+    /// Builds a ready-to-adopt [`Transcript`] off the UI thread (on a page worker): shrinks
+    /// `messages` to exact capacity, restamps assistant/note part generations, and pre-builds the
+    /// incremental [`TranscriptIndex`] (`Send`) so initial adoption via [`Self::adopt_prepared`]
+    /// moves `messages` and `index` directly with zero UI-thread `HashMap` rebuild or reallocation.
+    /// Returns `Err(messages)` (still shrunk to exact capacity) when `messages` is empty or holds
+    /// duplicate/empty IDs.
+    pub fn prepare_page(session: String, mut messages: Vec<Message>) -> Result<Self, Vec<Message>> {
+        messages.shrink_to_fit();
+        if messages.is_empty() || !all_unique_non_empty(&messages) {
+            return Err(messages);
+        }
+        for m in &mut messages {
+            restamp_message(m);
+        }
+        Ok(Self::new(session, messages))
+    }
+
+    /// Adopts a worker-prepared [`Transcript`] (from [`Self::prepare_page`]): when `self` is
+    /// empty and hot and `prepared`'s pre-built index is still synced, moves `messages`,
+    /// `structural_rev`, and `index` in O(1) without rebuilding the index or reallocating `Vec`.
+    /// Otherwise falls back to [`Self::merge_from`].
+    pub fn adopt_prepared(&mut self, mut prepared: Self) -> usize {
+        if !self.has_cold()
+            && self.messages.is_empty()
+            && !prepared.has_cold()
+            && !prepared.messages.is_empty()
+            && prepared.index.get_mut().is_synced(&prepared.messages, prepared.structural_rev)
+        {
+            clear_streaming_transcript(&prepared.messages);
+            self.append_proofs.step(AppendEvent::ClearAll);
+            self.messages = prepared.messages;
+            self.advance_structural_rev();
+            self.index = prepared.index;
+            self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
+            return 0;
+        }
+        self.merge_from(prepared.messages)
+    }
+
+    /// Prepends deduplicated older hot `prefix` messages before `self.messages[0]`, updating the
+    /// incremental index in place via `on_prepend` instead of invalidating and rebuilding it.
+    pub fn prepend_hot_messages(&mut self, mut prefix: Vec<Message>) -> usize {
+        if prefix.is_empty() { return 0; }
+        let added = prefix.len();
+        let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
+        let mut combined = Vec::with_capacity(added.saturating_add(self.messages.len()));
+        combined.append(&mut prefix);
+        combined.append(&mut self.messages);
+        self.messages = combined;
+        self.advance_structural_rev();
+        self.index.get_mut().on_prepend(was_synced, added, &self.messages, self.structural_rev);
+        added
+    }
+
+    fn update_gapped_from_page(&self, fresh: &[Message], gapped: &mut HashSet<String>) {
         let unseen = gapped.remove(UNSEEN);
-        for m in &fresh {
+        for m in fresh {
             let Message::Assistant(new) = m else { continue };
             let open = new.completed.is_none() && !new.has_error();
             // An open step this page brings that the drop hid: what streams next is its middle.
@@ -197,7 +252,21 @@ impl Transcript {
             }
         }
         clear_streaming_messages(gapped);
+    }
+
+    /// [`Transcript::merge`] after a dropped stream (which, like any page read, keeps the text a
+    /// step shows where the page's copy is only a start of it): an open step this page brings
+    /// that the drop hid joins the barrier, and a step the page says ended leaves it.
+    pub fn merge_caught(&mut self, fresh: Vec<Message>, gapped: &mut HashSet<String>) {
+        self.update_gapped_from_page(&fresh, gapped);
         self.merge(fresh);
+    }
+
+    /// Like [`Self::merge_caught`], adopting a worker-prepared [`Transcript`] via
+    /// [`Self::adopt_prepared`].
+    pub fn merge_caught_prepared(&mut self, prepared: Self, gapped: &mut HashSet<String>) -> usize {
+        self.update_gapped_from_page(&prepared.messages, gapped);
+        self.adopt_prepared(prepared)
     }
 
     pub fn merge(&mut self, fresh: Vec<Message>) { self.merge_from(fresh); }
@@ -209,11 +278,11 @@ impl Transcript {
         let unpacked = self.unpack_for_merge(&fresh) > 0;
         if !unpacked && !self.has_cold() && self.messages.is_empty() && all_unique_non_empty(&fresh) {
             if fresh.is_empty() { return usize::MAX; }
+            clear_streaming_transcript(&fresh);
             for m in &mut fresh {
-                if matches!(m, Message::Assistant(_)) { clear_streaming_message(m.id()); }
                 restamp_message(m);
             }
-            fresh.shrink_to_fit();
+            if fresh.capacity() > fresh.len() { fresh.shrink_to_fit(); }
             self.append_proofs.step(AppendEvent::ClearAll);
             self.messages = fresh;
             self.advance_structural_rev();
@@ -223,7 +292,8 @@ impl Transcript {
         self.index.get_mut().ensure_synced(&self.messages, self.structural_rev);
         let mut changed = if unpacked { 0 } else { usize::MAX };
         let mut prev_idx: Option<usize> = None;
-        for mut m in fresh {
+        let mut iter = fresh.into_iter();
+        while let Some(mut m) = iter.next() {
             let is_assistant = matches!(m, Message::Assistant(_));
             let after = prev_idx;
             let hit_idx = after
@@ -237,54 +307,9 @@ impl Transcript {
                 // Keep live-streamed text when the fetched copy is behind.
                 if let (Message::Assistant(old), Message::Assistant(new)) = (&*slot, &mut m)
                     && new.completed.is_none()
+                    && !merge_open_assistant_parts(old, new, &mut keep_streaming)
                 {
-                    if old.parts.len() > new.parts.len() { continue; }
-                    let both_open = old.completed.is_none() && !old.has_error() && !new.has_error();
-                    let (mut text_ord, mut reasoning_ord) = (0usize, 0usize);
-                    // OpenCode writes a part's text when the part ends: a page read mid-reply has
-                    // it empty or short, and taking it would wipe what streamed (and the deltas
-                    // after would run on from nothing). Retain any existing streaming mark only
-                    // for unfinished parts whose local text survived intact (#2482, `opencode#68097`).
-                    new.parts.update_each(|idx, fresh_part| {
-                        let shown = old.parts.get(idx);
-                        match fresh_part {
-                            Part::Text { text: f } => {
-                                let ord = text_ord;
-                                text_ord += 1;
-                                if let Some(Part::Text { text: o }) = shown && o.starts_with_prose(f) {
-                                    if both_open { keep_streaming.push((true, ord)); }
-                                    let mut changed = false;
-                                    if o.len() > f.len() { *f = o.clone(); changed = true; }
-                                    f.ensure_live();
-                                    return changed;
-                                }
-                                false
-                            }
-                            Part::Reasoning { text: f, completed: f_done, .. } => {
-                                let ord = reasoning_ord;
-                                reasoning_ord += 1;
-                                if let Some(Part::Reasoning { text: o, completed: o_done, .. }) = shown && o.starts_with_reasoning(f) {
-                                    if both_open && f_done.is_none() && o_done.is_none() { keep_streaming.push((false, ord)); }
-                                    let mut changed = false;
-                                    if f_done.is_none() && o_done.is_some() {
-                                        *f_done = *o_done;
-                                        changed = true;
-                                    }
-                                    if o.len() > f.len() {
-                                        *f = o.clone();
-                                        changed = true;
-                                    }
-                                    if f_done.is_some() { f.settle(); } else { f.ensure_live(); }
-                                    return changed;
-                                }
-                                false
-                            }
-                            Part::Tool(_) => false,
-                        }
-                    });
-                    for &(idx, phase) in old.text_phases() {
-                        if new.text_phase(idx).is_none() { new.set_text_phase(idx, phase); }
-                    }
+                    continue;
                 }
                 // Nor rewind a compaction that ended to a copy read while it ran.
                 if let (Message::Compaction(old), Message::Compaction(new)) = (&*slot, &m)
@@ -309,8 +334,23 @@ impl Transcript {
                     clear_streaming_message(m.id());
                     self.append_proofs.step(AppendEvent::InvalidateMessage { msg_id: m.id() });
                 }
-                // After the page's previous message, so a steered prompt stays where the server put it.
-                let at = after.map_or_else(|| self.messages.partition_point(|o| o.id() < m.id()), |a| a + 1);
+                // Place chronologically between the page's previous anchor and the earliest
+                // loaded subsequent neighbor in this page (O(1) fast path for tail appends).
+                let lower = after.map_or(0, |a| a + 1);
+                let at = if lower >= self.messages.len() {
+                    self.messages.len()
+                } else {
+                    let upper = {
+                        let idx = self.index.get_mut();
+                        iter.as_slice()
+                            .iter()
+                            .filter_map(|next| idx.hot_index_of(next.id()))
+                            .filter(|&i| i >= lower)
+                            .min()
+                            .unwrap_or(self.messages.len())
+                    };
+                    order::insert_pos_between(&m, &self.messages, lower, upper)
+                };
                 restamp_message(&mut m);
                 self.messages.insert(at, m);
                 self.index.get_mut().on_insert(at, &self.messages, self.structural_rev);
@@ -588,6 +628,8 @@ impl Transcript {
                 }
                 if is_text {
                     self.index.get_mut().on_assistant_text_changed(true, msg_at, &self.messages, self.structural_rev);
+                } else {
+                    self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
                 }
                 Some(msg_at)
             }
@@ -631,6 +673,8 @@ impl Transcript {
                 }
                 if want_text {
                     self.index.get_mut().on_assistant_text_changed(true, msg_at, &self.messages, self.structural_rev);
+                } else {
+                    self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
                 }
                 Some(msg_at)
             }
@@ -677,6 +721,8 @@ impl Transcript {
                 }
                 if want_text {
                     self.index.get_mut().on_assistant_text_changed(true, msg_at, &self.messages, self.structural_rev);
+                } else {
+                    self.index.get_mut().on_meta_only(true, &self.messages, self.structural_rev);
                 }
                 Some(msg_at)
             }
@@ -717,7 +763,7 @@ impl Transcript {
             }
             "session.revert.committed" => {
                 let Some(to) = d["to"].as_str() else { return None };
-                let unpacked = self.has_cold() && !self.contains_hot_id(to) && self.unpack_to_id_for_revert(to) > 0;
+                let unpacked = self.has_cold() && self.unpack_to_id_for_revert(to) > 0;
                 // Message IDs do not sort in transcript order, so cut only at the boundary itself;
                 // an unloaded boundary is replaced on the next head read (`opencode#68219`).
                 let Some(at) = self.hot_index_of(to) else {
@@ -737,50 +783,5 @@ impl Transcript {
             }
             _ => None,
         }
-    }
-}
-
-fn new_stream_part(is_text: bool, text: String, started: i64, completed: OptTimestamp) -> Part {
-    if is_text {
-        let text = if completed.is_some() {
-            super::ProseText::settled(&text)
-        } else {
-            super::ProseText::live(text)
-        };
-        Part::Text { text }
-    } else {
-        let text = if completed.is_some() {
-            super::ReasoningText::settled(&text)
-        } else {
-            super::ReasoningText::live(text)
-        };
-        Part::Reasoning { text, started, completed }
-    }
-}
-
-/// Where a step's text or reasoning part with `ordinal` sits in its mixed `parts`. The server
-/// counts each kind on its own (a step's first thought and first answer are both 0), so it's
-/// the ordinal-th part of that kind. Without an ordinal, the last part if it's that kind.
-fn slot(parts: &[Part], text: bool, ordinal: Option<usize>) -> Option<usize> {
-    let kind = |p: &Part| if text { matches!(p, Part::Text { .. }) } else { matches!(p, Part::Reasoning { .. }) };
-    match ordinal {
-        Some(o) => parts.iter().enumerate().filter(|(_, p)| kind(p)).nth(o).map(|(i, _)| i),
-        None => parts.last().filter(|p| kind(p)).map(|_| parts.len() - 1),
-    }
-}
-
-fn all_unique_non_empty(messages: &[Message]) -> bool {
-    if messages.len() <= 32 {
-        return messages.iter().enumerate().all(|(i, m)| !m.id().is_empty() && messages[..i].iter().all(|o| o.id() != m.id()));
-    }
-    let mut seen = HashSet::with_capacity(messages.len());
-    messages.iter().all(|m| !m.id().is_empty() && seen.insert(m.id()))
-}
-
-fn restamp_message(m: &mut Message) {
-    match m {
-        Message::Assistant(a) => a.restamp_parts(),
-        Message::Note { step, .. } => step.restamp_parts(),
-        _ => {}
     }
 }

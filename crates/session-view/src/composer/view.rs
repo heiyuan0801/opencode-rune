@@ -98,16 +98,17 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
         // `tabIndex={mode === "normal" ? undefined : -1}` (`editor.tsx:1546-1569`).
         if live {
             let b = if s.composer_shell_mode() { b.tab_index(-1) } else { b };
+            let surface = super::submit_id(s, scope);
             b.help(label).help_above().on_press(move |s: &mut S, tx: &mut rune::Tx| {
                 if stop {
-                    stop_from_click(s, tx);
+                    stop_from_click(s, surface, tx);
                 } else {
-                    record_send_click(s);
                     if s.composer_shift_held() {
                         s.composer_send_in_place(tx);
                     } else {
                         s.composer_send(tx);
                     }
+                    record_send_click(s, surface, tx);
                 }
             })
         } else {
@@ -158,7 +159,16 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
         Some(h) => box_el.h(h),
         None => box_el,
     };
-    let fade = !s.composer_edit().text.is_empty() || s.composer_edit().is_composing() || held.is_some();
+    let edit = s.composer_edit();
+    // Gate offscreen clip-fade mask layers off for 1-line non-overflowing prompts: a single
+    // line (`20 pt`) sits cleanly inside `16 pt` top / `8 pt` bottom padding without reaching
+    // either feathered edge. Enable while height is held for history previews or once the
+    // prompt contains a newline or measures taller than a single line (`EDITOR_MIN_H`).
+    let multiline = edit.text.contains('\n')
+        || (scope.is_empty()
+            && !edit.text.is_empty()
+            && rune::memo::layout_with("prompt", |r| r[3] > EDITOR_MIN_H + 0.5).unwrap_or(false));
+    let fade = held.is_some() || multiline;
     match face {
         Some(face) => box_el.children(face),
         None => {
@@ -191,8 +201,8 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                         .build::<S>(
                             p,
                             {
-                                // Skip idle GPU clip-fade layers on an empty single-line prompt where
-                                // no text sits inside the top 16 pt or bottom 8 pt padding.
+                                // Skip GPU clip-fade mask layers on 1-line non-overflowing prompts
+                                // where no text reaches the top 16 pt or bottom 8 pt padding.
                                 let vp = col()
                                     .w_full()
                                     .shrink()
@@ -231,8 +241,8 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                                 .truncate(),
                                         )
                                 });
-                                // Feathers the bottom 8 pt padding while the prompt holds text
-                                // or springs open to new lines (skipped when idle and empty).
+                                // Feathers the bottom 8 pt padding when height is held or multiline
+                                // text can scroll against the edge (skipped for 1-line prompts).
                                 let clip = col().key("prompt-clip").w_full();
                                 let clip = if fade { clip.clip_fade_linear(0.0, 0.0, 0.0, 8.0) } else { clip };
                                 col()
@@ -262,7 +272,9 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                             .color(p.text)
                                             .w_full()
                                             .min_h(EDITOR_MIN_H)
-                                            .animate_edit_layout()
+                                            // Official Desktop snaps composer line-wrap height in
+                                            // 0 ms (`packages/app/src/composer/editor/editor.tsx`);
+                                            // prompt submit flights still animate via `tx.animated()`.
                                             .placeholder(placeholder_text, placeholder_color)
                                             .caret(p.text, p.selection)
                                             .selection_style(p.field_selection)
@@ -324,7 +336,13 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                 })
                 // Shell mode sends no attachments or secrets, so it shows none (`editor.tsx:345`).
                 .children(if s.composer_shell_mode() { None } else { s.composer_secret_editor(p) })
-                .children(if s.composer_shell_mode() { None } else { attachments::chips(s, p) })
+                // Keep a zero-height slot even when empty. Its clip opens on the same
+                // layout spring that moves the editor below ComposerAttachments
+                // (packages/app/src/composer/editor/editor.tsx), including on reversal.
+                .child(
+                    col().key("attachment-slot").w_full().clip_y()
+                        .children(if s.composer_shell_mode() { None } else { attachments::chips(s, p) }),
+                )
                 .child(editor)
                 .children((!docked || !s.composer_shell_mode()).then(|| {
                     let trailing_items = s.composer_toolbar_trailing(p, scope);

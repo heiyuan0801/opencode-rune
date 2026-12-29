@@ -229,6 +229,10 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
         .radius(10.0)
         .fill(p.bg_base)
         .elevate(p.raised)
+        .on_drawn_layout_tx(|s: &mut H, r, tx: &mut Tx| {
+            s.side_untracked().drawn_rects.bottom.set(Some(r));
+            tx.live_only();
+        })
         .on_press(|s: &mut H| focus_bottom_pane(s))
         .child(body);
     if open && resizing_h {
@@ -252,7 +256,7 @@ pub fn bottom_dock<H: PanelsHost + 'static>(
         side.live_size.bottom_dock_h.snap(h + 16.0);
         outer = outer.live_height(&side.live_size.bottom_dock_h);
     }
-    Some(if open { outer } else { outer.inert() })
+    Some(if open { outer } else { outer.inert().a11y_hidden() })
 }
 
 fn on_bottom_resize_drag(host: &mut dyn PanelsHost, h: f32, max_h: f32, d: &Drag, tx: &mut Tx) {

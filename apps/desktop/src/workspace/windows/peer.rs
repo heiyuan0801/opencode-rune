@@ -106,11 +106,13 @@ impl ServerPeer {
         h.finish()
     }
 
-    /// Every user message id in this server's transcripts while its vault is at home (another
-    /// server's window resting must not prune user-message metadata belonging to this server).
-    pub fn user_message_ids(&self) -> Vec<String> {
+    /// Visits every user message id in this server's transcripts and inboxes while its vault is at
+    /// home (another server's window resting must not prune user-message metadata belonging to it).
+    pub fn visit_user_message_ids(&self, visit: &mut impl FnMut(&str)) {
         let vault = self.vault.borrow();
-        if vault.at != At::Home { Vec::new() } else { vault.data.user_message_ids() }
+        if vault.at == At::Home {
+            vault.data.visit_user_message_ids(visit);
+        }
     }
 
     /// Non-swapping O(1) readiness probe over `token`'s `heard` queue, `pending`, and SSE stream.
@@ -179,8 +181,10 @@ impl Link {
         }
     }
 
-    /// User message ids in transcripts held locally before joining a peer (plus inbox items).
-    pub(crate) fn local_user_message_ids(&self) -> Vec<String> { self.local.borrow().user_message_ids() }
+    /// Visits user message ids in transcripts held locally before joining a peer (plus inbox items).
+    pub(crate) fn visit_local_user_message_ids(&self, visit: &mut impl FnMut(&str)) {
+        self.local.borrow().visit_user_message_ids(visit);
+    }
 
     /// Version stamp of this server's `projects`, non-cost structural `sessions`, and `recent_page`
     /// cells, whether held in a shared [`ServerPeer`] vault or stashed locally before joining.
@@ -256,7 +260,7 @@ impl Link {
         use crate::tick::ParkedReadiness as R;
         self.with_vault_data(|d| {
             let unsent = Tracked::untracked(&d.unsent);
-            let stops = Tracked::untracked(&d.stops).parked_readiness(now_ms, now_inst, Tracked::untracked(&d.running), Tracked::untracked(&d.inboxes), Tracked::untracked(&d.transcripts));
+            let stops = Tracked::untracked(&d.stops).parked_readiness(now_ms, now_inst);
             let outbox = match unsent.parked_readiness(server_base, now) {
                 crate::send_failed::OutboxReadiness::Idle => R::Idle,
                 crate::send_failed::OutboxReadiness::ReadyNow => R::ReadyNow,
@@ -610,15 +614,31 @@ pub fn keep_reading(s: &mut App, reading: Reading) {
 fn leave_server_inner(s: &mut App, touch: bool) {
     if let Some(peer) = s.store.peer.clone() {
         let token = s.store.token;
+        let server = crate::servers::runtime::active(s).clone();
+        let win_id = Tracked::untracked(&s.window).id.clone();
         let mut vault = peer.vault.borrow_mut();
+        let mut dirty = false;
         if vault.at == (At::Out { token }) {
             vault.data.swap(s);
             vault.at = At::Home;
-            // Its writes and shared reconnect reads still out answer no window now.
-            if vault.data.unsent.release(token) | vault.data.stops.active_sync.release_owner(token) {
-                s.store.edit = Edit::Dirty;
-            }
+            // Its writes, shared reconnect reads, and inbox list reads still out answer no window now.
+            let states = Tracked::untracked(&s.services.session_states);
+            dirty |= vault.data.unsent.release(token)
+                | vault.data.stops.active_sync.release_owner(token)
+                | vault.data.release_list_reads(token, &win_id, &server, states);
             sync_rpc_home(&mut vault, &peer);
+        } else if vault.at == At::Home {
+            let states = Tracked::untracked(&s.services.session_states);
+            if vault.data.unsent.release(token)
+                | vault.data.stops.active_sync.release_owner(token)
+                | vault.data.release_list_reads(token, &win_id, &server, states)
+            {
+                dirty = true;
+                sync_rpc_home(&mut vault, &peer);
+            }
+        }
+        if dirty {
+            s.store.edit = Edit::Dirty;
         }
         drop(vault);
         if touch {
@@ -628,10 +648,14 @@ fn leave_server_inner(s: &mut App, touch: bool) {
         peer.members.borrow_mut().retain(|m| m.token != token);
         peer.wakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|(t, _)| *t != token);
         finish_dirty(s, &peer, token);
-    } else if touch {
-        stash(s);
-        Tracked::untracked(&s.store).touch_server_data();
-        unstash(s);
+    } else {
+        s.clear_inbox_list_reads();
+        Tracked::untracked(&s.store).local.borrow_mut().clear_list_reads();
+        if touch {
+            stash(s);
+            Tracked::untracked(&s.store).touch_server_data();
+            unstash(s);
+        }
     }
 }
 
@@ -664,6 +688,10 @@ pub fn waker(s: &App) -> Option<rune::Waker> {
 /// This window among its server's windows (0 before it joins one): whose writer a prompt went
 /// out through (`send_failed::Phase::Sending`).
 pub fn token(s: &App) -> u64 { s.store.token }
+
+/// True before this server half has joined a shared [`ServerPeer`].
+#[inline]
+pub(crate) fn is_unjoined(s: &App) -> bool { Tracked::untracked(&s.store).peer.is_none() }
 
 /// Non-swapping O(1) readiness probe on `link`'s own peer stream and member `heard` queue.
 #[inline]

@@ -13,12 +13,13 @@ use rune::Tracked;
 use rune::time::Instant;
 use rustc_hash::FxHashSet;
 
+use super::effects::{PollGuardEffect, PollGuardEvent, step_poll_guard_cell};
 use super::reconcile::{session_browser_grant_on, session_root_on, session_running_on};
 use super::session::SessionAttachment;
 use super::{BROWSER_RPC, BrowserRpcState, apply_batch_effects};
 use crate::App;
 
-pub(super) use candidates::{inbox_has_work, keep_subagents, subagent_busy_or_unsynced, unopened};
+pub(super) use candidates::{inbox_has_work, is_child_session_on, keep_subagents, subagent_busy_or_unsynced, unopened};
 
 type Key = (ServerKey, String);
 
@@ -394,7 +395,7 @@ pub(super) fn deactivate_if_active(app: &mut App) -> bool {
         let st = app.kernel.slots.untracked(&BROWSER_RPC);
         while st.worker_rx.try_recv().is_ok() {}
         st.held_worker_msg.is_some()
-            || st.reconcile_deferred
+            || st.poll_guard.get().has_deferred_reconcile()
             || !st.start_waiters.is_empty()
             || !st.sessions.is_empty()
             || !st.routed_sessions.is_empty()
@@ -411,6 +412,7 @@ pub(super) fn deactivate_if_active(app: &mut App) -> bool {
             || st.idle_sweep.get() != super::idle_prune::IdleSweepState::Idle
             || st.reconcile_stamp.get().is_some()
             || st.tabs_sync_stamp.get().is_some()
+            || st.agent_tabs.has_deferred()
     };
     if !needs_clear {
         return false;
@@ -425,7 +427,7 @@ pub(super) fn deactivate_if_active(app: &mut App) -> bool {
         st.worker_tx = worker_tx;
         st.worker_rx = worker_rx;
         st.held_worker_msg = None;
-        st.reconcile_deferred = false;
+        let _ = step_poll_guard_cell(&st.poll_guard, PollGuardEvent::ClearDeferred);
         st.routed_sessions.clear();
         st.preserved_wire_tabs.clear();
         super::session::offload_all_preserved(std::mem::take(&mut st.preserved_captures));
@@ -457,6 +459,7 @@ pub(super) fn deactivate_if_active(app: &mut App) -> bool {
     for (mut old, _) in disposed {
         old.dispose_cleanup(app);
     }
+    app.kernel.slots.get_mut(&BROWSER_RPC).agent_tabs.clear_deferred();
     super::suppression::sync_mcp_suppression(app);
     super::tunnel::sync_remote_tunnels(app);
     let st = app.kernel.slots.untracked(&BROWSER_RPC);
@@ -469,8 +472,10 @@ pub fn on_browser_plugin_changed(app: &mut App) {
     let Some(st) = app.kernel.slots.try_untracked(&BROWSER_RPC) else {
         return;
     };
-    if st.polling {
-        app.kernel.slots.get_mut(&BROWSER_RPC).reconcile_deferred = true;
+    if matches!(
+        step_poll_guard_cell(&st.poll_guard, PollGuardEvent::DeferReconcile),
+        PollGuardEffect::Deferred
+    ) {
         return;
     }
     if !app.live() || !app.browser_rpc_enabled() {

@@ -1,6 +1,6 @@
 //! Model picker sections, supplier rail entries, WeiLai group summaries, and provider ordering.
 
-use crate::pickers::order::{balance_twins, collapse_aliases, dedup_aliases, newest_first};
+use crate::pickers::order::{collapse_aliases, dedup_aliases, newest_first};
 use crate::pickers::{Item, Model, ModelVendorFilter, Pickers, search};
 
 /// Whether `provider` belongs to WeiLai.Chat (either its direct API key provider or a group).
@@ -141,7 +141,6 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
 /// Models organized strictly by **Supplier → (WeiLai Group) → Model**, filtered by the active
 /// left-rail supplier / WeiLai group tab and optional search query.
 pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
-    let balance = balance_twins(&pk.catalog.models);
     let item = |m: &Model| {
         let heading = if is_weilai(m.provider()) && m.provider().starts_with("weilai-chat-group-") {
             format!("WeiLai · {}", m.group)
@@ -155,7 +154,6 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
             heading,
             note: String::new(),
             free: m.free(),
-            balance: m.provider() == "opencode" && balance.contains(m.id()),
             latest: m.latest(),
             workspace: None,
         }

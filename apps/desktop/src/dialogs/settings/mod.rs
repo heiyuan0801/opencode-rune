@@ -258,14 +258,6 @@ impl SettingsHost for App {
         crate::session::meta::flags::server_flag_state(self, server, "env_secrets")
     }
 
-    fn go_onboarding_enabled(&self) -> bool {
-        crate::session::meta::flags::go_onboarding(self)
-    }
-
-    fn open_go_onboarding(&mut self, tx: &mut Tx) {
-        self.open_go_onboarding_at(None, true, tx);
-    }
-
     fn narrow_sm(&self) -> bool {
         self.layout.narrow.sm()
     }
@@ -709,9 +701,11 @@ impl SettingsHost for App {
     }
 
     fn before_settings_open(&mut self) {
+        self.clear_header_launch();
         self.close_picker(false);
         self.close_switcher(false);
         self.composer.focused = false;
+        crate::shell::navigation::groups::commit_rename(self);
     }
 
     fn try_navigate_back_from_settings(&mut self, tx: &mut Tx) -> bool {

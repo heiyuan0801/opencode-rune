@@ -97,12 +97,24 @@ pub fn leave_install_folder() {
 }
 
 /// `opencode-desktop --version`: the version and the release channel it was built for.
+/// On Linux, when `OPENCODE_STAGE_WARM=1` is also set by background update staging, prints and
+/// flushes the exact version line first and then warms fontconfig and headless GPU caches under
+/// a hard 3 s `_exit(0)` watchdog before exiting (older binaries ignore the env var and still
+/// exit 0 cleanly on `--version`, avoiding rollback hazards).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn print_version_if_asked() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         // A reader that went away (a GUI-subsystem exe captured by a shell that stopped waiting) is
         // no reason to panic.
-        std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("opencode-rune {} ({})\n", crate::updater::build_version(), crate::updater::build_channel())).ok();
+        let mut stdout = std::io::stdout();
+        std::io::Write::write_fmt(
+            &mut stdout,
+            format_args!("opencode-rune {} ({})\n", crate::updater::build_version(), crate::updater::build_channel()),
+        )
+        .ok();
+        std::io::Write::flush(&mut stdout).ok();
+        #[cfg(target_os = "linux")]
+        super::update_ready::stage_warm_on_version_if_asked();
         std::process::exit(0);
     }
 }
@@ -507,7 +519,7 @@ pub(super) fn spawn_probe_waking(s: &App, beta_tabs: bool, fallback_fixture: boo
     // next frame, the first one usually, is Home with its sessions: as task work it'd wait for the
     // page's next turn, after that frame.
     #[cfg(target_arch = "wasm32")]
-    let now = server.gets_in(&TIER0_READS);
+    let now = !discover_local && server.gets_in(&TIER0_READS);
     #[cfg(not(target_arch = "wasm32"))]
     let now = false;
     // The session the window restores, when it's the app's own server's: its newest page is
@@ -705,6 +717,9 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
         .filter(|id| !s.sessions.iter().any(|x| x.id == *id))
         .collect();
     s.set_media_fetch();
+    if crate::windows::peer::is_unjoined(s) {
+        s.clear_inbox_list_reads();
+    }
     if let (Source::Live { server, requests, writes, .. }, Some(waker)) = (&mut *s.source, (*s.waker).clone()) {
         s.pages.set(session_pages::Pages::live(server.clone(), waker.clone(), s.launch.early_page.take(), s.composer_ext.attach.store.image_cache()));
         let inbox_wake = s.launch.inbox_wake.clone().unwrap_or(waker);

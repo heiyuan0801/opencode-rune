@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use opencode_feature_inbox::send_failed::receipt::{self, Receipt};
 use opencode_kit::client::Server;
 use opencode_kit::integration::location_query;
-use opencode_kit::model::{ModelRef, Transcript};
+use opencode_kit::model::{InboxRead, ModelRef, Transcript};
 use opencode_kit::prompt::Admission;
 use serde_json::json;
 use session_view::pickers::same_model;
@@ -27,8 +27,14 @@ pub(super) struct Request {
     pub pending: BTreeSet<String>,
 }
 
+pub(super) struct CheckedReceipt {
+    receipt: Receipt,
+    read: InboxRead,
+    since: u64,
+}
+
 pub(super) enum Outcome {
-    Accepted(Receipt),
+    Accepted(CheckedReceipt),
     Eligible(Box<Admission>),
 }
 
@@ -100,7 +106,7 @@ fn verify_model(server: &Server, directory: &str, model: &ModelRef) -> Result<St
 pub(super) fn review(
     server: &Server,
     req: &Request,
-    receipt_id: Option<&str>,
+    pending_read: Option<(&str, InboxRead)>,
     creating: bool,
     queued: bool,
 ) -> Result<Outcome, &'static str> {
@@ -111,11 +117,13 @@ pub(super) fn review(
     let mut previous = None;
     let mut previous_agent = String::new();
     let mut existing = req.session.as_deref();
-    if let (Some(session), Some(id)) = (existing, receipt_id) {
+    let receipt_id = pending_read.as_ref().map(|(id, _)| *id);
+    if let (Some(session), Some((id, read))) = (existing, pending_read) {
+        let since = read.stamp();
         match receipt::read(&|path| server.read_media_refs(path), session, id) {
             Ok(Receipt::Missing) if !creating => {}
             Ok(Receipt::Missing) => return Err("目标会话已创建，请核对会话后重试"),
-            Ok(receipt) => return Ok(Outcome::Accepted(receipt)),
+            Ok(receipt) => return Ok(Outcome::Accepted(CheckedReceipt { receipt, read, since })),
             Err(e) if creating && receipt::missing(&e, "SessionNotFoundError") => existing = None,
             Err(_) => return Err(RECEIPT),
         }
@@ -167,7 +175,11 @@ pub(super) fn review(
     })))
 }
 
-pub(super) fn consume_receipt(s: &mut crate::App, id: &str, session: &str, receipt: Receipt) {
+pub(super) fn consume_receipt(s: &mut crate::App, id: &str, session: &str, checked: CheckedReceipt) {
+    let CheckedReceipt { receipt, read, since } = checked;
+    if !s.inboxes.get(session).is_some_and(|inbox| inbox.owns_background_read(&read)) {
+        return;
+    }
     if s.unsent
         .get(id)
         .is_none_or(|row| row.session != session || row.phase == opencode_feature_inbox::send_failed::Phase::Accepted)
@@ -176,7 +188,7 @@ pub(super) fn consume_receipt(s: &mut crate::App, id: &str, session: &str, recei
     }
     match receipt {
         Receipt::Admitted(items) => {
-            s.inbox_listed(session, &items);
+            s.inbox_listed(session, &items, since);
         }
         Receipt::Delivered(msg) => {
             // A parked session may have no page to refresh. Apply the exact server
@@ -196,5 +208,8 @@ pub(super) fn consume_receipt(s: &mut crate::App, id: &str, session: &str, recei
             }
         }
         Receipt::Missing => {}
+    }
+    if let Some(inbox) = s.inboxes.get_mut(session) {
+        inbox.end_background_read(read);
     }
 }

@@ -5,6 +5,7 @@ use super::super::{check_sends_if_idle, step_send};
 /// leaves; an in-flight or unconfirmed prompt blocks only its own session, even when a
 /// queue-first prompt was inserted ahead of it. Queue rewrites retain the same session fence.
 pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
+    crate::queue::restore::retire_restores(host);
     if host.is_reconnect_down() || matches!(host.unsent().store, Store::Reading { .. }) || !host.live_allow_send() {
         if let Some(server) = host.unsent_untracked().store.server() {
             opencode_storage::release_outbox_lease(server);
@@ -18,10 +19,11 @@ pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
         return false;
     };
     check_sends_if_idle(host);
-    let sent = &host.unsent().sent;
+    let log = host.unsent();
+    let sent = &log.sent;
     let mut blocked: std::collections::HashSet<&str> = sent.iter()
         .filter(|s| s.journaled && matches!(s.phase, Phase::Sending { .. } | Phase::Unconfirmed { .. } | Phase::Held { .. }))
-        .map(|s| s.session.as_str()).collect();
+        .map(|s| s.session.as_str()).chain(log.restores.iter().map(|r| r.session.as_str())).collect();
     let ready: Vec<_> = sent.iter().filter(|s| {
         s.journaled && matches!(s.phase, Phase::Waiting { .. })
             && !host.is_queue_busy(&s.session) && blocked.insert(&s.session)

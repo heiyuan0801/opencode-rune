@@ -130,10 +130,12 @@ impl App {
         let original = sent.prompt.as_ref().and_then(|p| p.admission.clone());
         let creating = sent.creates();
         let queued = sent.prompt.as_ref().is_some_and(|p| p.delivery == Some(Delivery::Queue));
+        let session = sent.session.clone();
         let id = id.to_owned();
         let Some(ticket) = self.dispatch_transition(&key, Event::Start(request.clone())) else { return false };
+        let read = self.inboxes.entry(session).or_default().begin_background_read();
         self.job(move |server| {
-            let result = check::review(server, &request, Some(&id), creating, queued).and_then(|outcome| {
+            let result = check::review(server, &request, Some((&id, read)), creating, queued).and_then(|outcome| {
                 if let Outcome::Eligible(grant) = &outcome {
                     valid(original.as_deref(), grant)?;
                 }

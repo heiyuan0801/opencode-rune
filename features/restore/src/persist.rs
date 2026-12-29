@@ -16,18 +16,22 @@ use opencode_kit::servers::key::Route as Page;
 use opencode_servers::tabs::ClosedTab;
 use serde_json::{Value, json};
 
-pub use self::drafts::{draft_document_of, draft_documents, draft_tab_key};
+pub use self::drafts::{
+    draft_document_of, draft_documents, draft_tab_key, flush_pending_active_draft,
+    prepare_shown_draft_for_handoff,
+};
 use self::drafts::{drafts_now, sync_active_draft, sync_all_drafts, sync_all_drafts_stamped};
 pub use self::side::{RestoreSideHost, SIDE_REST_MAX_SESSIONS};
 pub(crate) use self::side::hot_side_hash;
 use self::side::{
-    clear_side_rest_cache, note_hot_versions, side_rest_json, sync_side_restore,
-    sync_side_restore_native,
+    clear_side_rest_cache, note_hot_versions, side_rest_json, sync_browser_tabs_restore,
+    sync_side_restore, sync_side_restore_native,
 };
 use crate::state::{
-    Digest, PersistDebounce, PersistDebounceEffect, PersistDebounceEvent, PreviewRouteDebounce,
-    RouteDraftDebounce, RouteDraftDebounceEffect, RouteDraftDebounceEvent, digest_str,
-    digest_value, organize_expanded_sorted,
+    DRAFT_PERSIST_WAKE_KEY, Digest, DraftPersistDebounce, DraftPersistDebounceEffect,
+    DraftPersistDebounceEvent, PersistDebounce, PersistDebounceEffect, PersistDebounceEvent,
+    PreviewRouteDebounce, RouteDraftDebounce, RouteDraftDebounceEffect, RouteDraftDebounceEvent,
+    digest_str, digest_value, organize_expanded_sorted,
 };
 use crate::{GLOBAL, RestoreHost, RestoreRoute, RestoreVersions, doc, draft_doc, hydrated};
 
@@ -129,7 +133,7 @@ fn global_entries() -> [GlobalEntry; 6] {
 /// panels of sessions with a tab open here are `side` (in the boot record, the first frame
 /// draws them); up to `side::SIDE_REST_MAX_SESSIONS` other sessions' are `side.rest`, read after
 /// it, so neither row grows without bound (3,600 sessions made `side.rest` 1.2 MB).
-fn window_keys(host: &dyn RestoreHost) -> [(&'static str, Value); 6] {
+fn window_keys(host: &dyn RestoreHost) -> [(&'static str, Value); 9] {
     let tabs = host.tabs();
     let route = host.route();
     let hot = |k: &str| {
@@ -141,6 +145,9 @@ fn window_keys(host: &dyn RestoreHost) -> [(&'static str, Value); 6] {
         ("tabs.recent", tabs_recent_json(host)),
         ("side", host.side_json_where(&hot)),
         ("side.rest", side_rest_json(host, &|k| !hot(k))),
+        ("browser.tabs", host.browser_tabs_json_where(&hot)),
+        ("browser.tabs.rest", host.browser_tabs_json_where(&|k| !hot(k))),
+        ("browser.tabs.icons", host.browser_tabs_icons_json()),
         ("tabs.closed", tabs_closed_json(host)),
         ("rune.closedDrafts", host.closed_drafts_json()),
     ]
@@ -216,6 +223,7 @@ pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
         host.sidebar_view_stamp(),
     )
         .hash(&mut h);
+    host.browser_tabs_stamp().hash(&mut h);
     if let Some(expanded) = host.organize_expanded() {
         organize_expanded_sorted(expanded).hash(&mut h);
     }
@@ -288,11 +296,8 @@ fn step_cell<T: Copy, E, F>(cell: &Cell<T>, event: E, step: fn(&mut T, E) -> F) 
 
 fn mark_debounce_flushed(r: &crate::Restore) {
     RouteDraftDebounce::reset(&r.route_draft_debounce);
-    step_cell(
-        &r.debounce,
-        PersistDebounceEvent::Flushed,
-        PersistDebounce::step,
-    );
+    DraftPersistDebounce::reset(&r.draft_debounce);
+    step_cell(&r.debounce, PersistDebounceEvent::Flushed, PersistDebounce::step);
 }
 
 fn route_recent_key(v: RestoreVersions) -> [u64; 9] {
@@ -314,11 +319,11 @@ fn composer_key(v: RestoreVersions) -> (u64, u64, u64, u64) {
 }
 
 fn full_drafts_key(v: RestoreVersions) -> (u64, u64, u64, u64, bool) {
-    (v.restore, v.tabs, v.route, v.checkout, v.hydrated)
+    (v.parked_drafts, v.tabs, v.route, v.checkout, v.hydrated)
 }
 
 fn full_drafts_changed(a: RestoreVersions, b: RestoreVersions) -> bool {
-    (a.restore, a.tabs, a.route, a.checkout) != (b.restore, b.tabs, b.route, b.checkout)
+    (a.parked_drafts, a.tabs, a.route, a.checkout) != (b.parked_drafts, b.tabs, b.route, b.checkout)
 }
 
 /// Clears the cached `written` digest for window row `key` when an off-UI native writer
@@ -358,7 +363,9 @@ fn poll_restore_versioned_after_side(
     host: &mut dyn RestoreHost,
     prev: Option<RestoreVersions>,
     v: RestoreVersions,
+    now: bool,
 ) {
+    sync_browser_tabs_restore(host, prev, v, now);
     // `unread_closed` only changes during `restore_ui` / `hydrate_restore`, both of which
     // invalidate `versions` to `None`.
     if v.hydrated && prev.is_none_or(|p| !p.hydrated || p.closed != v.closed) {
@@ -392,6 +399,7 @@ fn poll_restore_versioned_after_side(
     r.last_seen_route.set(after.map(|a| a.route));
     r.last_seen_hot_ver.set(after.map(|a| (a.tabs, a.route)));
     RouteDraftDebounce::reset(&r.route_draft_debounce);
+    DraftPersistDebounce::reset(&r.draft_debounce);
 }
 
 fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: bool) {
@@ -401,7 +409,7 @@ fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: b
         return;
     }
     sync_side_restore(host, prev, v, deferred, now);
-    poll_restore_versioned_after_side(host, prev, v);
+    poll_restore_versioned_after_side(host, prev, v, now);
 }
 
 fn poll_restore_versioned_side(host: &mut dyn RestoreSideHost, v: RestoreVersions, now: bool) {
@@ -413,12 +421,13 @@ fn poll_restore_versioned_side(host: &mut dyn RestoreSideHost, v: RestoreVersion
         return;
     }
     sync_side_restore_native(host, prev, v, force_side, now);
-    poll_restore_versioned_after_side(host.as_restore_host_mut(), prev, v);
+    poll_restore_versioned_after_side(host.as_restore_host_mut(), prev, v, now);
 }
 
-/// Journals typed composer draft edits and deletions immediately while layout/tab/side rows wait
-/// for [`PersistDebounce`], and coalesces route-switch-driven draft stamps over 250 ms.
-fn flush_drafts_immediate(
+/// Debounces active-composer draft journaling (200 ms settle / 1.0 s max wait) and coalesces
+/// route-switch-driven draft stamps (250 ms), while route switches, submits, blur/hide, close,
+/// quit, and `pagehide` flush immediately.
+fn flush_drafts_debounced(
     host: &mut dyn RestoreHost,
     v: &mut RestoreVersions,
     persisted: &mut Option<RestoreVersions>,
@@ -434,30 +443,33 @@ fn flush_drafts_immediate(
         && host.restore().full_drafts_ver.get() != Some(full_drafts_key(*v));
     let active_dirty = composer_key(prev) != composer_key(*v);
     if !full_dirty && !active_dirty {
-        return RouteDraftDebounce::reset(&host.restore().route_draft_debounce);
+        let r = host.restore();
+        RouteDraftDebounce::reset(&r.route_draft_debounce);
+        DraftPersistDebounce::reset(&r.draft_debounce);
+        return;
     }
     let route_moved = prev_seen_route.is_some_and(|r| r != v.route);
     let route_pending = host.restore().route_draft_debounce.get().is_pending();
     if full_dirty && (route_moved || route_pending) {
-        let event = RouteDraftDebounceEvent::RouteDirty {
-            route: v.route,
-            composer: composer_key(*v),
-            now,
-        };
-        match step_cell(
-            &host.restore().route_draft_debounce,
-            event,
-            RouteDraftDebounce::step,
-        ) {
+        DraftPersistDebounce::reset(&host.restore().draft_debounce);
+        let event = RouteDraftDebounceEvent::RouteDirty { route: v.route, composer: composer_key(*v), now };
+        match step_cell(&host.restore().route_draft_debounce, event, RouteDraftDebounce::step) {
             RouteDraftDebounceEffect::Skip => return,
-            RouteDraftDebounceEffect::WakeAt(at) => {
-                tx.wake_at(at);
-                return;
-            }
+            RouteDraftDebounceEffect::WakeAt(at) => { tx.wake_at(at); return; }
             RouteDraftDebounceEffect::FlushNow => {}
         }
-    } else {
+    } else if !full_dirty {
         RouteDraftDebounce::reset(&host.restore().route_draft_debounce);
+        let event = DraftPersistDebounceEvent::Dirty { composer: composer_key(*v), now };
+        match step_cell(&host.restore().draft_debounce, event, DraftPersistDebounce::step) {
+            DraftPersistDebounceEffect::Skip => return,
+            DraftPersistDebounceEffect::WakeAt(at) => { tx.wake_at_key(DRAFT_PERSIST_WAKE_KEY, at); return; }
+            DraftPersistDebounceEffect::FlushNow => {}
+        }
+    } else {
+        let r = host.restore();
+        RouteDraftDebounce::reset(&r.route_draft_debounce);
+        DraftPersistDebounce::reset(&r.draft_debounce);
     }
     let restore_was_clean = prev.restore == v.restore;
     if full_dirty {
@@ -471,6 +483,7 @@ fn flush_drafts_immediate(
         prev.restore = v.restore;
     }
     let r = host.restore();
+    DraftPersistDebounce::reset(&r.draft_debounce);
     r.full_drafts_ver.set(Some(full_drafts_key(*v)));
     r.versions.set(Some(prev));
     *persisted = Some(prev);
@@ -501,7 +514,9 @@ fn prepare_debounced_restore(
     if persists
         && (host.restore().blobs.has_arrived() || host.restore().blobs.has_deferred_queue_edit())
     {
-        draft_doc::poll_draft_files(host);
+        if draft_doc::poll_draft_files(host) {
+            host.restore().note_parked_drafts_changed();
+        }
         polled_blobs = true;
         versions = host.restore_versions();
     }
@@ -519,14 +534,23 @@ fn prepare_debounced_restore(
     }
     note_hot_versions(host, v);
     let mut persisted = host.restore().versions.get();
-    if !polled_blobs && persisted.is_none_or(|p| p.attach != v.attach || p.restore != v.restore) {
-        draft_doc::poll_draft_files(host);
+    if !polled_blobs && persisted.is_none_or(|p| p.attach != v.attach || p.parked_drafts != v.parked_drafts) {
+        if draft_doc::poll_draft_files(host) {
+            host.restore().note_parked_drafts_changed();
+        }
         v = host.restore_versions().unwrap_or(v);
     }
-    flush_drafts_immediate(host, &mut v, &mut persisted, now, tx);
+    flush_drafts_debounced(host, &mut v, &mut persisted, now, tx);
+    let debounce_current = if host.restore().draft_debounce.get().is_pending()
+        && let Some(p) = persisted
+    {
+        RestoreVersions { composer: p.composer, attach: p.attach, quote: p.quote, add_menu: p.add_menu, ..v }
+    } else {
+        v
+    };
     let deferred_ready = host.restore().side_deferred.get() && !host.side_resizing();
     let event = PersistDebounceEvent::Poll {
-        current: v,
+        current: debounce_current,
         persisted,
         deferred_ready,
         busy: host.persist_frame_busy(),
@@ -568,6 +592,7 @@ fn persist_tick_is_clean(host: &dyn RestoreHost, versions: Option<RestoreVersion
         && !r.side_deferred.get()
         && matches!(r.debounce.get(), PersistDebounce::Clean)
         && !r.route_draft_debounce.get().is_pending()
+        && !r.draft_debounce.get().is_pending()
 }
 
 /// Scheduled per-frame persistence, preview, and offline-copy tick sharing one
@@ -632,6 +657,13 @@ pub fn clean_tick_next_due(
             }
             next_due = next_due.min(limit);
         }
+        if let DraftPersistDebounce::Pending { due, wake_armed, .. } = r.draft_debounce.get() {
+            let limit = due.min(wake_armed) - 1e-5;
+            if !limit.is_finite() || now >= limit {
+                return None;
+            }
+            next_due = next_due.min(limit);
+        }
     }
     match r.preview_debounce.get() {
         PreviewRouteDebounce::Unseen => return None,
@@ -677,8 +709,8 @@ pub fn poll_persist_tick_side(
 /// Immediate or forced persistence using [`RestoreSideHost`]'s native `SideState` boundary.
 pub fn poll_restore_side(host: &mut dyn RestoreSideHost, now: bool) {
     mark_debounce_flushed(host.restore());
-    if host.persists() {
-        draft_doc::poll_draft_files(host.as_restore_host_mut());
+    if host.persists() && draft_doc::poll_draft_files(host.as_restore_host_mut()) {
+        host.restore().note_parked_drafts_changed();
     }
     if let Some(v) = host.restore_versions() {
         return poll_restore_versioned_side(host, v, now);
@@ -701,8 +733,8 @@ pub fn poll_restore_now(host: &mut dyn RestoreHost) {
 
 fn poll_restore_mode(host: &mut dyn RestoreHost, now: bool) {
     mark_debounce_flushed(host.restore());
-    if host.persists() {
-        draft_doc::poll_draft_files(host);
+    if host.persists() && draft_doc::poll_draft_files(host) {
+        host.restore().note_parked_drafts_changed();
     }
     if let Some(v) = host.restore_versions() {
         return poll_restore_versioned(host, v, now);
@@ -721,7 +753,7 @@ fn poll_restore_mode(host: &mut dyn RestoreHost, now: bool) {
     for (key, value) in window_keys(host) {
         // The closed tabs and the other sessions' panels on disk aren't in memory until the
         // window is hydrated.
-        if is_hydrated || !matches!(key, "tabs.closed" | "rune.closedDrafts" | "side.rest") {
+        if is_hydrated || !matches!(key, "tabs.closed" | "rune.closedDrafts" | "side.rest" | "browser.tabs.rest" | "browser.tabs.icons") {
             save_window_if_changed(host, key, value);
         }
     }

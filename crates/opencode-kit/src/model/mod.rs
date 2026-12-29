@@ -44,7 +44,7 @@ use attachment::parse_attachments;
 pub use compaction::{Compaction, CompactionStatus};
 pub use console_extensions::{CONSOLE_URL, ConsoleMcp, ConsoleMcpLinks, ConsoleWorkspace, console_mcp_links, console_mcps, console_skill_link, console_workspace};
 pub use go_refusal::{GoAction, GoActionKind, GoFundingSource, GoProduct, GoReason, GoRefusal, GoWindow, decode_go_limit_legacy, decode_go_refusal, has_raw_go_action, legacy_go_link, parse_iso_ms};
-pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, NoticeEffect, NoticeEvent, NoticeState, forget_inbox_payload, inbox_payload, parse_inbox_item, step_notice};
+pub use inbox::{Delivery, Inbox, InboxChange, InboxItem, InboxRead, NoticeEffect, NoticeEvent, NoticeState, forget_inbox_payload, inbox_payload, parse_inbox_item, step_notice};
 pub use intern::{
     InternedDir, InternedStr, InternedToolName, OptInternedStr, OptParentId, OptSharedStr,
     OptTimestamp, PackedTokens, SharedStr, intern_agent, intern_agent_opt,
@@ -291,6 +291,21 @@ pub(crate) static USER_CREATED_STORE: OnceLock<Mutex<HashMap<String, i64>>> = On
 
 /// User messages' creation times, by message id, as [`user_files`] keeps their files.
 fn user_created_store() -> &'static Mutex<HashMap<String, i64>> { USER_CREATED_STORE.get_or_init(Default::default) }
+
+/// Whether any process-global user-message metadata store (`USER_FILES`, `USER_CREATED_STORE`,
+/// mentions/paths, comments, secrets, or inbox payloads) currently holds entries. Callers may
+/// short-circuit collecting live user message IDs when `false` and call [`prune_interners`]
+/// directly.
+pub fn has_user_message_entries() -> bool {
+    attachment::has_user_files()
+        || USER_CREATED_STORE
+            .get()
+            .is_some_and(|l| !l.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+        || crate::mention::has_entries()
+        || crate::quote::has_entries()
+        || secret::has_entries()
+        || inbox::has_payloads()
+}
 
 /// Like [`retain_user_messages`], returning evicted `USER_FILES` attachment slices so callers can
 /// drop multi-MiB inline blobs off the UI thread.

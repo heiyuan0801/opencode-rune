@@ -10,10 +10,10 @@ use super::scheme::same_path;
 
 /// The receipt's file name in the install root.
 pub const RECEIPT: &str = "install.json";
-/// The release this install follows: `https://anoma.ly/release/opencode/desktop-rune/<channel>.json`
-/// (`features/updater/src/protocol.rs` `APP_NAME`, `ARTIFACT_NAME`; `feed.rs` `CHANNEL`).
-const APP: &str = "opencode";
-const ARTIFACT: &str = "desktop-rune";
+/// This receipt authorizes replacing the entire install folder. Recognize the
+/// original WeiLai pair as well, but never the upstream OpenCode desktop pair.
+const APP: &str = "weilai";
+const ARTIFACT: &str = "desktop";
 const CHANNEL: &str = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
     Some(channel) if matches!(channel.as_bytes(), b"stable") => "stable",
     _ => "dev",
@@ -36,8 +36,8 @@ pub fn has_receipt(root: &Path) -> bool {
     let Ok(bytes) = std::fs::read(root.join(RECEIPT)) else { return false };
     let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
     let field = |name: &str| receipt.get(name).and_then(serde_json::Value::as_str);
-    field("app") == Some(APP)
-        && field("artifact") == Some(ARTIFACT)
+    matches!((field("app"), field("artifact")),
+        (Some(APP), Some(ARTIFACT)) | (Some("opencode"), Some("desktop-rune")))
         && field("channel") == Some(CHANNEL)
         && field("method") == Some("direct")
         && field("root").is_some_and(|r| same_path(Path::new(r), root))

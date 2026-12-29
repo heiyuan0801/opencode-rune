@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package a native release build. All three formats install the same executable.
+# Package a native release build (AppImage, .deb, .rpm, and deterministic .tar.zst).
 set -euo pipefail
 bin=$(realpath "${1:?usage: package-linux.sh binary output-directory}")
 mkdir -p "${2:?missing output directory}"
@@ -31,7 +31,8 @@ esac
 stem="$out/OpenCode-Rune-$version-linux-$arch"
 work=$(mktemp -d "$out/.package.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-repo_root=$(realpath "$(dirname "$0")/../../..")
+script_dir=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(realpath "$script_dir/../../..")
 root=$work/root
 # Standard hicolor-icon-theme sizes (freedesktop hicolor index.theme stops at 512x512; 1024x1024
 # is not listed in index.theme so KDE/GTK icon loaders ignore it).
@@ -109,8 +110,14 @@ cli_rpm_files=""
 if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ]; then
   bash "$repo_root/scripts/guardrails/run-js.sh" "$repo_root/scripts/fetch-cli.mjs" \
     --target "linux-$arch" --dest "$root/usr/share/$slug" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
-  if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
-    check_elf_glibc "$root/usr/share/$slug/opencode-cli" "$OPENCODE_RUNE_MAX_GLIBC"
+  if [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+    chmod 0755 "$root/usr/share/$slug/opencode-cli"
+    if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ]; then
+      check_elf_glibc "$root/usr/share/$slug/opencode-cli" "$OPENCODE_RUNE_MAX_GLIBC"
+    fi
+  fi
+  if [ -f "$root/usr/share/$slug/opencode-cli.version" ]; then
+    chmod 0644 "$root/usr/share/$slug/opencode-cli.version"
   fi
   cli_rpm_files=$'/usr/share/'$slug$'/opencode-cli\n/usr/share/'$slug$'/opencode-cli.version'
 fi
@@ -158,9 +165,12 @@ Categories=Development;
 Terminal=false
 MimeType=x-scheme-handler/$scheme;
 EOF
+chmod 0644 "$root/usr/$desktop"
 # Electron's launcher was `opencode-desktop.desktop`: pins that name it keep working. Hidden, and
 # without the scheme, so the menu shows one OpenCode and the one visible file claims the links.
 compat_desktop=share/applications/opencode-desktop.desktop
+compat_relaunch_link=opt/OpenCode/ai.opencode
+compat_rpm_install=""
 compat_rpm_files=""
 if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
   cat > "$root/usr/$compat_desktop" <<EOF
@@ -174,8 +184,19 @@ Categories=Development;
 Terminal=false
 NoDisplay=true
 EOF
-  compat_rpm_files=/usr/$compat_desktop
+  chmod 0644 "$root/usr/$compat_desktop"
+  # Electron 2.5.1's DebUpdater/RpmUpdater calls electron.app.relaunch() after dpkg/rpm upgrades
+  # package `opencode`, which execv's Electron's old binary path `/opt/OpenCode/ai.opencode`.
+  # Ship a relative compat symlink to `/usr/bin/opencode` so relaunch succeeds instead of ENOENT;
+  # `/proc/self/exe` canonicalizes through the symlink to `/usr/bin/opencode`, preserving Rune's
+  # Deb/Rpm install detection in `features/updater/src/linux.rs`.
+  install -d -m 0755 "$root/opt" "$root/opt/OpenCode"
+  ln -s "../../usr/bin/$slug" "$root/$compat_relaunch_link"
+  compat_rpm_install="cp -a \"$root/opt\" \"%{buildroot}/\""
+  compat_rpm_files=$'/usr/'$compat_desktop$'\n%dir /opt/OpenCode\n/'$compat_relaunch_link
 fi
+# Normalize directory modes under $root/usr so a restrictive umask (e.g. 0077) cannot leak 0700 dirs.
+find "$root/usr" -type d -exec chmod 0755 {} +
 
 # Type 2 AppImage: a pinned architecture-specific runtime followed by the AppDir as squashfs.
 # Reuse a verified cached runtime if present; otherwise retry across the release URL and the GitHub
@@ -244,20 +265,82 @@ fetch_appimage_runtime() {
 
 fetch_appimage_runtime "$work/runtime"
 echo "$runtime_sha  $work/runtime" | sha256sum --check --status
+# Embed AppImage update information for dev builds (published to GitHub Releases as `latest`) so
+# AppImageUpdate and Gear Lever can discover and delta-update to newer dev AppImages. PR, branch,
+# and local builds skip it so they never point at the dev release stream.
+appimage_update_info=""
+if [[ $OPENCODE_RUNE_BUILD_CHANNEL == dev ]]; then
+  command -v python3 >/dev/null 2>&1 || { echo "package-linux: python3 not found" >&2; exit 1; }
+  appimage_update_info="gh-releases-zsync|anomalyco|opencode-rune|latest|OpenCode-Rune-*-linux-$arch.AppImage.zsync"
+  python3 "$script_dir/make-zsync.py" embed-update-info "$work/runtime" "$appimage_update_info"
+fi
 mkdir "$work/AppDir"
 cp -al "$root/usr" "$work/AppDir/"
 # Break the hardlink from $root/usr/$desktop so AppImage keeps a relative Exec while .deb/.rpm keep /usr/bin/$slug.
 rm -f "$work/AppDir/usr/$desktop"
 sed "s|^Exec=/usr/bin/$slug |Exec=$slug |" "$root/usr/$desktop" > "$work/AppDir/usr/$desktop"
+chmod 0644 "$work/AppDir/usr/$desktop"
 ln -s "usr/bin/$slug" "$work/AppDir/AppRun"
 ln -s "usr/$icon" "$work/AppDir/$slug.png"
 ln -s "usr/$icon" "$work/AppDir/.DirIcon"
 ln -s "usr/$desktop" "$work/AppDir/$wm_class.desktop"
+# Pack startup files at the front of the SquashFS image (higher priority comes first in mksquashfs,
+# range -32768..32767, default 0) so the desktop ELF sits contiguously at the head of the image
+# ahead of the bundled opencode-cli at the tail.
+{
+  printf 'AppRun 32000\n'
+  printf 'usr/bin/%s 31000\n' "$slug"
+  printf '%s.desktop 20000\n' "$wm_class"
+  printf 'usr/%s 20000\n' "$desktop"
+  printf '.DirIcon 15000\n'
+  printf '%s.png 15000\n' "$slug"
+  printf 'usr/%s 10000\n' "$icon_dir"
+  if [[ -e "$work/AppDir/usr/share/$slug/opencode-cli.version" ]]; then
+    printf 'usr/share/%s/opencode-cli.version -31000\n' "$slug"
+  fi
+  if [[ -e "$work/AppDir/usr/share/$slug/opencode-cli" ]]; then
+    printf 'usr/share/%s/opencode-cli -32000\n' "$slug"
+  fi
+} > "$work/squashfs.sort"
 # Pinned type2-runtime 20251108 links libzstd statically into squashfuse 0.5.2.
-mksquashfs "$work/AppDir" "$work/app.squashfs" -root-owned -noappend -comp zstd -Xcompression-level 19 -no-progress
+mksquashfs "$work/AppDir" "$work/app.squashfs" -root-owned -noappend -sort "$work/squashfs.sort" -comp zstd -Xcompression-level 19 -no-progress
 cat "$work/runtime" "$work/app.squashfs" > "$stem.AppImage"
 chmod +x "$stem.AppImage"
 [[ $(cd "$work" && "$stem.AppImage" --appimage-extract-and-run --version) == "$expected" ]]
+if [[ -n $appimage_update_info ]]; then
+  [[ $("$stem.AppImage" --appimage-updateinformation) == "$appimage_update_info" ]]
+  if command -v zsyncmake >/dev/null 2>&1; then
+    zsyncmake -u "$(basename "$stem").AppImage" -o "$stem.AppImage.zsync" "$stem.AppImage"
+  else
+    python3 "$script_dir/make-zsync.py" generate \
+      --url "$(basename "$stem").AppImage" \
+      --output "$stem.AppImage.zsync" \
+      "$stem.AppImage"
+  fi
+  python3 "$script_dir/make-zsync.py" verify "$stem.AppImage" "$stem.AppImage.zsync"
+fi
+
+# Deterministic .tar.zst preserving the $root/usr tree (bin/$slug, share/$slug/opencode-cli,
+# share/applications/..., share/icons/hicolor/...) for unpacked installs and ocpatch-v1 binary
+# deltas. Uses strict POSIX ustar + zstd -19 (8 MiB window) matching crates/tar-zst.
+if command -v zstd >/dev/null 2>&1; then
+  LC_ALL=C tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+    -C "$root/usr" -cf - bin share | zstd -f -T0 -19 -q -o "$stem.tar.zst"
+  tar_listing=$(zstd -dc "$stem.tar.zst" | tar --numeric-owner -tvf -)
+  grep -Eq "^-rwxr-xr-x 0/0 .* bin/$slug\$" <<< "$tar_listing"
+  grep -Eq "^-rw-r--r-- 0/0 .* $desktop\$" <<< "$tar_listing"
+  for size in 16 22 24 32 48 64 128 256 512; do
+    grep -Eq "^-rw-r--r-- 0/0 .* $icon_dir/${size}x${size}/apps/$slug\.png\$" <<< "$tar_listing"
+  done
+  if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+    grep -Eq "^-rwxr-xr-x 0/0 .* share/$slug/opencode-cli\$" <<< "$tar_listing"
+  fi
+elif [ "${OPENCODE_LINUX_REQUIRE_ZST:-0}" = "1" ]; then
+  echo "package-linux: zstd not found; required because OPENCODE_LINUX_REQUIRE_ZST=1" >&2
+  exit 1
+else
+  echo "warning: zstd CLI not found; skipping $stem.tar.zst" >&2
+fi
 # Tilde sorts prereleases before stable; the run number stays numeric for upgrades.
 # deb and rpm versions can't carry '-': 0.0.0-dev-484 is 0.0.0~dev.484, 0.0.0-pr-12-3 is 0.0.0~pr.12.3.
 pkg_version=${version/-/\~}
@@ -280,6 +363,7 @@ $app_name native desktop client.
 %install
 mkdir -p "%{buildroot}"
 cp -a "$root/usr" "%{buildroot}/"
+$compat_rpm_install
 
 %files
 /usr/bin/$slug
@@ -353,7 +437,11 @@ rpm -qp --list "$stem.rpm" | grep -Fx "/usr/bin/$slug"
 for size in 16 22 24 32 48 64 128 256 512; do
   rpm -qp --list "$stem.rpm" | grep -Fx "/usr/$icon_dir/${size}x${size}/apps/$slug.png"
 done
-[[ -z $compat_rpm_files ]] || rpm -qp --list "$stem.rpm" | grep -Fx "$compat_rpm_files"
+if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
+  rpm -qp --list "$stem.rpm" | grep -Fx "/usr/$compat_desktop"
+  rpm -qp --list "$stem.rpm" | grep -Fx "/$compat_relaunch_link"
+  rpm -qplv "$stem.rpm" | grep -Fq "/$compat_relaunch_link -> ../../usr/bin/$slug"
+fi
 mkdir "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<EOF
 Package: $slug
@@ -451,4 +539,7 @@ if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
   grep -Fxq "NoDisplay=true" "$work/installed/usr/$compat_desktop"
   if grep -q "^MimeType=" "$work/installed/usr/$compat_desktop"; then echo "The hidden desktop file must not claim the scheme" >&2; exit 1; fi
   grep -Fxq "Exec=/usr/bin/$slug %u" "$work/installed/usr/$compat_desktop"
+  [[ -L "$work/installed/$compat_relaunch_link" ]]
+  [[ $(readlink "$work/installed/$compat_relaunch_link") == "../../usr/bin/$slug" ]]
+  [[ $("$work/installed/$compat_relaunch_link" --version) == "$expected" ]]
 fi

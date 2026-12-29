@@ -37,8 +37,9 @@ pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str,
                 && let Some(prepared) = crate::timeline::group_hash::plan::resolve(s, t, group_key, *start, group, live, flat && *after_changes, true)
             {
                 let plan = prepared.plan;
+                let rows = plan.runs.len();
                 // Only resolve rows the backward walk actually measures.
-                return crate::disclosure::tail_skip_by(vh, plan.runs.len(), |idx| {
+                return crate::disclosure::tail_skip_by(vh, rows, |idx| {
                     let (i, n) = plan.runs[idx];
                     if let Some(steps) = &prepared.fresh {
                         return row_height(s, session, group_key, &steps[i..i + n], live, &plan);
@@ -52,11 +53,13 @@ pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str,
                     crate::timeline::group_hash::steps_from_locs(locs, slice, script_diffs).map_or(ROW_MIN_H, |steps| {
                         row_height(s, session, group_key, &steps, live, &plan)
                     })
-                });
+                })
+                .map(|skip| (skip, rows));
             }
             let slice = visible.get(*start..end.min(visible.len()))?;
             let entries = crate::timeline::entries_in(visible, slice, &detail);
-            let blocks = super::fold_with_flags((session, *start), &entries, turn_live, &detail, script_diffs, flatten_cm);
+            let phase = super::Phase::of(&entries, turn_live, end == visible.len() && s.is_session_stopped(session));
+            let blocks = super::fold_turn((session, *start), &entries, phase, &detail, script_diffs, flatten_cm);
             let placement = super::script_output_for_blocks(&blocks, flat);
             let idx = Some(turn_row.block as usize)
                 .filter(|&bi| matches!(blocks.get(bi), Some(super::Block::Group { key, .. }) if key == group_key))
@@ -66,10 +69,12 @@ pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str,
             };
             let at = std::rc::Rc::new(crate::timeline::GroupLocs::new(at.clone()));
             let plan = GroupPlan::new(s, session, steps, at, live, &placement.after_changes, &[]);
-            crate::disclosure::tail_skip_by(vh, plan.runs.len(), |idx| {
+            let rows = plan.runs.len();
+            crate::disclosure::tail_skip_by(vh, rows, |idx| {
                 let (i, n) = plan.runs[idx];
                 row_height(s, session, group_key, &steps[i..i + n], live, &plan)
             })
+            .map(|skip| (skip, rows))
         })
         .flatten()
     });

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use opencode_feature_inbox::send_failed::{self, Sent};
 use opencode_kernel::{KernelBuilder, Slot};
 use opencode_kit::client::Server;
-use opencode_kit::model::{Delivery, ModelRef};
+use opencode_kit::model::{Delivery, InboxRead, ModelRef};
 use opencode_kit::prompt::Admission;
 use rune::Tx;
 
@@ -86,7 +86,7 @@ enum Effect {
     Fetch(Arc<()>, Box<Intent>),
     Ask,
     Resume(Box<Intent>),
-    Receipt(String, String, send_failed::receipt::Receipt),
+    Receipt(String, String, check::CheckedReceipt),
     Warn(&'static str),
 }
 
@@ -216,11 +216,13 @@ fn queued_model(id: &str) -> Option<ModelRef> {
     (!target.id.is_empty()).then_some(target)
 }
 
-fn read(server: &Server, intent: &Intent, sent: Option<&Sent>) -> Result<Outcome, &'static str> {
+fn read(server: &Server, intent: &Intent, pending: Option<(Sent, InboxRead)>) -> Result<Outcome, &'static str> {
+    let (sent, registration) = pending.unzip();
+    let sent = sent.as_ref();
     let result = check::review(
         server,
         &intent.request,
-        sent.map(|s| s.id.as_str()),
+        sent.zip(registration).map(|(s, read)| (s.id.as_str(), read)),
         sent.is_some_and(Sent::creates),
         sent.and_then(|s| s.prompt.as_ref()).is_some_and(|p| p.delivery == Some(Delivery::Queue)),
     )?;
@@ -359,8 +361,12 @@ impl App {
                     Action::Retry(id) => self.unsent.get(id).cloned(),
                     _ => None,
                 };
+                let pending = sent.map(|s| {
+                    let read = self.inboxes.entry(s.session.clone()).or_default().begin_background_read();
+                    (s, read)
+                });
                 self.job(move |srv| {
-                    let outcome = read(srv, &intent, sent.as_ref());
+                    let outcome = read(srv, &intent, pending);
                     Box::new(move |s: &mut App, tx: &mut Tx| {
                         let current = s.intent(intent.action.clone());
                         let outcome = if current.as_ref() == Some(&intent) && !crate::reconnect::down(s) {

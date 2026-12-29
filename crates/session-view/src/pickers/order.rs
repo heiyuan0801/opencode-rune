@@ -3,7 +3,7 @@
 use std::collections::hash_map::Entry;
 
 use opencode_kit::model::Model;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use super::ModelPrefs;
 
@@ -198,24 +198,4 @@ fn name_version_first(a: &str, b: &str) -> std::cmp::Ordering {
         if o != Ordering::Equal { return o; }
     }
     ta.len().cmp(&tb.len()).then_with(|| rune::text::compare_names(a, b))
-}
-
-/// IDs of OpenCode's pay-as-you-go models that OpenCode Go also serves (`packages/util/src/go-models.ts`
-/// `balanceTwins`, `opencode#70491`). Both copies share a name, but the OpenCode copy always bills
-/// the balance, so with Go connected the model picker labels it. Free models are left out, and
-/// without Go models the set is empty.
-pub(super) fn balance_twins(models: &[Model]) -> FxHashSet<&str> {
-    let go: FxHashSet<&str> = models
-        .iter()
-        .filter(|m| !m.is_speed() && m.provider() == "opencode-go")
-        .map(Model::id)
-        .collect();
-    if go.is_empty() {
-        return go;
-    }
-    models
-        .iter()
-        .filter(|m| !m.is_speed() && m.provider() == "opencode" && !m.free() && go.contains(m.id()))
-        .map(Model::id)
-        .collect()
 }

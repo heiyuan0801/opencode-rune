@@ -133,19 +133,31 @@ impl Server {
     /// re-admitting the suffix behind it, as a reorder does. Once it's in, a failed move leaves
     /// it last rather than out.
     pub fn restore_queued(&self, session: &str, id: &str, body: &Value, at: usize) -> Result<RestoreStatus, WireError> {
+        self.restore_queued_with_progress(session, id, body, at, &mut |_| {})
+    }
+
+    /// Like [`Self::restore_queued`], reporting the suffix rewrite even if it only partly succeeds.
+    pub fn restore_queued_with_progress(
+        &self,
+        session: &str,
+        id: &str,
+        body: &Value,
+        at: usize,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<RestoreStatus, WireError> {
         if let Err(e) = self.admit(session, id, body) && !self.holds_prompt(session, id) {
             if e.failed_for_sure() && !matches!(e.status(), Some(408 | 409 | 425 | 429)) {
                 return Err(e);
             }
             return Ok(RestoreStatus::CheckDelivery);
         }
-        if body["delivery"] == "queue" && self.restore_position(session, id, at).is_err() {
+        if body["delivery"] == "queue" && self.restore_position(session, id, at, progress).is_err() {
             return Ok(RestoreStatus::CheckOrder);
         }
         Ok(RestoreStatus::Restored)
     }
 
-    fn restore_position(&self, session: &str, id: &str, at: usize) -> Result<(), WireError> {
+    fn restore_position(&self, session: &str, id: &str, at: usize, progress: &mut dyn FnMut(Progress)) -> Result<(), WireError> {
         let pending = self.inbox_items(session)?;
         let queued: Vec<String> =
             pending.iter().filter(|i| i["type"] == "user" && i["delivery"] == "queue").filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
@@ -157,7 +169,7 @@ impl Server {
         let mut order = queued;
         let restored = order.remove(now);
         order.insert(at, restored);
-        self.rewrite_queue(session, Some(&order), None, &AtomicBool::new(false), &mut |_| {})
+        self.rewrite_queue(session, Some(&order), None, &AtomicBool::new(false), progress)
     }
 
     /// Moves queued prompt `id` ahead of the session's queued prompts — or immediately after the

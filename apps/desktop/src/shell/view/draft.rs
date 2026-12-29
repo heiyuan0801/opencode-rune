@@ -89,8 +89,6 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
             .child(composer(s, p).max_w(880.0))
             .child(super::draft_location::location(s, p, show_folder))
     });
-    let first_run = super::home::first_run::card(s, p);
-    let has_first_run = first_run.is_some();
     let after = crate::plugin_host::draft_composer_after_slots(s, p);
     let wordmark = row()
         .key("wordmark-row")
@@ -103,7 +101,6 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
         .max_w(880.0)
         .child(wordmark)
         .child(wrap)
-        .children(first_run)
         .children((!after.is_empty()).then(|| col().key("plugin-draft-composer-after").w_full().mt(12.0).gap(8.0).children(after)));
     let above = match above_h {
         Some(h) => el().key("above").h(h).shrink(),
@@ -121,7 +118,7 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
         .child(above)
         .child(col().key("draft-column").w_full().px(24.0).center().child(content))
         .child(el().key("below").grow(0.7))
-        .children((!has_first_run).then(|| super::home::tip::new_session(s, p)).flatten());
+        .children(super::home::tip::new_session(s, p));
     #[cfg(not(target_arch = "wasm32"))]
     let root = root.children(crate::egg::view::over(s, p));
     root

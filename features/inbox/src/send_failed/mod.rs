@@ -32,7 +32,7 @@ pub use outbox::{
 };
 pub use view::{footer, footer_version};
 
-use machine::{Effect, Event, Found, Verdict};
+use machine::{Effect, Event, Verdict};
 
 const KEEP: usize = 32;
 
@@ -217,7 +217,7 @@ pub(crate) enum Retry {
 #[derive(Default)]
 struct ReceiptCheck {
     phase: Check,
-    receipts: rune::Latest<Vec<(String, Result<receipt::Receipt, WireError>)>>,
+    receipts: rune::Latest<receipt::Batch>,
     /// Set to `true` only after `receipts` publishes a result and before waking the window, so
     /// in-flight receipt HTTP requests never cause parked servers to spin while awaiting a reply.
     ready: Arc<AtomicBool>,
@@ -237,6 +237,7 @@ pub struct Log {
     pub(crate) retry: Retry,
     pub(crate) sent: Vec<Sent>,
     checks: HashMap<String, ReceiptCheck>,
+    pub(crate) restores: Vec<Arc<crate::queue::restore::RestoreFence>>,
     pub(crate) listened_token: std::cell::Cell<Option<u64>>,
 }
 
@@ -263,6 +264,7 @@ impl Log {
         let base = server_base.or_else(|| self.store.server());
         if base.is_some_and(store::has_mail_for)
             || self.store.has_ready_read()
+            || self.restores.iter().any(|r| r.ready())
             || self.checks.values().any(|c| c.ready.load(Ordering::Acquire))
         {
             return OutboxReadiness::ReadyNow;
@@ -298,7 +300,8 @@ impl Log {
 
     /// True while `session` has any unresolved, failed, or recoverable outbox entry (excludes `Accepted`).
     pub fn has_unresolved_for_session(&self, session: &str) -> bool {
-        self.sent.iter().any(|s| s.session == session && s.phase != Phase::Accepted)
+        self.checks.contains_key(session)
+            || self.sent.iter().any(|s| s.session == session && s.phase != Phase::Accepted)
     }
 
     /// True while the outbox holds a live create write (`Start` or `Worktree`) for `session`.
@@ -610,11 +613,14 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
     }
     let waker = host.waker().unwrap_or_else(|| Arc::new(|| {}));
     for (session, ask) in sessions {
-        let check = host.unsent_mut().checks.entry(session.clone()).or_default();
-        if let Check::Checking { again: queued } = &mut check.phase {
+        if let Some(check) = host.unsent_mut().checks.get_mut(&session)
+            && let Check::Checking { again: queued } = &mut check.phase
+        {
             *queued |= again;
             continue;
         }
+        let pending = host.inboxes_mut().entry(session.clone()).or_default().begin_background_read();
+        let check = host.unsent_mut().checks.entry(session.clone()).or_default();
         let server = server.clone();
         let ready = Arc::new(AtomicBool::new(false));
         let ready_wake = Arc::clone(&ready);
@@ -626,73 +632,32 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
         check.phase = Check::Checking { again: false };
         check.ready = ready;
         check.receipts = rune::Latest::new(notify);
-        check.receipts.request(ask, move |ask| receipt::batch(&|path| server.read_media_refs(path), &session, ask));
+        check.receipts.request(ask, move |ask| {
+            receipt::read_batch(&|path| server.read_media_refs(path), &session, ask, pending)
+        });
     }
 }
 
 /// Drains storage mail and completed delivery receipt checks. A slow session's read never
 /// holds another session's receipts (or new prompts) behind it.
 pub fn poll_sends(host: &mut dyn SendFailedHost) -> bool {
-    let mut changed = outbox::take_mail(host);
+    let mut changed = crate::queue::restore::retire_restores(host);
+    changed |= outbox::take_mail(host);
     if host.unsent_untracked().checks.is_empty() {
         return changed;
     }
     let ready: Vec<_> = host.unsent_untracked().checks.iter()
         .filter_map(|(session, check)| check.receipts.take().map(|r| (session.clone(), r))).collect();
     let mut again = false;
-    for (session, receipts) in ready {
+    for (session, batch) in ready {
         again |= host.unsent_mut().checks.remove(&session).is_some_and(|c| matches!(c.phase, Check::Checking { again: true }));
-        apply_receipts(host, &session, receipts);
+        if host.inboxes().get(&session).is_some_and(|ib| ib.owns_background_read(&batch.read)) {
+            receipt::apply_batch(host, &session, batch);
+        }
         changed = true;
     }
     if again { check_sends_if_idle(host); }
     changed
-}
-
-fn apply_receipts(host: &mut dyn SendFailedHost, session: &str, receipts: Vec<(String, Result<receipt::Receipt, WireError>)>) {
-    for (id, result) in receipts {
-        // A newer SSE receipt always wins over an older absent read.
-        if !host.unsent().get(&id).is_some_and(|s| s.session == session && s.state() == State::Unconfirmed) {
-            continue;
-        }
-        let found = match result {
-            Ok(receipt::Receipt::Delivered(message)) => {
-                host.transcripts_mut().entry(session.to_owned()).or_insert_with(|| Transcript::new(session.to_owned(), vec![])).merge(vec![*message]);
-                if let Some(inbox) = host.inboxes_mut().get_mut(session) {
-                    inbox.remove(&id);
-                }
-                Found::Arrived
-            }
-            Ok(receipt::Receipt::Admitted(items)) => {
-                let dropped: Vec<InboxItem> = {
-                    let inbox = host.inboxes_mut().entry(session.to_owned()).or_default();
-                    let previous = std::mem::take(&mut inbox.items);
-                    inbox.replace(&items);
-                    previous.into_iter().filter(|o| !inbox.items.iter().any(|i| i.id == o.id)).collect()
-                };
-                let kept = host.unsent().keep_in_inbox(session, dropped);
-                if !kept.is_empty() {
-                    let inbox = host.inboxes_mut().entry(session.to_owned()).or_default();
-                    for item in kept {
-                        if !inbox.items.iter().any(|i| i.id == item.id) {
-                            inbox.upsert(item);
-                        }
-                    }
-                }
-                admitted_send(host, session, &id);
-                continue;
-            }
-            Ok(receipt::Receipt::Missing) if host.unsent().get(&id)
-                .is_some_and(|s| s.prompt.as_ref().is_some_and(|p| p.command.is_some())) => Found::CommandUnknown,
-            Ok(receipt::Receipt::Missing) => Found::Missing,
-            Err(error) if receipt::missing(&error, "SessionNotFoundError") => Found::NoSession,
-            Err(error) => {
-                eprintln!("opencode-rune: prompt receipt unavailable: {error}");
-                Found::Unknown(reason::words(&error))
-            }
-        };
-        step_send(host, &id, Event::Checked(found));
-    }
 }
 
 /// Positive evidence is usable even without a preceding reconnect, and from older pages.
@@ -704,7 +669,10 @@ pub fn judge_sends_by_page(host: &mut dyn SendFailedHost, session: &str, message
 
 /// Marks any outbox prompt present in an inbox listing as admitted.
 pub fn judge_sends_by_inbox(host: &mut dyn SendFailedHost, session: &str, ids: &[String]) -> bool {
-    ids.iter().fold(false, |changed, id| changed | admitted_send(host, session, id))
+    ids.iter().fold(false, |changed, id| {
+        let present = host.inboxes().get(session).is_some_and(|ib| ib.item_revision(id).is_some());
+        changed | (present && admitted_send(host, session, id))
+    })
 }
 
 fn move_to_inbox(host: &mut dyn SendFailedHost, sent: &Sent, skip_existing: bool) {
@@ -727,9 +695,17 @@ fn move_to_inbox(host: &mut dyn SendFailedHost, sent: &Sent, skip_existing: bool
 /// into the inbox until delivery; an already delivered message must never move back.
 pub fn admitted_send(host: &mut dyn SendFailedHost, session: &str, id: &str) -> bool {
     if host.unsent().get(id).is_none_or(|s| s.session != session || s.phase == Phase::Accepted) { return false; }
-    let first_op = host
-        .unsent()
-        .durable(id)
+    let durable = host.unsent().durable(id);
+    if let Some(sent) = durable
+        && host.inboxes().get(&sent.session).is_some_and(|ib| {
+            ib.item_revision(id).is_none() && ib.tombstone_revision(id).is_some()
+        })
+    {
+        // A direct write acknowledgement can settle the send after removal,
+        // but cannot put it back in the inbox or start a queue-first reorder.
+        return accept_send(host, session, id);
+    }
+    let first_op = durable
         .and_then(|s| s.operation.first_after().map(|after| (s.session.clone(), after.to_vec())));
     let synced = first_op.as_ref().is_some_and(|(session, _)| host.inboxes().get(session).is_some_and(|i| i.synced));
     if let Some(s) = host.unsent().durable(id).filter(|s| s.inbox).cloned() {
@@ -740,6 +716,23 @@ pub fn admitted_send(host: &mut dyn SendFailedHost, session: &str, id: &str) -> 
         host.on_admitted_first(&session, id, after, !synced);
     }
     changed
+}
+
+/// A server cancellation is final. Delete the journal row and local echo now,
+/// so even a pending Missing receipt has no send left to retry.
+pub(crate) fn drop_cancelled(host: &mut dyn SendFailedHost, session: &str, id: &str) -> bool {
+    let log = host.unsent_untracked();
+    if id.is_empty() || log.get(id).is_some_and(|s| s.session != session) {
+        return false;
+    }
+    let loading = log.is_reading();
+    let tracked = log.durable(id);
+    let deleting = tracked.is_some_and(|s| s.row == store::Row::Written);
+    let removed = tracked.is_some() && outbox::take_from_outbox(host, id).is_some();
+    if loading {
+        store::cancel_loading(host, id, deleting);
+    }
+    removed
 }
 
 /// Marks prompt `id` as admitted by the server.
