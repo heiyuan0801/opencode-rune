@@ -24,12 +24,14 @@ const ROWS: [(&str, usize); 3] = [
 
 const KEYS: &[Trigger] = &[replay(open)];
 const SENDING_KEYS: &[Trigger] = &[replay(open_sending)];
+const QUOTE_KEYS: &[Trigger] = &[replay(open_quotes), Trigger::key('m', "More rows", more_quotes)];
 
 fn open(s: &mut App, _: &mut Play<App>) {
     s.finish_stream();
     let id = sid(s);
     s.running.insert(id.clone());
     s.queue_ops_mut().remove(&id);
+    s.queue_reveals().forget_session(&id);
     let inbox = s.inboxes.entry(id).or_default();
     for (k, (text, files)) in ROWS.into_iter().enumerate() {
         let files = (0..files).map(|n| Attachment { mime: "image/png".into(), name: format!("shot-{n}.png"), bytes: Arc::from(Vec::new()), media: None }).collect();
@@ -45,23 +47,41 @@ fn open_sending(s: &mut App, tx: &mut Play<App>) {
     hold_undo(s, &id, "msg_zzwidth0", ROWS[0].0);
 }
 
+/// Composer › Queue quotes: four queued prompts carrying quote, browser note and file-comment
+/// previews with their remaining counts and a path attachment; `m` adds three more rows so the
+/// queue scrolls, with a one-word comment, a quote alone and a long quote with a long comment.
+fn open_quotes(s: &mut App, _: &mut Play<App>) {
+    s.finish_stream();
+    let id = sid(s);
+    s.running.insert(id.clone());
+    s.queue_ops_mut().remove(&id);
+    s.queue_reveals().forget_session(&id);
+    s.inboxes.remove(&id);
+    super::scenes::seed_quotes(s, &id);
+}
+
+fn more_quotes(s: &mut App, _: &mut Play<App>) {
+    super::scenes::seed_more_quotes(s, &sid(s));
+}
+
 /// Asks for the Undo of `session`'s queued prompt `id` and drops the write the machine hands back.
 fn hold_undo(s: &mut App, session: &str, id: &str, text: &str) {
     let (current, base, now) = (rows(&*s, session), base_rows(&*s, session), *s.clock);
-    let undo = machine::Event::UndoRequested { id: id.into(), text: text.into(), files: Vec::new(), shell: false, now };
+    let undo = machine::Event::UndoRequested { id: id.into(), text: text.into(), pills: Vec::new(), files: Vec::new(), paths: Vec::new(), quotes: Vec::new(), shell: false, now };
     let _ = s.queue_ops_mut().entry(session.to_owned()).or_default().step(undo, &current, &base);
 }
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
     crate::stories::Story::session("Composer/Queue row width", KEYS),
     crate::stories::Story::session("Composer/Queue row sending", SENDING_KEYS),
+    crate::stories::Story::session("Composer/Queue quotes", QUOTE_KEYS),
 ]);
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     // The `queue-3` scene with its first row held while its change is sent (a story's stage is
     // empty in a run without the storybook, so this is the one a headless release run can open).
     ("queue-sending", |s| {
-        super::scene(s, 3, false);
+        super::scenes::scene(s, 3, false);
         let crate::Route::Session { id, .. } = (*s.route).clone() else { return };
         hold_undo(s, &id, "msg_zzqueued0", "Then write up what changed in the PR description");
     }),
@@ -85,25 +105,51 @@ const FLY_VARIANTS: &[(&str, usize)] = &[
     ("Reduce motion", 4),
 ];
 
-fn open_fly(s: &mut App, tx: &mut Play<App>) {
+fn scene_fly(s: &mut App) {
+    crate::stories::stage(s, crate::stories::session_view);
+    seed_fly(s);
+}
+
+fn seed_fly(s: &mut App) {
     crate::scenes::busy_scene(s);
-    let v = *s.fixture_run.variant;
     let id = sid(s);
     s.settings.smooth_timeline = Some(true);
-    s.settings.reduce_motion = if v == 4 {
-        crate::appearance::ReduceMotion::On
-    } else {
-        crate::appearance::ReduceMotion::Off
-    };
-    s.apply_reduce_motion();
     s.timeline_fx.ends.set_at_end(&id, true);
-    s.set_hold_queue_replies(matches!(v, 1 | 2));
-    s.inboxes.entry(id.clone()).or_default().upsert(InboxItem {
+    s.queue_ops_mut().remove(&id);
+    s.queue_reveals().forget_session(&id);
+    s.inboxes.remove(&id);
+    s.inboxes.entry(id).or_default().upsert(InboxItem {
         id: PENDING.into(),
         text: PENDING_TEXT.into(),
         delivery: Delivery::Steer,
         files: Vec::new(),
     });
+}
+
+fn open_fly(s: &mut App, tx: &mut Play<App>) {
+    let id = sid(s);
+    let seeded = s.queue_ops().get(&id).is_none()
+        && s.inboxes.get(&id).is_some_and(|ib| {
+            ib.items.len() == 1 && ib.items[0].id == PENDING && ib.items[0].delivery == Delivery::Steer
+        });
+    if !seeded {
+        seed_fly(s);
+        tx.instant();
+    }
+    let v = *s.fixture_run.variant;
+    s.settings.smooth_timeline = Some(true);
+    let want_rm = if v == 4 {
+        crate::appearance::ReduceMotion::On
+    } else {
+        crate::appearance::ReduceMotion::Off
+    };
+    if s.settings.reduce_motion != want_rm {
+        s.settings.reduce_motion = want_rm;
+        s.apply_reduce_motion();
+        tx.instant();
+    }
+    s.timeline_fx.ends.set_at_end(&id, true);
+    s.set_hold_queue_replies(matches!(v, 1 | 2));
     tx.after(0.9, |s, tx| {
         let id = sid(s);
         s.queue_pending(&id, PENDING, tx);
@@ -152,5 +198,111 @@ fn settle_fly(s: &mut App, ok: bool, tx: &mut Play<App>) {
 }
 
 rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
-    crate::stories::Story::session("Timeline/Pending to queue", &[replay(open_fly)]).variants(FLY_VARIANTS),
+    crate::stories::Story {
+        scene: scene_fly,
+        ..crate::stories::Story::session("Timeline/Pending to queue", &[replay(open_fly)])
+    }
+    .variants(FLY_VARIANTS),
 ]);
+
+/// Timeline › Sends behind waiting steers: two steers wait, the run stops, and two more sends
+/// join them under Working, in the order the server delivers them all.
+mod behind_story {
+    use rune::Play;
+    use serde_json::json;
+
+    use crate::App;
+    use crate::stories::{Trigger, emit, replay, sid};
+
+    const WORDS: [&str; 4] = ["or did he give me stuff?", "can you check", "this is really weird", "what"];
+
+    const KEYS: &[Trigger] = &[
+        replay(open),
+        Trigger { key: 's', label: "Send", run: send },
+        Trigger { key: 'x', label: "Stop the run", run: stop },
+        Trigger { key: 'd', label: "Deliver the oldest", run: deliver },
+    ];
+
+    fn open(s: &mut App, tx: &mut Play<App>) {
+        s.finish_stream();
+        let id = sid(s);
+        s.running.insert(id);
+        tx.after(0.4, send);
+        tx.after(1.0, send);
+        tx.after(1.8, stop);
+        tx.after(2.4, send);
+        tx.after(3.0, send);
+        for k in 0..4 {
+            tx.after(4.2 + 0.1 * k as f64, deliver);
+        }
+    }
+
+    fn send(s: &mut App, tx: &mut Play<App>) {
+        let sent = s.inbox_for(&sid(s)).map_or(0, |i| i.items.len());
+        *s.composer = rune::TextEdit::new(WORDS[sent % WORDS.len()]);
+        s.send(tx);
+    }
+
+    fn stop(s: &mut App, tx: &mut Play<App>) {
+        emit(s, "session.execution.interrupted", json!({ "reason": "user" }), tx);
+    }
+
+    fn deliver(s: &mut App, tx: &mut Play<App>) {
+        let Some(id) = s.inbox_for(&sid(s)).and_then(|i| i.steering().next()).map(|i| i.id.clone()) else { return };
+        emit(s, "session.inbox.delivered", json!({ "inboxID": id }), tx);
+    }
+
+    rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
+        crate::stories::Story::session("Timeline/Sends behind waiting steers", KEYS),
+    ]);
+}
+
+/// The last file is a cancellation, not a delivery. Add a second file to
+/// compare the row leaving by itself with the whole tray folding away.
+mod dismiss {
+    use super::*;
+
+    fn open(s: &mut App, tx: &mut Play<App>) {
+        s.finish_stream();
+        let session = sid(s);
+        s.running.insert(session);
+        s.settings.smooth_timeline = Some(true);
+        s.settings.follow_up = crate::settings::FollowUp::Queue;
+        s.composer.focused = false;
+        tx.after(0.35, file);
+    }
+
+    fn file(s: &mut App, tx: &mut Play<App>) {
+        if !s.composer.text.is_empty() || !s.composer_ext.attach.files.is_empty() { return; }
+        s.composer_ext.attach.files.push(Attachment {
+            name: "backoff.csv".into(), mime: "text/csv".into(),
+            bytes: Arc::from(b"attempt,ms\n1,100\n2,200\n".as_slice()), media: None,
+        });
+        tx.animated();
+        tx.after(0.46, |s, tx| {
+            if s.composer.text.is_empty() && s.composer_ext.attach.files.iter().any(|f| f.name == "backoff.csv") {
+                s.send(tx);
+                s.composer.focused = false;
+            }
+        });
+    }
+
+    fn cancel(s: &mut App, tx: &mut Play<App>) {
+        if let Some(k) = s.composer_ext.attach.files.iter().position(|f| f.name == "backoff.csv") {
+            s.composer_ext.attach.files.remove(k);
+            tx.animated();
+            return;
+        }
+        let session = sid(s);
+        let newest = s.inbox_for(&session).and_then(|i| i.queued().last()).map(|row| row.id.clone());
+        if let Some(id) = newest { s.withdraw(&session, &id, tx); }
+    }
+
+    rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
+        crate::stories::Story::session("Timeline/Cancel queued file", &[
+            replay(open),
+            Trigger::key('f', "Queue a file", file),
+            Trigger::key('x', "Cancel newest", cancel),
+        ]),
+    ]);
+}

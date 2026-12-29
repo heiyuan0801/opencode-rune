@@ -355,10 +355,10 @@ fn friendly_error(raw: &str) -> String {
 
 // Credentials and a usable inventory have separate outcomes. Older plugins returned
 // only status, so never infer a count or a successful group sync from an empty response.
-fn refresh_weilai(srv: &Server, dir: Option<&str>, prefix: &str) -> Result<Catalog, String> {
+async fn refresh_weilai(srv: &Server, dir: Option<&str>, prefix: &str) -> Result<Catalog, String> {
     let path = format!("/api/rpc/rune.weilai-chat/refresh{}", location_query(dir));
     // The plugin has a 35s budget for paginated accounts and group catalogs.
-    let reply = match srv.write_with_timeout("POST", &path, Some(json!({ "input": {} })), Duration::from_secs(45)) {
+    let reply = match srv.write_with_timeout("POST", &path, Some(json!({ "input": {} })), Duration::from_secs(45)).await {
         Ok(reply) => reply,
         Err(err) => {
             let detail = err.to_string().to_ascii_lowercase();
@@ -379,41 +379,41 @@ fn refresh_weilai(srv: &Server, dir: Option<&str>, prefix: &str) -> Result<Catal
     }
 }
 
-fn run_password_login(srv: &Server, dir: Option<&str>, email: &str, password: &str, totp: &str) -> Result<Catalog, String> {
+async fn run_password_login(srv: &Server, dir: Option<&str>, email: &str, password: &str, totp: &str) -> Result<Catalog, String> {
     let answer = json!({ "email": email, "password": password, "totp": totp });
-    let auth = srv.oauth_connect(PROVIDER_ID, dir, ACCOUNT_METHOD, Some(&answer)).map_err(|e| friendly_error(&e))?;
+    let auth = srv.oauth_connect(PROVIDER_ID, dir, ACCOUNT_METHOD, Some(&answer)).await.map_err(|e| friendly_error(&e))?;
     // Only a completed attempt means the credential was saved. Follow the
     // terminal status like packages/app/src/providers/connect/controller.ts.
     for _ in 0..50 {
-        match srv.oauth_status(PROVIDER_ID, &auth.attempt, dir) {
-            Ok(AttemptStatus::Complete) => return refresh_weilai(srv, dir, "账号已登录，"),
+        match srv.oauth_status(PROVIDER_ID, &auth.attempt, dir).await {
+            Ok(AttemptStatus::Complete) => return refresh_weilai(srv, dir, "账号已登录，").await,
             Ok(AttemptStatus::Failed(msg)) => return Err(friendly_error(&msg)),
             Ok(AttemptStatus::Expired) => return Err("登录已过期，请重试".into()),
-            Ok(AttemptStatus::Pending(_)) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(AttemptStatus::Pending(_)) => opencode_kit::async_task::sleep_async(Duration::from_millis(100)).await,
             Err(e) => {
-                drop(srv.oauth_cancel(PROVIDER_ID, &auth.attempt, dir));
+                drop(srv.oauth_cancel(PROVIDER_ID, &auth.attempt, dir).await);
                 return Err(friendly_error(&e));
             }
         }
     }
-    drop(srv.oauth_cancel(PROVIDER_ID, &auth.attempt, dir));
+    drop(srv.oauth_cancel(PROVIDER_ID, &auth.attempt, dir).await);
     Err("等待登录确认超时，请重试".into())
 }
 
-fn run_api_key_login(srv: &Server, dir: Option<&str>, key: &str) -> Result<Catalog, String> {
-    srv.connect_key(PROVIDER_ID, dir, key, None).map_err(|e| friendly_error(&e))?;
-    refresh_weilai(srv, dir, "API Key 已保存，")
+async fn run_api_key_login(srv: &Server, dir: Option<&str>, key: &str) -> Result<Catalog, String> {
+    srv.connect_key(PROVIDER_ID, dir, key, None).await.map_err(|e| friendly_error(&e))?;
+    refresh_weilai(srv, dir, "API Key 已保存，").await
 }
 
-fn run_refresh(srv: &Server, dir: Option<&str>) -> Result<Catalog, String> {
-    refresh_weilai(srv, dir, "")
+async fn run_refresh(srv: &Server, dir: Option<&str>) -> Result<Catalog, String> {
+    refresh_weilai(srv, dir, "").await
 }
 
-fn run_sign_out(srv: &Server, dir: Option<&str>, credential_id: &str) -> Result<(), String> {
-    srv.credential_remove(credential_id).map_err(|e| friendly_error(&e))?;
+async fn run_sign_out(srv: &Server, dir: Option<&str>, credential_id: &str) -> Result<(), String> {
+    srv.credential_remove(credential_id).await.map_err(|e| friendly_error(&e))?;
     // Invalidate the plugin catalog after removal. Losing the last credential can
     // itself yield needs_auth, which must not turn a completed sign-out into a failure.
-    drop(refresh_weilai(srv, dir, ""));
+    drop(refresh_weilai(srv, dir, "").await);
     Ok(())
 }
 
@@ -458,29 +458,29 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
             }
             Effect::RunPassword { session, email, password, totp } => {
                 let dir = active_dir(s);
-                s.job(move |srv| {
-                    let result = run_password_login(srv, dir.as_deref(), &email, &password, &totp);
+                s.job_async(move |srv| async move {
+                    let result = run_password_login(&srv, dir.as_deref(), &email, &password, &totp).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::LoginFinished { session, result }, tx)) as Apply
                 });
             }
             Effect::RunApiKey { session, key } => {
                 let dir = active_dir(s);
-                s.job(move |srv| {
-                    let result = run_api_key_login(srv, dir.as_deref(), &key);
+                s.job_async(move |srv| async move {
+                    let result = run_api_key_login(&srv, dir.as_deref(), &key).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::LoginFinished { session, result }, tx)) as Apply
                 });
             }
             Effect::RunRefresh { session } => {
                 let dir = active_dir(s);
-                s.job(move |srv| {
-                    let result = run_refresh(srv, dir.as_deref());
+                s.job_async(move |srv| async move {
+                    let result = run_refresh(&srv, dir.as_deref()).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::RefreshFinished { session, result }, tx)) as Apply
                 });
             }
             Effect::RunSignOut { session, credential_id } => {
                 let dir = active_dir(s);
-                s.job(move |srv| {
-                    let result = run_sign_out(srv, dir.as_deref(), &credential_id);
+                s.job_async(move |srv| async move {
+                    let result = run_sign_out(&srv, dir.as_deref(), &credential_id).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::SignOutFinished { session, result }, tx)) as Apply
                 });
             }

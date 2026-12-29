@@ -268,9 +268,9 @@ pub(super) fn send(s: &mut App, permission: Permission, tx: &mut Tx) {
     st.bump();
     tx.scroll_to_bottom_instant("image-gen-stage-scroll");
     tx.instant();
-    s.job(move |srv| {
+    s.job_async(move |srv| async move {
         let path = rpc_path(GENERATE_PATH, dir.as_deref());
-        let reply = (|| {
+        let reply = async {
             #[cfg(not(target_arch = "wasm32"))]
             if let Reference::Local(file) = reference {
                 if modern {
@@ -300,10 +300,10 @@ pub(super) fn send(s: &mut App, permission: Permission, tx: &mut Tx) {
                     });
                 }
             }
-            srv.write_with_timeout("POST", &path, Some(json!({ "input": input })), TIMEOUT)
+            srv.write_with_timeout("POST", &path, Some(json!({ "input": input })), TIMEOUT).await
                 .map(|v| parse_generate_reply(&v))
                 .map_err(|e| friendly_error(&e.to_string()))
-        })();
+        }.await;
         finish(server, id, reply)
     });
 }
@@ -359,12 +359,12 @@ pub(super) fn import(s: &mut App, tx: &mut Tx) {
     step(st, Event::Import { id, turn: turn.clone() });
     st.bump();
     tx.instant();
-    s.job(move |srv| {
+    s.job_async(move |srv| async move {
         let path = rpc_path("/api/rpc/rune.weilai-chat/importImage", dir.as_deref());
         let result = match local_reference(&file) {
             Ok(bytes) if srv.is_local() => {
                 let body = json!({ "input": { "turnID": turn, "threadID": thread, "label": label, "referenceBase64": bytes } });
-                srv.write_with_timeout("POST", &path, Some(body), Duration::from_secs(40))
+                srv.write_with_timeout("POST", &path, Some(body), Duration::from_secs(40)).await
                     .map(|r| parse_generate_reply(&r))
                     .map_err(|e| friendly_error(&e.to_string()))
             }
@@ -392,9 +392,9 @@ pub(super) fn cancel(s: &mut App, tx: &mut Tx) {
     let Effect::Cancel(turn) = step(st, Event::Cancel) else { return };
     st.bump();
     tx.instant();
-    s.job(move |srv| {
+    s.job_async(move |srv| async move {
         let path = rpc_path(CANCEL_PATH, dir.as_deref());
-        let result = srv.write_with_timeout("POST", &path, Some(json!({ "input": { "turnID": turn } })), Duration::from_secs(10));
+        let result = srv.write_with_timeout("POST", &path, Some(json!({ "input": { "turnID": turn } })), Duration::from_secs(10)).await;
         Box::new(move |s: &mut App, tx: &mut Tx| {
             if !super::source::owns(s, &server) {
                 return;

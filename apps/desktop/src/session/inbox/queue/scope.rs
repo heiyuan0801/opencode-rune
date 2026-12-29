@@ -18,33 +18,6 @@ pub(super) fn mark(s: &mut App, session: &str, shown: bool) {
     }
 }
 
-/// show_draft runs after checkout. Park the visible editor against the
-/// server that loaded it, even if the next page belongs to another server.
-pub(super) fn park_editor(s: &mut App, session: &str) {
-    let Some((key, id)) = s.kernel.slots.untracked(&EDITOR) else { return };
-    if id != session { return; }
-    let key = key.clone();
-    runtime::with_server_no_snap(s, &key, |s| super::park_edit(s, session));
-}
-
-/// When only the server changed, show_draft sees equal session IDs and skips
-/// its normal park/resume. Do not let the old editor become a new prompt.
-pub(super) fn check_editor(s: &mut App) -> bool {
-    let Some((key, id)) = s.kernel.slots.untracked(&EDITOR) else { return false };
-    if runtime::active(s) == key || !visible(s) || s.active_session_id() != Some(id.as_str()) || !s.composer_holds(id) {
-        return false;
-    }
-    let (key, id) = (key.clone(), id.clone());
-    let detached = runtime::with_server_no_snap(s, &key, |s| {
-        let draft = super::edit::detach_editor(s, &id)?;
-        Some((origin(s, &id), draft))
-    });
-    let Some(Some((origin, draft))) = detached else { return false };
-    recover(s, origin, draft);
-    super::resume_edit(s, &id);
-    true
-}
-
 pub(super) fn recover_removed(s: &mut App, key: &ServerKey, session: &str, edit: &machine::Edit) {
     let shown = s.kernel.slots.untracked(&EDITOR).as_ref().is_some_and(|(server, id)| server == key && id == session);
     let directory = s.tabs.iter().find(|t| t.is(key, session)).map(|t| t.directory.clone()).unwrap_or_default();
@@ -52,7 +25,7 @@ pub(super) fn recover_removed(s: &mut App, key: &ServerKey, session: &str, edit:
         *s.kernel.slots.get_mut(&EDITOR) = None;
     }
     let holds = shown && s.composer_holds(session);
-    let draft = super::edit::removed_editor_draft(s, edit, holds);
+    let draft = opencode_feature_inbox::queue::edit::removed_editor_draft(s, edit, holds);
     recover(s, QueueOrigin { server: key.clone(), directory }, draft);
 }
 
@@ -70,12 +43,6 @@ pub(super) fn visible(s: &App) -> bool {
         Route::Session { server, .. } => server == active,
         _ => runtime::desired(s) == *active,
     }
-}
-
-/// Parked composer drafts still use a bare session ID. Never address one
-/// through that key while a different server might own the displayed draft.
-pub(super) fn needs_tab(s: &App, session: &str) -> bool {
-    !visible(s) || s.tabs.iter().any(|t| t.id == session && t.server != *runtime::active(s))
 }
 
 /// Make a real, persistent draft tab without focusing it. This leaves both the

@@ -1,7 +1,7 @@
 //! The `side` and `side.rest` rows: which sessions' panel state is hot, the bounded cold set, and
 //! the sync of both rows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::cmp::Reverse;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -43,12 +43,12 @@ pub trait RestoreSideHost: RestoreHost {
     fn as_restore_host(&self) -> &dyn RestoreHost;
     fn as_restore_host_mut(&mut self) -> &mut dyn RestoreHost;
 
-    /// Persists the hot `"side"` row for session keys matching `is_hot`.
+    /// Persists the hot `"side"` row for the sorted, deduplicated session keys in `hot_ids`.
     /// When `sync == false`, stamps `&SideState` directly (0 allocations when unchanged) and
     /// serializes a cloned `SideSnapshot` off the UI thread when dirty.
     /// When `sync == true`, serializes and writes synchronously for close/quit durability.
     /// Returns `true` when a write was dispatched or committed.
-    fn persist_hot_side(&mut self, is_hot: &dyn Fn(&str) -> bool, sync: bool) -> bool;
+    fn persist_hot_side(&mut self, hot_ids: &[&str], sync: bool) -> bool;
 
     /// Persists the bounded cold `"side.rest"` row (`<= SIDE_REST_MAX_SESSIONS`) for keys
     /// matching `is_rest`. Returns `(verified_stamp, wrote)`.
@@ -103,9 +103,6 @@ fn bound_side_rest(host: &dyn RestoreHost, mut value: Value) -> Value {
             closed_draft_at.entry(id.to_owned()).and_modify(|cur| *cur = (*cur).max(at)).or_insert(at);
         }
     }
-    let pinned: HashSet<String> = host.sidebar_recent_json()["pins"].as_array().into_iter().flatten()
-        .filter_map(|p| p.as_str()?.split_once('\0').and_then(|(_, id)| (!id.is_empty()).then(|| id.to_owned())))
-        .collect();
     let routed_child = host.routed_child().map(|(_, sid)| sid);
     let r = host.restore();
     // Every map key is unique, so the rank tuple forms a strict total order and the selected
@@ -123,7 +120,7 @@ fn bound_side_rest(host: &dyn RestoreHost, mut value: Value) -> Value {
                 (0u8, 0usize)
             } else if let Some(&rank) = closed_rank.get(key) { (1, rank) }
             else if draft_at.is_some() { (2, 0) }
-            else if pinned.contains(key) || host.has_transcript(key) { (3, 0) }
+            else if host.session_pinned(key) || host.has_transcript(key) { (3, 0) }
             else { (4, 0) };
             let recency = [host.session_updated(key), entry_closed_ms(entry), draft_at].into_iter().flatten().max();
             (tier, Reverse(recency), key, idx)
@@ -257,11 +254,11 @@ pub(super) fn sync_side_restore_native(
     let hash = hash_hot_ids(&ids);
     let hot_changed = host.restore().hot_side_hash.get() != Some(hash);
     if force_side || side_or_hydration || hot_changed || rest_dirty {
-        let is_hot = |k: &str| ids.binary_search(&k).is_ok();
-        if host.persist_hot_side(&is_hot, now) {
+        if host.persist_hot_side(&ids, now) {
             host.restore().written.borrow_mut().keys.remove("side");
         }
         if v.hydrated {
+            let is_hot = |k: &str| ids.binary_search(&k).is_ok();
             let is_rest = |k: &str| !is_hot(k);
             let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
             let snap = host.take_side_resize_only(&is_hot);
@@ -300,4 +297,54 @@ pub(super) fn sync_side_restore_native(
         host.restore().hot_side_hash.set(Some(hash));
     }
     host.restore().side_deferred.set(false);
+}
+
+/// Syncs hot (`browser.tabs`) and, once hydrated, cold (`browser.tabs.rest`) browser tabs plus
+/// lazy favicons (`browser.tabs.icons`), skipping JSON serialization whenever structural content
+/// stamps match. Never writes cold rows before hydration completes.
+pub(super) fn sync_browser_tabs_restore(
+    host: &mut dyn RestoreHost,
+    prev: Option<RestoreVersions>,
+    v: RestoreVersions,
+    now: bool,
+) {
+    let inputs_changed = prev.is_none_or(|p| {
+        p.browser != v.browser
+            || p.side != v.side
+            || p.tabs != v.tabs
+            || p.route != v.route
+            || p.hydrated != v.hydrated
+    });
+    if !now && !inputs_changed {
+        return;
+    }
+    let (tabs, route) = (host.tabs(), host.route());
+    let ids = hot_side_ids(&tabs, &route);
+    let is_hot = |k: &str| ids.binary_search(&k).is_ok();
+    let hot_stamp = host.browser_tabs_stamp_where(&is_hot);
+    if now || hot_stamp.is_none() || host.restore().browser_hot_stamp.get() != hot_stamp {
+        let val = host.browser_tabs_json_where(&is_hot);
+        save_window_if_changed(host, "browser.tabs", val);
+        host.restore().browser_hot_stamp.set(hot_stamp);
+    }
+    if v.hydrated {
+        let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
+        let is_rest = |k: &str| !is_hot(k);
+        let rest_stamp = host.browser_tabs_stamp_where(&is_rest);
+        if now || newly_hydrated || rest_stamp.is_none() || host.restore().browser_rest_stamp.get() != rest_stamp {
+            let val = host.browser_tabs_json_where(&is_rest);
+            save_window_if_changed(host, "browser.tabs.rest", val);
+            host.restore().browser_rest_stamp.set(rest_stamp);
+        }
+        let icons_stamp = host.browser_tabs_icons_stamp();
+        if now || newly_hydrated || icons_stamp.is_none() || host.restore().browser_icons_stamp.get() != icons_stamp {
+            let val = host.browser_tabs_icons_json();
+            save_window_if_changed(host, "browser.tabs.icons", val);
+            host.restore().browser_icons_stamp.set(icons_stamp);
+        }
+    } else {
+        let r = host.restore();
+        r.browser_rest_stamp.set(None);
+        r.browser_icons_stamp.set(None);
+    }
 }

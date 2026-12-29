@@ -1,6 +1,6 @@
 //! Right-click menus on sessions and renaming them in place, as Desktop has them (`tab-nav.tsx`,
-//! `home/sessions/view.tsx`, `message-timeline.tsx`). The menus are native on macOS and drawn
-//! elsewhere (`opencode_ui::popup`); the actions go through the same calls Desktop's do
+//! `home/sessions/view.tsx`, `message-timeline.tsx`). The desktop host draws the menus
+//! with `opencode_ui::popup`. Actions go through the same calls Desktop's do
 //! (`PATCH /api/session/:id` with `{ title }`, `DELETE`, the Export JSON).
 //!
 //! | Where | Items |
@@ -17,11 +17,13 @@
 
 #![forbid(unsafe_code)]
 
+mod bytes;
 pub mod copy;
 pub mod delete;
 pub mod export;
 pub mod generate_title;
 pub mod host;
+mod markdown;
 pub mod preferences;
 pub mod rename;
 pub mod rename_dialog;
@@ -34,27 +36,9 @@ use opencode_kit::wire_error::WireError;
 use opencode_ui::keymap::{BROWSER_RELOAD_PAGE, Bind};
 use opencode_ui::popup::{self, Menu};
 use rune::machine::Seq;
-use rune::{El, Icon, Key, KeyEvent, PointerPress, PopupAnchor, TextEdit, Tx};
-use rune_theme_opencode::icons as ic;
+use rune::{El, Key, KeyEvent, PointerPress, PopupAnchor, TextEdit, Tx};
 
-/// Clean tilted thumbtack glyph matching the sidebar context menu's Pin row.
-pub const PIN_ICON: Icon = Icon {
-    name: "session-menu-pin",
-    view: 16.0,
-    body: r#"<path d="M9.6 2.4L13.6 6.4L12.5 7.5L11.2 6.8L8.5 9.5L9.1 11.4L8.1 12.4L5.6 9.9L2.5 13.5L6.1 10.4L3.6 7.9L4.6 6.9L6.5 7.5L9.2 4.8L8.5 3.5L9.6 2.4Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/>"#,
-};
-
-/// Pointer-compared wrapper around a static [`Icon`] so [`Line`] keeps `PartialEq`.
-#[derive(Clone, Copy, Debug)]
-pub struct MenuIcon(pub &'static Icon);
-
-impl PartialEq for MenuIcon {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
-    }
-}
-
-pub use delete::{ask_delete, ask_delete_on, cancel_delete, delete_session, poll_delete, send_delete, undelete};
+pub use delete::{ask_delete, ask_delete_on, cancel_delete, delete_session, poll_delete, send_delete, send_deletes, undelete};
 pub use export::{export_session_on, exporting};
 pub use host::{HostAction, HostDeliverer, MenuPick, Offered, SaveFileDone, SessionMarks, SessionMenuHost, TabSummary};
 pub use rename::{begin_rename, finish_rename, poll_rename, rename_session};
@@ -159,6 +143,16 @@ impl Menus {
         self.generating.has(server, session)
     }
 
+    /// Whether any in-flight delete on `server` references a session in `gone`.
+    pub fn has_sent_delete(&self, server: &ServerKey, gone: &[String]) -> bool {
+        self.sent.has_match(server, gone)
+    }
+
+    /// Drops matching `(server, gone)` sessions from in-flight deletes.
+    pub fn prune_sent_deletes(&mut self, server: &ServerKey, gone: &[String]) {
+        self.sent.prune(server, gone);
+    }
+
     /// Whether `t`'s title is being edited.
     pub fn renames(&self, t: &Target) -> bool {
         matches!(&self.rename, rename::Edit::Arming { target, .. } | rename::Edit::Editing { target, .. } if target == t)
@@ -214,107 +208,8 @@ pub enum Line {
     Sep,
     /// Host-provided item row (`pin_menu_extra` / `tab_menu_extra`).
     Extra(popup::Item),
-    /// Host-provided submenu row (`Add to group`).
-    Sub { id: String, title: String, menu: Menu },
-    /// Submenu row with a leading icon.
-    SubIcon { id: String, title: String, glyph: MenuIcon, menu: Menu },
-}
-
-fn action_item(id: &'static str, title: impl Into<String>, glyph: &'static Icon, note: Option<&str>, enabled: bool) -> Line {
-    let mut it = popup::Item::new(id, title).icon(glyph).enabled(enabled);
-    if let Some(n) = note {
-        it = it.note(n);
-    }
-    Line::Extra(it)
-}
-
-fn fork_submenu(enabled: bool) -> Line {
-    let sub = Menu::new("创建聊天分支")
-        .min_width(184.0)
-        .item(popup::Item::new("fork-latest", "从当前对话创建分支").icon(&ic::BRANCH_OUT).enabled(enabled))
-        .item(popup::Item::new("fork-pick", "选择消息节点创建分支…").icon(&ic::FORK).enabled(enabled));
-    Line::SubIcon {
-        id: "fork-menu".into(),
-        title: "创建聊天分支".into(),
-        glyph: MenuIcon(&ic::BRANCH_OUT),
-        menu: sub,
-    }
-}
-
-fn sidebar_session_lines(
-    host: &dyn SessionMenuHost,
-    t: &Target,
-    uid: Option<&str>,
-    known: bool,
-    subagent: bool,
-    regenerating: bool,
-    read_is_unread: Option<bool>,
-) -> Vec<Line> {
-    let pinned = host.is_session_pinned(&t.server, &t.id);
-    let archived = host.is_session_archived(&t.server, &t.id);
-    let unread_mark = read_is_unread.unwrap_or(false);
-    let mut out = vec![
-        action_item("rename", opencode_i18n::t!("common.rename"), &ic::PENCIL_LINE, Some("R"), known && !regenerating),
-        action_item(
-            "pin-toggle",
-            if pinned { opencode_i18n::t!("sidebar.recent.unpin") } else { opencode_i18n::t!("sidebar.recent.pin") },
-            &PIN_ICON,
-            Some("P"),
-            known,
-        ),
-        action_item(
-            if unread_mark { "read" } else { "unread" },
-            if unread_mark { opencode_i18n::t!("session.markRead") } else { opencode_i18n::t!("session.markUnread") },
-            &ic::OUTLINE_EYE,
-            Some("U"),
-            known,
-        ),
-        #[cfg(not(target_arch = "wasm32"))]
-        action_item("open-new-window", "在新窗口中打开", &ic::SQUARE_ARROW_TOP_RIGHT, Some("W"), known),
-    ];
-    if let Some(proj_menu) = host.project_menu(&t.server, &t.id) {
-        out.push(Line::SubIcon {
-            id: "project-menu".into(),
-            title: "项目".into(),
-            glyph: MenuIcon(&ic::FOLDER_ADD_LEFT),
-            menu: proj_menu,
-        });
-    }
-    if let Some(sec_menu) = host.section_menu(&t.server, &t.id, uid) {
-        out.push(Line::SubIcon {
-            id: "section-menu".into(),
-            title: "分区".into(),
-            glyph: MenuIcon(&ic::BULLET_LIST),
-            menu: sec_menu,
-        });
-    }
-    out.push(Line::Sep);
-    out.push(fork_submenu(known && !subagent));
-    out.push(Line::Sep);
-    out.push(action_item("share", "分享", &ic::OUTLINE_SHARE, None, known));
-    if let Some(copy_menu) = copy::menu(host, &t.server, &t.id, true) {
-        out.push(Line::SubIcon {
-            id: "copy-menu".into(),
-            title: opencode_i18n::t!("session.copy").into(),
-            glyph: MenuIcon(&ic::OUTLINE_COPY),
-            menu: copy_menu,
-        });
-    }
-    out.push(Line::Sep);
-    out.push(action_item(
-        if archived { "unarchive" } else { "archive" },
-        if archived { "取消归档" } else { opencode_i18n::t!("common.archive") },
-        &ic::ARCHIVE,
-        Some("A"),
-        known,
-    ));
-    out.push(Line::Extra(
-        popup::Item::new("delete", "永久删除")
-            .icon(&ic::OUTLINE_TRASH)
-            .danger(true)
-            .enabled(known),
-    ));
-    out
+    /// Host-provided submenu row (`Add to group`, `Copy`, `Export`).
+    Sub { id: String, title: String, enabled: bool, menu: Menu },
 }
 
 fn item(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
@@ -330,6 +225,16 @@ fn mute_line(server: &ServerKey, id: &str) -> Line {
     )
 }
 
+/// Mute or Unmute session audio, once one of the session's browser pages made sound.
+fn audio_line(host: &dyn SessionMenuHost, server: &ServerKey, id: &str) -> Option<Line> {
+    let muted = host.browser_audio(server, id)?;
+    Some(item(
+        "audio-toggle",
+        if muted { opencode_i18n::t!("rune.browser.audio.unmuteSession") } else { opencode_i18n::t!("rune.browser.audio.muteSession") },
+        true,
+    ))
+}
+
 /// A word with Desktop's trailing ellipsis for an item that asks first ("Delete…").
 fn asks(word: &str) -> String {
     format!("{word}\u{2026}")
@@ -343,10 +248,94 @@ fn closable(host: &dyn SessionMenuHost, t: &Target) -> Vec<TabSummary> {
     if shown.iter().any(|x| t.matches_tab(x)) { shown } else { host.tabs() }
 }
 
+/// Plugin `session.row` items for `session_id`, ready to insert into a popup menu.
+/// Call while checked out on the target session's server.
+pub fn plugin_items(host: &dyn SessionMenuHost, session_id: &str) -> Vec<popup::Item> {
+    if session_id.is_empty() {
+        return Vec::new();
+    }
+    host.session_row_menu_items(session_id)
+        .into_iter()
+        .map(|(k, title, enabled, glyph)| {
+            let mut it = popup::Item::new(format!("plugin:{k}"), title).enabled(enabled);
+            if let Some(g) = glyph {
+                it = it.icon(g);
+            }
+            it
+        })
+        .collect()
+}
+
+/// Leading separator and [`plugin_items`] as [`Line::Extra`] rows, or empty when none exist.
+/// Call while checked out on the target session's server.
+pub fn plugin_lines(host: &dyn SessionMenuHost, session_id: &str) -> Vec<Line> {
+    let items = plugin_items(host, session_id);
+    if items.is_empty() {
+        Vec::new()
+    } else {
+        std::iter::once(Line::Sep).chain(items.into_iter().map(Line::Extra)).collect()
+    }
+}
+
+/// Mark read / Mark unread row for `t`, without evaluating plugin menu predicates.
+pub fn read_toggle_line(host: &dyn SessionMenuHost, t: &Target) -> Option<Line> {
+    if host.menus().unread_generation == 0 || t.spot == Spot::Header {
+        return None;
+    }
+    let here = t.server == host.active_server();
+    let known = here.then(|| host.session(&t.id)).flatten();
+    if t.spot == Spot::Row && known.is_none() {
+        return None;
+    }
+    let read = if let Some(info) = known {
+        let root = host.root_of(&info.id);
+        let marks = host.session_marks(root);
+        (!marks.busy && !marks.attention && (marks.unread || info.idle.is_some())).then_some(marks.unread)
+    } else {
+        host.checkout_read_menu(&t.server, &t.id)
+    }?;
+    Some(if read {
+        item("read", opencode_i18n::t!("session.markRead"), true)
+    } else {
+        item("unread", opencode_i18n::t!("session.markUnread"), true)
+    })
+}
+
+fn shows_plugins(host: &dyn SessionMenuHost, t: &Target) -> bool {
+    if t.id.is_empty() {
+        return false;
+    }
+    match t.spot {
+        Spot::Tab => !t.tab(host).is_some_and(|x| x.is_draft),
+        Spot::Row => t.server == host.active_server() && host.session(&t.id).is_some(),
+        Spot::Header => t.server == host.active_server() && host.session(&t.id).is_some_and(|i| i.parent.is_none()),
+    }
+}
+
 /// The menu for `t`, as Desktop lists it. A tab's Rename and Delete wait for its session to
 /// load, and its Close other tabs and Close tabs to the right for tabs to close; a subagent's
-/// header has no menu.
+/// header has no menu. Interactive menus should call [`open_lines`] so plugin predicates run
+/// under `t.server` when `t` targets a parked server.
 pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
+    lines_inner(host, t, (t.server != host.active_server()).then(Vec::new))
+}
+
+/// [`lines`] for opening an interactive menu, evaluating plugin `session.row` items once while
+/// checked out on `t.server` so plugin lookups (such as `Sessions.Get`) target that server.
+pub fn open_lines(host: &mut dyn SessionMenuHost, t: &Target) -> Vec<Line> {
+    let plugins = if shows_plugins(host, t) {
+        on_server(host, &t.server, |h| {
+            let mut lines = if t.spot != Spot::Header { h.session_menu_extra(t) } else { Vec::new() };
+            lines.extend(plugin_lines(h, &t.id));
+            lines
+        }).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    lines_inner(host, t, Some(plugins))
+}
+
+fn lines_inner(host: &dyn SessionMenuHost, t: &Target, plugins: Option<Vec<Line>>) -> Vec<Line> {
     // The session is known once its own server has it: live on the server the window works
     // against, as of its last checkout on another (`props.session` from the tab's server).
     let tabs = if t.spot == Spot::Tab { host.tabs() } else { Vec::new() };
@@ -355,28 +344,16 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
     let known = here.then(|| host.session(&t.id)).flatten();
     let known_elsewhere = !here && host.checkout_known(&t.server, &t.id);
     let draft = tab.is_some_and(|x| x.is_draft);
-    let read_item = if host.menus().unread_generation == 0 || t.spot == Spot::Header {
-        None
-    } else if let Some(info) = known {
-        let root = host.root_of(&info.id);
-        let marks = host.session_marks(root);
-        (!marks.busy && !marks.attention && (marks.unread || info.idle.is_some())).then_some(marks.unread)
-    } else {
-        host.checkout_read_menu(&t.server, &t.id)
-    }
-    .map(|read| {
-        if read {
-            item("read", opencode_i18n::t!("session.markRead"), true)
-        } else {
-            item("unread", opencode_i18n::t!("session.markUnread"), true)
-        }
-    });
+    let session_extras = || {
+        let mut lines = host.session_menu_extra(t);
+        lines.extend(plugin_lines(host, &t.id));
+        lines
+    };
     match t.spot {
         Spot::Tab => {
             let uid = tab.map(|x| x.uid.as_str()).unwrap_or_default();
             let shown = closable(host, t);
             let at = shown.iter().position(|x| x.uid == uid);
-            let subagent = known.is_some_and(|i| i.parent.is_some());
             let known = known.is_some() || known_elsewhere;
             let close = [
                 item("close", opencode_i18n::t!("common.closeTab"), true),
@@ -400,41 +377,96 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
                 let sep = (!extra.is_empty()).then_some(Line::Sep);
                 return extra.into_iter().chain(sep).chain(close).collect();
             }
+            // `tab-nav.tsx:667-695` (opencode#66576, opencode#67748): Rename, Regenerate title, extras, Mark read/unread, Mute/Unmute, ---, Copy >, Export..., ---, Close..., ---, Delete...
             let regenerating = host.menus().generating(&t.server, &t.id);
-            let read_is_unread = read_item.as_ref().map(|l| matches!(l, Line::Item(i) if i.id == "read"));
-            sidebar_session_lines(host, t, Some(uid), known, subagent, regenerating, read_is_unread)
+            let copy_sub = copy::submenu(host, &t.server, &t.id);
+            [
+                item("rename", opencode_i18n::t!("common.rename"), known && !regenerating),
+            ]
+            .into_iter()
+            .chain(extra)
+            .chain(read_toggle_line(host, t))
+            .chain((!t.id.is_empty()).then(|| mute_line(&t.server, &t.id)))
+            .chain(audio_line(host, &t.server, &t.id))
+            .chain([Line::Sep])
+            .chain(copy_sub)
+            .chain([export::submenu(known && !exporting(host, &t.server, &t.id))])
+            .chain(plugins.unwrap_or_else(session_extras))
+            .chain([Line::Sep])
+            .chain(close)
+            .chain([Line::Sep, item("delete", asks(opencode_i18n::t!("common.delete")), known)])
+            .collect()
         }
         Spot::Row | Spot::Header if known.is_none_or(|i| i.parent.is_some() && t.spot == Spot::Header) => vec![],
         Spot::Header => {
             let regenerating = host.menus().generating(&t.server, &t.id);
-            let editing = host.menus().renaming().is_some();
             [
                 item("rename", opencode_i18n::t!("common.rename"), !regenerating),
-                item("regenerate-title", opencode_i18n::t!("common.regenerateTitle"), !editing && !regenerating),
-                item("export", asks(opencode_i18n::t!("common.export")), !exporting(host, &t.server, &t.id)),
-                Line::Sep,
-                item("delete", asks(opencode_i18n::t!("common.delete")), true),
             ]
             .into_iter()
+            .chain(host.pin_menu_extra(&t.server, &t.id))
+            .chain([export::submenu(!exporting(host, &t.server, &t.id))])
+            .chain(plugins.unwrap_or_else(|| plugin_lines(host, &t.id)))
+            .chain([Line::Sep, item("delete", asks(opencode_i18n::t!("common.delete")), true)])
             .collect()
         }
         Spot::Row => {
+            // `home/sessions/view.tsx:924-942`, `project-session-row.tsx:214-230` (opencode#66576, opencode#67748):
+            // Rename, Regenerate title, Mark read/unread, Mute/Unmute, ---, Copy >, Export..., ---, Delete...
             let regenerating = host.menus().generating(&t.server, &t.id);
-            let subagent = known.is_some_and(|i| i.parent.is_some());
-            let read_is_unread = read_item.as_ref().map(|l| matches!(l, Line::Item(i) if i.id == "read"));
-            sidebar_session_lines(host, t, None, true, subagent, regenerating, read_is_unread)
+            let copy_sub = copy::submenu(host, &t.server, &t.id);
+            [
+                item("rename", opencode_i18n::t!("common.rename"), !regenerating),
+            ]
+            .into_iter()
+            .chain(host.pin_menu_extra(&t.server, &t.id))
+            .chain(read_toggle_line(host, t))
+            .chain((!t.id.is_empty()).then(|| mute_line(&t.server, &t.id)))
+            .chain(audio_line(host, &t.server, &t.id))
+            .chain([Line::Sep])
+            .chain(copy_sub)
+            .chain([export::submenu(!exporting(host, &t.server, &t.id))])
+            .chain(plugins.unwrap_or_else(session_extras))
+            .chain([Line::Sep, item("delete", asks(opencode_i18n::t!("common.delete")), true)])
+            .collect()
         }
     }
 }
 
 /// `lines` as the menu that shows them.
 pub fn menu(lines: &[Line]) -> Menu {
-    lines.iter().fold(Menu::new(opencode_i18n::t!("command.category.session")).min_width(188.0).max_height(460.0), |m, l| match l {
-        Line::Item(i) => m.item(popup::Item::new(i.id, i.title.clone()).enabled(i.enabled).danger(i.danger)),
+    append(Menu::new(opencode_i18n::t!("command.category.session")).min_width(160.0), lines)
+}
+
+/// Appends session actions to the standalone Recent menu as well as tab menus.
+pub fn append(menu: Menu, lines: &[Line]) -> Menu {
+    use rune_theme_opencode::icons as ic;
+    lines.iter().fold(menu, |m, l| match l {
+        Line::Item(i) => {
+            let row = popup::Item::new(i.id, i.title.clone()).enabled(i.enabled).danger(i.danger);
+            m.item(match i.id {
+                "rename" => row.icon(&ic::PENCIL_LINE),
+                "read" | "unread" => row.icon(&ic::OUTLINE_EYE),
+                "delete" => row.icon(&ic::OUTLINE_TRASH).danger(true),
+                _ => row,
+            })
+        }
         Line::Sep => m.separator(),
         Line::Extra(i) => m.item(i.clone()),
-        Line::Sub { id, title, menu } => m.submenu(id.clone(), title.clone(), menu.clone()),
-        Line::SubIcon { id, title, glyph, menu } => m.submenu_icon(id.clone(), title.clone(), glyph.0, menu.clone()),
+        Line::Sub { id, title, enabled, menu } => {
+            let glyph = match id.as_str() {
+                "project-menu" => Some(&ic::FOLDER_ADD_LEFT),
+                "sec:add" => Some(&ic::BULLET_LIST),
+                "fork-menu" => Some(&ic::BRANCH_OUT),
+                "copy-menu" => Some(&ic::OUTLINE_COPY),
+                _ => None,
+            };
+            if *enabled && let Some(glyph) = glyph {
+                m.submenu_icon(id.clone(), title.clone(), glyph, menu.clone())
+            } else {
+                m.submenu_enabled(id.clone(), title.clone(), *enabled, menu.clone())
+            }
+        }
     })
 }
 
@@ -476,29 +508,9 @@ fn open_with(host: &mut dyn SessionMenuHost, t: Target, at: PopupAnchor, dialog:
         return;
     }
     hydrate(host);
-    let mut items = lines(host, &t);
+    let mut items = open_lines(host, &t);
     if !items.is_empty() {
         items.splice(0..0, lead);
-    }
-    let is_draft = t.tab(host).is_some_and(|x| x.is_draft);
-    let has_builtin_pin = matches!(t.spot, Spot::Tab | Spot::Row) && !is_draft;
-    if !items.is_empty() && !is_draft && !has_builtin_pin && (dialog || t.spot == Spot::Tab) {
-        if host.navigation_prototype() {
-            let mut lead = host.pin_menu_extra(&t.server, &t.id);
-            if !lead.is_empty() {
-                lead.push(Line::Sep);
-                items.splice(0..0, lead);
-            }
-        } else if host.project_navigation() {
-            let pinned = host.is_session_pinned(&t.server, &t.id);
-            items.splice(
-                0..0,
-                [
-                    item("pin-toggle", if pinned { opencode_i18n::t!("sidebar.recent.unpin") } else { opencode_i18n::t!("sidebar.recent.pin") }, true),
-                    Line::Sep,
-                ],
-            );
-        }
     }
     if items.is_empty() {
         return;
@@ -551,33 +563,38 @@ pub fn on_dialog<H: SessionMenuHost + 'static>(e: El, t: Target) -> El {
 
 /// Runs the menu item `id` on `t`.
 pub fn run(host: &mut dyn SessionMenuHost, t: &Target, id: &str, tx: &mut Tx) {
+    if let Some(item_key) = id.strip_prefix("plugin:") {
+        let _ = on_server(host, &t.server, |h| h.run_session_row_menu_item(item_key, &t.id, tx));
+        return;
+    }
     if copy::run(host, &t.server, &t.id, id, tx) {
         return;
     }
-    if host.run_pin_menu_extra(&t.server, &t.id, id, tx) {
+    if let Some(format) = export::format(id) {
+        export::export_session_as(host, &t.server, &t.id, format);
         return;
     }
-    if host.run_project_menu(&t.server, &t.id, id, tx) {
+    if id == "share" {
+        export::share_session(host, &t.server, &t.id);
         return;
     }
-    let tab_uid = t.tab(host).map(|tab| tab.uid);
-    if host.run_section_menu(&t.server, &t.id, tab_uid.as_deref(), id, tx) {
+    if host.run_session_menu_extra(t, id, tx) || host.run_pin_menu_extra(&t.server, &t.id, id, tx) {
         return;
     }
     if t.spot == Spot::Tab
-        && let Some(uid) = tab_uid.as_deref()
-        && host.run_tab_menu_extra(uid, id, tx)
+        && let Some(tab) = t.tab(host)
+        && host.run_tab_menu_extra(&tab.uid, id, tx)
     {
         return;
     }
     match id {
         "open" => host.open_session(&t.server, &t.id, tx),
         "open-background" => host.open_session_in_background(&t.server, &t.id),
-        "open-new-window" => host.open_session_in_new_window(&t.server, &t.id, tx),
-        "fork-latest" => host.fork_session_latest(&t.server, &t.id, tx),
-        "fork-pick" => host.fork_session_pick(&t.server, &t.id, tx),
-        "share" => host.share_session(&t.server, &t.id, tx),
-        "pin-toggle" => host.toggle_session_pin(&t.server, &t.id),
+        "audio-toggle" => {
+            if let Some(muted) = host.browser_audio(&t.server, &t.id) {
+                host.set_browser_muted(&t.server, &t.id, !muted);
+            }
+        }
         "mute-toggle" => preferences::update(host, preferences::Kind::Muted, &t.server, &t.id, !preferences::muted(&t.server, &t.id)),
         "rename" => begin_rename(host, t),
         "regenerate-title" => generate_title::regenerate(host, &t.server, &t.id),
@@ -608,8 +625,6 @@ pub fn run(host: &mut dyn SessionMenuHost, t: &Target, id: &str, tx: &mut Tx) {
                 host.close_tab(&g, tx);
             }
         }
-        "export" => export::export_session_on(host, &t.server, &t.id),
-        "archive" => host.archive_session(&t.server, &t.id, tx),
         "unarchive" => host.unarchive_session(&t.server, &t.id),
         "duplicate" => host.duplicate_session(&t.server, &t.id, tx),
         "read" | "unread" => {
@@ -622,7 +637,15 @@ pub fn run(host: &mut dyn SessionMenuHost, t: &Target, id: &str, tx: &mut Tx) {
                 }
             });
         }
-        "delete" => ask_delete_on(host, &t.server, &t.id),
+        "delete" => {
+            ask_delete_on(host, &t.server, &t.id);
+            if tx.system_screen_reader() && let Some(asked) = host.menus().asked() {
+                let title = opencode_i18n::t!("session.delete.title");
+                let confirm = opencode_i18n::t!("session.delete.confirm", name = asked.title.as_str());
+                let msg = if confirm.starts_with(title) { confirm } else { format!("{title}. {confirm}") };
+                tx.announce(msg, rune::LiveRegion::Assertive);
+            }
+        }
         _ => {}
     }
 }
@@ -737,6 +760,11 @@ pub fn key(host: &mut dyn SessionMenuHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     tx.instant();
     let server = host.active_server();
-    begin_rename(host, &Target::on(&server, &id, Spot::Header));
+    let target = Target::on(&server, &id, Spot::Header);
+    if host.is_narrow() {
+        rename_dialog::open(host, &target);
+    } else {
+        begin_rename(host, &target);
+    }
     true
 }

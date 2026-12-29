@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use opencode_kit::client::{PathAttachment, Prompt, Server, Write};
-use opencode_kit::model::{AttachedSecret, Attachment, Delivery, Inbox, InboxItem, Message, ModelRef, PromptComment, Transcript};
+use opencode_kit::model::{Attachment, Delivery, Inbox, InboxItem, Message, ModelRef, PromptComment, Transcript};
 use opencode_kit::wire_error::WireError;
 use opencode_runtime::ContextFile;
 use rune::TextEdit;
-use rune::task::Queue;
+use opencode_kit::async_task::{AsyncLatest, AsyncQueue};
 use opencode_ui::prompt_history::Entry;
 
 pub mod machine;
@@ -32,7 +32,7 @@ pub use outbox::{
 };
 pub use view::{footer, footer_version};
 
-use machine::{Effect, Event, Found, Verdict};
+use machine::{Effect, Event, Verdict};
 
 const KEEP: usize = 32;
 
@@ -59,6 +59,8 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
     fn transcripts(&self) -> &HashMap<String, Transcript>;
     /// Mutable session transcripts.
     fn transcripts_mut(&mut self) -> &mut HashMap<String, Transcript>;
+    /// Removes message `id` from `session`'s transcript, dropping an empty un-synced shell.
+    fn remove_transcript_echo(&mut self, session: &str, id: &str) { store::remove_transcript_echo(self, session, id); }
 
     /// Stable window identifier used to adopt legacy per-window outbox rows on open.
     fn window_id(&self) -> &str { "" }
@@ -79,10 +81,18 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
     fn allow_delivery(&mut self, id: &str, manual: bool) -> bool;
     /// Active live OpenCode server client, if connected to a live server.
     fn live_server(&self) -> Option<Server>;
+    /// Stable outbox storage key (`"sidecar"` for the managed local sidecar, else `server.base`).
+    fn outbox_server(&self) -> Option<String> { self.live_server().map(|s| s.base) }
+    /// Positively-owned legacy managed-sidecar URLs and whether `DEFAULT_SERVER` hashes may adopt.
+    fn outbox_sidecar_adopt(&self) -> (Vec<String>, bool) { (Vec::new(), false) }
+    /// Records the live managed sidecar URL for exact adoption after a future port change.
+    fn note_outbox_sidecar_url(&mut self, _url: &str) {}
+    /// Whether `session`'s resident transcript is still an un-synced cold boot preview.
+    fn is_transcript_cold(&self, _session: &str) -> bool { false }
     /// Whether the live server connection permits sending prompts (`allow_send`).
     fn live_allow_send(&self) -> bool { false }
     /// Live server write channel sender, if connected and writable.
-    fn live_writer(&self) -> Option<Queue<Write>> { None }
+    fn live_writer(&self) -> Option<AsyncQueue<Write>> { None }
     /// Queues a write directly on the host (used by local non-journaled retry).
     fn write(&mut self, write: Write) -> bool;
     /// Builds the write used to send `prompt` to `session`.
@@ -107,11 +117,6 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
     fn draft_context(&self) -> &[ContextFile] { &[] }
     fn add_draft_context(&mut self, _context: Vec<ContextFile>) {}
     fn draft_busy(&self) -> bool { false }
-    fn composer_secrets(&self) -> Vec<AttachedSecret> { Vec::new() }
-    /// The failed prompt can be edited without dropping or substituting a credential.
-    fn can_edit_secrets(&self, items: &[AttachedSecret]) -> bool {
-        self.composer_secrets() == items
-    }
     /// Composer quote comments currently staged.
     fn composer_quotes(&self) -> Vec<PromptComment> { Vec::new() }
     /// Whether any quote comments are currently staged in the composer.
@@ -124,8 +129,6 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
     fn add_composer_path(&mut self, path: PathAttachment);
     /// Appends a quote comment to the composer.
     fn push_composer_quote(&mut self, _: PromptComment) {}
-    /// Restores attached environment secrets into the composer after a failed send.
-    fn restore_composer_secrets(&mut self, _: Vec<opencode_kit::model::AttachedSecret>) {}
     /// Drops any pending local mention echo entries associated with message `id`.
     fn retain_echoes_without(&mut self, _: &str) {}
     /// Removes a rejected/restored prompt from recall history (`removeHistoryEntry`, `model.ts:306`).
@@ -139,13 +142,11 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
     fn on_send_result(&mut self, _id: &str, _result: SendResult) {}
     /// Whether `session` currently has a live run under way (`App::busy`).
     fn is_session_busy(&self, _session: &str) -> bool { false }
-    /// Whether `session`'s queue state machine currently has a rewrite/mutation in flight.
-    /// While true, [`pump_outbox`] waits before sending another prompt for `session` so new
-    /// admissions cannot race with an active `rewrite_queue`.
+    /// Whether `session`'s queue state machine has a rewrite/mutation in flight; while true,
+    /// [`pump_outbox`] waits so new admissions cannot race with an active `rewrite_queue`.
     fn is_queue_busy(&self, _session: &str) -> bool { false }
-    /// Notified when a queue-first prompt (`Alt+Enter`, `#63109`) is admitted to `session`'s
-    /// server inbox so it moves ahead of existing queued prompts (after any still-queued `after`
-    /// anchors). `force` is true when `session`'s inbox has not yet been synced from the server.
+    /// Notified when a queue-first prompt (`Alt+Enter`, `#63109`) is admitted after `after`
+    /// anchors; `force` is true when `session`'s inbox has not yet been synced from the server.
     fn on_admitted_first(&mut self, _session: &str, _id: &str, _after: Vec<String>, _force: bool) {}
 }
 
@@ -217,7 +218,7 @@ pub(crate) enum Retry {
 #[derive(Default)]
 struct ReceiptCheck {
     phase: Check,
-    receipts: rune::Latest<Vec<(String, Result<receipt::Receipt, WireError>)>>,
+    receipts: AsyncLatest<receipt::Batch>,
     /// Set to `true` only after `receipts` publishes a result and before waking the window, so
     /// in-flight receipt HTTP requests never cause parked servers to spin while awaiting a reply.
     ready: Arc<AtomicBool>,
@@ -235,8 +236,10 @@ pub enum OutboxReadiness {
 pub struct Log {
     pub(crate) store: store::Store,
     pub(crate) retry: Retry,
-    pub(crate) sent: Vec<Sent>,
+    sent: Vec<Sent>,
+    index: HashMap<String, usize>,
     checks: HashMap<String, ReceiptCheck>,
+    pub(crate) restores: Vec<Arc<crate::queue::restore::RestoreFence>>,
     pub(crate) listened_token: std::cell::Cell<Option<u64>>,
 }
 
@@ -260,9 +263,10 @@ impl Log {
     /// Non-mutating O(1) tri-state readiness probe for parked server halves (`inbox.sends` +
     /// `inbox.outbox`), scoped to this server's own mailbox and completed receipt checks.
     pub fn parked_readiness(&self, server_base: Option<&str>, now: f64) -> OutboxReadiness {
-        let base = server_base.or_else(|| self.store.server());
+        let base = self.store.server().or(server_base);
         if base.is_some_and(store::has_mail_for)
             || self.store.has_ready_read()
+            || self.restores.iter().any(|r| r.ready())
             || self.checks.values().any(|c| c.ready.load(Ordering::Acquire))
         {
             return OutboxReadiness::ReadyNow;
@@ -298,7 +302,8 @@ impl Log {
 
     /// True while `session` has any unresolved, failed, or recoverable outbox entry (excludes `Accepted`).
     pub fn has_unresolved_for_session(&self, session: &str) -> bool {
-        self.sent.iter().any(|s| s.session == session && s.phase != Phase::Accepted)
+        self.checks.contains_key(session)
+            || self.sent.iter().any(|s| s.session == session && s.phase != Phase::Accepted)
     }
 
     /// True while the outbox holds a live create write (`Start` or `Worktree`) for `session`.
@@ -320,6 +325,7 @@ impl Log {
                 self.sent.remove(i);
             }
         }
+        self.reindex();
     }
 
     pub fn state(&self, id: &str) -> Option<State> {
@@ -327,15 +333,15 @@ impl Log {
     }
 
     pub fn get(&self, id: &str) -> Option<&Sent> {
-        self.sent.iter().find(|s| s.id == id)
+        self.index.get(id).and_then(|&i| self.sent.get(i))
     }
 
     pub fn durable(&self, id: &str) -> Option<&Sent> {
-        self.sent.iter().find(|s| s.journaled && s.id == id && s.phase != Phase::Accepted)
+        self.get(id).filter(|s| s.journaled && s.phase != Phase::Accepted)
     }
 
     pub fn journaled(&self, id: &str) -> bool {
-        self.sent.iter().any(|s| s.id == id && s.journaled)
+        self.get(id).is_some_and(|s| s.journaled)
     }
 
     /// Each poll: a prompt sending longer than [`SLOW_SEND`] says so (`view::footer`); when the
@@ -390,8 +396,7 @@ impl Log {
 
     /// Takes prompt `id` out of the outbox, its row with it.
     pub fn take(&mut self, id: &str) -> Option<Sent> {
-        let at = self.sent.iter().position(|s| s.id == id)?;
-        let mut s = self.sent.remove(at);
+        let mut s = self.remove_entry(id)?;
         self.forget(&mut s);
         Some(s)
     }
@@ -490,7 +495,7 @@ impl Sent {
 /// Steps prompt `id`'s machine and carries out what it says.
 pub fn step_send(host: &mut dyn SendFailedHost, id: &str, event: Event) -> bool {
     let (before, after, effects) = {
-        let Some(s) = host.unsent_mut().sent.iter_mut().find(|s| s.id == id) else { return false };
+        let Some(s) = host.unsent_mut().get_mut(id) else { return false };
         let before = s.result();
         let effects = machine::step(s, event);
         let after = s.result();
@@ -542,12 +547,7 @@ fn send_effect(host: &mut dyn SendFailedHost, id: &str, effect: Effect) {
                 opencode_platform::telemetry::send_receipt(&session, id, "accepted", 0);
                 host.unsent_mut().retry = Retry::Ready;
             }
-            if late {
-                host.toast_say(
-                    "Message already sent".into(),
-                    "The server received it before your change.".into(),
-                );
-            }
+            if late { host.toast_say(opencode_i18n::t!("rune.sendFailed.alreadySent.title").into(), opencode_i18n::t!("rune.sendFailed.alreadySent.description").into()); }
         }
         Effect::Slow => {}
     }
@@ -560,7 +560,7 @@ pub fn send_failed(host: &mut dyn SendFailedHost, id: &str, error: &WireError) -
         if sent.phase == Phase::Accepted {
             return true;
         }
-        eprintln!("opencode-rune: prompt send failed: {error}");
+        opencode_kernel::diag_eprintln!("opencode-rune: prompt send failed: {error}");
         let why = if error.is_skill_load_error() {
             error.message().map(str::to_owned).unwrap_or_else(|| reason::words(error).to_owned())
         } else {
@@ -610,11 +610,14 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
     }
     let waker = host.waker().unwrap_or_else(|| Arc::new(|| {}));
     for (session, ask) in sessions {
-        let check = host.unsent_mut().checks.entry(session.clone()).or_default();
-        if let Check::Checking { again: queued } = &mut check.phase {
+        if let Some(check) = host.unsent_mut().checks.get_mut(&session)
+            && let Check::Checking { again: queued } = &mut check.phase
+        {
             *queued |= again;
             continue;
         }
+        let pending = host.inboxes_mut().entry(session.clone()).or_default().begin_background_read();
+        let check = host.unsent_mut().checks.entry(session.clone()).or_default();
         let server = server.clone();
         let ready = Arc::new(AtomicBool::new(false));
         let ready_wake = Arc::clone(&ready);
@@ -625,74 +628,33 @@ fn start_checks(host: &mut dyn SendFailedHost, again: bool) {
         });
         check.phase = Check::Checking { again: false };
         check.ready = ready;
-        check.receipts = rune::Latest::new(notify);
-        check.receipts.request(ask, move |ask| receipt::batch(&|path| server.read_media_refs(path), &session, ask));
+        check.receipts = AsyncLatest::new(notify);
+        check.receipts.request(ask, move |ask| async move {
+            receipt::read_batch(&server, &session, ask, pending).await
+        });
     }
 }
 
 /// Drains storage mail and completed delivery receipt checks. A slow session's read never
 /// holds another session's receipts (or new prompts) behind it.
 pub fn poll_sends(host: &mut dyn SendFailedHost) -> bool {
-    let mut changed = outbox::take_mail(host);
+    let mut changed = crate::queue::restore::retire_restores(host);
+    changed |= outbox::take_mail(host);
     if host.unsent_untracked().checks.is_empty() {
         return changed;
     }
     let ready: Vec<_> = host.unsent_untracked().checks.iter()
         .filter_map(|(session, check)| check.receipts.take().map(|r| (session.clone(), r))).collect();
     let mut again = false;
-    for (session, receipts) in ready {
+    for (session, batch) in ready {
         again |= host.unsent_mut().checks.remove(&session).is_some_and(|c| matches!(c.phase, Check::Checking { again: true }));
-        apply_receipts(host, &session, receipts);
+        if host.inboxes().get(&session).is_some_and(|ib| ib.owns_background_read(&batch.read)) {
+            receipt::apply_batch(host, &session, batch);
+        }
         changed = true;
     }
     if again { check_sends_if_idle(host); }
     changed
-}
-
-fn apply_receipts(host: &mut dyn SendFailedHost, session: &str, receipts: Vec<(String, Result<receipt::Receipt, WireError>)>) {
-    for (id, result) in receipts {
-        // A newer SSE receipt always wins over an older absent read.
-        if !host.unsent().get(&id).is_some_and(|s| s.session == session && s.state() == State::Unconfirmed) {
-            continue;
-        }
-        let found = match result {
-            Ok(receipt::Receipt::Delivered(message)) => {
-                host.transcripts_mut().entry(session.to_owned()).or_insert_with(|| Transcript::new(session.to_owned(), vec![])).merge(vec![*message]);
-                if let Some(inbox) = host.inboxes_mut().get_mut(session) {
-                    inbox.remove(&id);
-                }
-                Found::Arrived
-            }
-            Ok(receipt::Receipt::Admitted(items)) => {
-                let dropped: Vec<InboxItem> = {
-                    let inbox = host.inboxes_mut().entry(session.to_owned()).or_default();
-                    let previous = std::mem::take(&mut inbox.items);
-                    inbox.replace(&items);
-                    previous.into_iter().filter(|o| !inbox.items.iter().any(|i| i.id == o.id)).collect()
-                };
-                let kept = host.unsent().keep_in_inbox(session, dropped);
-                if !kept.is_empty() {
-                    let inbox = host.inboxes_mut().entry(session.to_owned()).or_default();
-                    for item in kept {
-                        if !inbox.items.iter().any(|i| i.id == item.id) {
-                            inbox.upsert(item);
-                        }
-                    }
-                }
-                admitted_send(host, session, &id);
-                continue;
-            }
-            Ok(receipt::Receipt::Missing) if host.unsent().get(&id)
-                .is_some_and(|s| s.prompt.as_ref().is_some_and(|p| p.command.is_some())) => Found::CommandUnknown,
-            Ok(receipt::Receipt::Missing) => Found::Missing,
-            Err(error) if receipt::missing(&error, "SessionNotFoundError") => Found::NoSession,
-            Err(error) => {
-                eprintln!("opencode-rune: prompt receipt unavailable: {error}");
-                Found::Unknown(reason::words(&error))
-            }
-        };
-        step_send(host, &id, Event::Checked(found));
-    }
 }
 
 /// Positive evidence is usable even without a preceding reconnect, and from older pages.
@@ -704,13 +666,14 @@ pub fn judge_sends_by_page(host: &mut dyn SendFailedHost, session: &str, message
 
 /// Marks any outbox prompt present in an inbox listing as admitted.
 pub fn judge_sends_by_inbox(host: &mut dyn SendFailedHost, session: &str, ids: &[String]) -> bool {
-    ids.iter().fold(false, |changed, id| changed | admitted_send(host, session, id))
+    ids.iter().fold(false, |changed, id| {
+        let present = host.inboxes().get(session).is_some_and(|ib| ib.item_revision(id).is_some());
+        changed | (present && admitted_send(host, session, id))
+    })
 }
 
 fn move_to_inbox(host: &mut dyn SendFailedHost, sent: &Sent, skip_existing: bool) {
-    if let Some(t) = host.transcripts_mut().get_mut(&sent.session) {
-        t.messages.retain(|m| m.id() != sent.id);
-    }
+    host.remove_transcript_echo(&sent.session, &sent.id);
     let inbox = host.inboxes_mut().entry(sent.session.clone()).or_default();
     if skip_existing && inbox.items.iter().any(|item| item.id == sent.id) {
         return;
@@ -727,9 +690,17 @@ fn move_to_inbox(host: &mut dyn SendFailedHost, sent: &Sent, skip_existing: bool
 /// into the inbox until delivery; an already delivered message must never move back.
 pub fn admitted_send(host: &mut dyn SendFailedHost, session: &str, id: &str) -> bool {
     if host.unsent().get(id).is_none_or(|s| s.session != session || s.phase == Phase::Accepted) { return false; }
-    let first_op = host
-        .unsent()
-        .durable(id)
+    let durable = host.unsent().durable(id);
+    if let Some(sent) = durable
+        && host.inboxes().get(&sent.session).is_some_and(|ib| {
+            ib.item_revision(id).is_none() && ib.tombstone_revision(id).is_some()
+        })
+    {
+        // A direct write acknowledgement can settle the send after removal,
+        // but cannot put it back in the inbox or start a queue-first reorder.
+        return accept_send(host, session, id);
+    }
+    let first_op = durable
         .and_then(|s| s.operation.first_after().map(|after| (s.session.clone(), after.to_vec())));
     let synced = first_op.as_ref().is_some_and(|(session, _)| host.inboxes().get(session).is_some_and(|i| i.synced));
     if let Some(s) = host.unsent().durable(id).filter(|s| s.inbox).cloned() {
@@ -742,6 +713,23 @@ pub fn admitted_send(host: &mut dyn SendFailedHost, session: &str, id: &str) -> 
     changed
 }
 
+/// A server cancellation is final. Delete the journal row and local echo now,
+/// so even a pending Missing receipt has no send left to retry.
+pub fn drop_cancelled(host: &mut dyn SendFailedHost, session: &str, id: &str) -> bool {
+    let log = host.unsent_untracked();
+    if id.is_empty() || log.get(id).is_some_and(|s| s.session != session) {
+        return false;
+    }
+    let loading = log.is_reading();
+    let tracked = log.durable(id);
+    let deleting = tracked.is_some_and(|s| s.row == store::Row::Written);
+    let removed = tracked.is_some() && outbox::take_from_outbox(host, id).is_some();
+    if loading {
+        store::cancel_loading(host, id, deleting);
+    }
+    removed
+}
+
 /// Marks prompt `id` as admitted by the server.
 pub fn accept_send(host: &mut dyn SendFailedHost, session: &str, id: &str) -> bool {
     host.unsent().get(id).is_some_and(|s| s.session == session) && step_send(host, id, Event::Admitted)
@@ -750,16 +738,17 @@ pub fn accept_send(host: &mut dyn SendFailedHost, session: &str, id: &str) -> bo
 /// Shows prompt `id` as failed where it was: out of the inbox, its bubble in the timeline.
 fn fail_send(host: &mut dyn SendFailedHost, id: &str) {
     let Some(sent) = host.unsent().get(id).cloned() else { return };
-    if let Some(i) = host.inboxes_mut().get_mut(&sent.session) {
-        i.remove(id);
-    }
-    let t = host.transcripts_mut().entry(sent.session.clone()).or_insert_with(|| Transcript::new(sent.session.clone(), vec![]));
-    if !t.messages.iter().any(|m| m.id() == id) {
+    if let Some(i) = host.inboxes_mut().get_mut(&sent.session) { i.remove(id); }
+    let has_t = host.transcripts().contains_key(&sent.session) && !host.is_transcript_cold(&sent.session);
+    let show_new = host.is_session_here(&sent.session) && (sent.creates() || host.is_session_starting(&sent.session));
+    if (has_t || show_new) && !host.transcripts().get(&sent.session).is_some_and(|t| t.contains_id(id)) {
+        let t = host.transcripts_mut().entry(sent.session.clone()).or_insert_with(|| Transcript::new(sent.session.clone(), vec![]));
         t.messages.push(Message::User { id: id.into(), text: sent.draft.text.clone().into() });
+        t.bump_structural_rev();
     }
     host.retain_echoes_without(id);
     if !sent.journaled {
-        host.toast_fail(opencode_i18n::t!("prompt.toast.promptSendFailed.title").into(), sent.why().into());
+        host.toast_fail(opencode_i18n::t!("prompt.toast.promptSendFailed.title").into(), reason::localize(sent.why()).into());
     }
 }
 

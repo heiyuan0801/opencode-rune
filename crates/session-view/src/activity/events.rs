@@ -3,7 +3,9 @@
 //! is a row of its own; background shells are counted by verb in one events row, which lists
 //! their commands once opened.
 
-use opencode_kit::model::{Notice, NoticeKind, Outcome, ToolStatus};
+use std::sync::Arc;
+
+use opencode_kit::model::{Notice, NoticeKind, Outcome, ShellFinished, ToolStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -57,6 +59,8 @@ pub struct Event {
     pub failed: bool,
     /// True while the originating tool call itself is still executing (`ToolStatus::Running`).
     pub running: bool,
+    /// Only an unresolved shell needs its exact owning call at draw time.
+    pub shell_call: Option<Box<str>>,
     /// What opening the row lists: a subagent's task or a shell's command.
     pub title: Option<String>,
     pub agent: Option<String>,
@@ -64,6 +68,7 @@ pub struct Event {
     pub error: Option<String>,
     pub shell: Option<String>,
     pub count: Option<u64>,
+    pub(crate) shell_result: Option<Arc<ShellFinished>>,
 }
 
 impl Event {
@@ -127,6 +132,7 @@ fn sanitize_error_line(line: &str) -> Option<String> {
 /// What a subagent or background shell call says happened (`toolEvent`), without expanding raw
 /// JSON payloads into `serde_json::Value`.
 pub fn tool_event_summary(
+    id: &str,
     name: &str,
     status: &ToolStatus,
     summary: &opencode_kit::model::ToolSummary,
@@ -155,6 +161,7 @@ pub fn tool_event_summary(
         kind,
         failed,
         running,
+        shell_call: (running && !subagent).then(|| id.into()),
         title: non_empty(if subagent { summary.input.description() } else { summary.input.command() })
             .or_else(|| subagent.then(|| summary.title(name)).filter(|t| !t.is_empty())),
         agent: if subagent { summary.agent_non_empty().map(str::to_owned) } else { None },
@@ -162,7 +169,11 @@ pub fn tool_event_summary(
         error: failed.then(|| clean_error(summary.error())).flatten(),
         shell: if subagent { None } else { non_empty(summary.shell_id()) },
         count: summary.repeat_count(),
+        shell_result: None,
     };
+    if !subagent && matches!(summary.meta_status(), Some("exited" | "completed" | "killed" | "timeout" | "cancelled")) && !errored {
+        return Some(item(Verb::Ran, false));
+    }
     if *status == ToolStatus::Running {
         return Some(item(if follow_up { Verb::Updated } else { Verb::Started }, false));
     }
@@ -197,12 +208,14 @@ pub fn notice_event(n: &Notice) -> Option<Event> {
         kind: if f.subagent { Kind::Subagent } else { Kind::Shell },
         failed,
         running: false,
+        shell_call: None,
         title: f.data.clone().filter(|t| !t.is_empty()),
-        agent: f.agent.clone(),
+        agent: f.agent.as_deref().map(str::to_owned),
         session: f.child.as_deref().filter(|id| !id.is_empty()).map(|id| EventSession::Confirmed(id.to_owned())),
         error: None,
         shell: f.shell.clone(),
         count: None,
+        shell_result: f.shell_result.clone(),
     })
 }
 

@@ -1,40 +1,86 @@
-//! Desktop host implementations for sidebar session context menu submenus & actions:
-//! - 在新窗口中打开 (`open_in_new_window`)
-//! - 项目 (`project_menu` / `run_project_menu`)
-//! - 分区 (`section_menu` / `run_section_menu`)
-//! - 创建聊天分支 (`fork_latest` / `fork_pick`)
-//! - 分享 (`share_session`)
+//! WeiLai session actions shared by tabs, project lists, and the Recent sidebar.
+//! The caller checks out the target server before building these rows.
 
-use opencode_feature_session_menu::SessionMenuHost as _;
-use opencode_kit::model::{Message, SessionInfo};
+use opencode_feature_session_menu::{Line, Spot, Target, SessionMenuHost as _};
 use opencode_kit::servers::ServerKey;
 use opencode_ui::popup::{Item, Menu};
 use rune::Tx;
 use rune_theme_opencode::icons as ic;
 
 use crate::App;
-use crate::tabs::sections as sec;
+use crate::view::sidebar::sections;
 
-fn active_session_info<'a>(s: &'a App, server: &ServerKey, id: &str) -> Option<&'a SessionInfo> {
-    (*server == *crate::servers::runtime::active(s)).then(|| s.session(id)).flatten()
+pub(crate) fn additional(s: &App, t: &Target) -> Vec<Line> {
+    let Some(info) = super::menu::session_lookup(s, &t.id) else { return Vec::new() };
+    let root = info.parent.is_none();
+    let archived = info.is_archived();
+    let mut lines = vec![Line::Sep];
+    #[cfg(not(target_arch = "wasm32"))]
+    lines.push(Line::Extra(Item::new("open-new-window", "在新窗口中打开").icon(&ic::SQUARE_ARROW_TOP_RIGHT)));
+    lines.push(Line::Sub {
+        id: "project-menu".into(), title: "项目".into(), enabled: true, menu: project_menu(s, &t.id),
+    });
+    let pinned = crate::tabs::pins::state(s).doc.is_pinned_on(&t.server, &t.id);
+    if t.spot == Spot::Row && !pinned && !archived {
+        let uid = crate::tabs::session_uid(&t.server, &t.id);
+        lines.push(Line::Sub {
+            id: "sec:add".into(), title: opencode_i18n::t!("rune.sections.addTo").into(),
+            enabled: true, menu: sections::session_add_to(s, &uid),
+        });
+    }
+    if root {
+        let menu = Menu::new("创建聊天分支")
+            .min_width(184.0)
+            .item(Item::new("fork-latest", "从当前对话创建分支").icon(&ic::BRANCH_OUT))
+            .item(Item::new("fork-pick", "选择消息节点创建分支…").icon(&ic::FORK));
+        lines.push(Line::Sub { id: "fork-menu".into(), title: "创建聊天分支".into(), enabled: true, menu });
+    }
+    lines.push(Line::Extra(Item::new("share", "分享").icon(&ic::OUTLINE_SHARE).enabled(!s.exporting(&t.server, &t.id))));
+    if root {
+        let entry = if archived {
+            Item::new("unarchive", "取消归档")
+        } else {
+            Item::new("archive", opencode_i18n::t!("common.archive"))
+        };
+        lines.push(Line::Extra(entry.icon(&ic::ARCHIVE)));
+    }
+    lines
 }
 
-/// Opens `(server, id)` in a brand-new WeiLai desktop window.
-pub(crate) fn open_in_new_window(s: &mut App, server: &ServerKey, id: &str) {
-    if crate::windows::open_session_window(s, server, id).is_none() {
-        s.toast_fail("无法打开新窗口", "当前环境不支持创建独立窗口");
+pub(super) fn run(s: &mut App, t: &Target, picked: &str, tx: &mut Tx) -> bool {
+    let (server, id) = (&t.server, t.id.as_str());
+    match picked {
+        #[cfg(not(target_arch = "wasm32"))]
+        "open-new-window" => {
+            let opened = crate::servers::runtime::with_server(s, server, |app| {
+                crate::windows::open_session_window(app, server, id)
+            });
+            if opened.flatten().is_none() {
+                s.toast_fail("无法打开新窗口", "当前环境不支持创建独立窗口");
+            }
+        }
+        "fork-latest" => fork_latest(s, server, id, tx),
+        "fork-pick" => fork_pick(s, server, id, tx),
+        "archive" => {
+            crate::servers::runtime::with_server(s, server, |a| a.archive_session(id, tx));
+        }
+        key if key.starts_with("sec:") && t.spot == Spot::Row => {
+            return sections::run_session_menu(s, &crate::tabs::session_uid(server, id), key, tx);
+        }
+        _ => return run_project_menu(s, server, picked, tx),
     }
+    true
 }
 
 /// Builds the "项目" submenu showing the session's current project, other projects, and settings.
-pub(crate) fn project_menu(s: &App, server: &ServerKey, id: &str) -> Option<Menu> {
-    let info = active_session_info(s, server, id);
+fn project_menu(s: &App, id: &str) -> Menu {
+    let info = super::menu::session_lookup(s, id);
     let current_proj = info.and_then(|i| s.project_for_session(i));
     let current_id = current_proj.map(|p| p.id.as_str());
     let mut menu = Menu::new("项目").min_width(184.0);
-    let projects: Vec<_> = s.projects.iter().filter(|p| !p.directory.is_empty()).collect();
-    if !projects.is_empty() {
-        for p in &projects {
+    let mut projects = s.projects.iter().filter(|p| !p.directory.is_empty()).peekable();
+    if projects.peek().is_some() {
+        for p in projects {
             let label = if p.name.is_empty() { p.directory.as_str() } else { p.name.as_str() };
             menu = menu.item(
                 Item::new(format!("proj:new:{}", p.id), label)
@@ -47,15 +93,14 @@ pub(crate) fn project_menu(s: &App, server: &ServerKey, id: &str) -> Option<Menu
     if let Some(proj) = current_proj {
         menu = menu.item(Item::new(format!("proj:settings:{}", proj.id), "项目设置…").icon(&ic::SETTINGS_GEAR));
     }
-    menu = menu.item(Item::new("proj:open-folder", "打开新项目…").icon(&ic::FOLDER_ADD_LEFT));
-    Some(menu)
+    menu.item(Item::new("proj:open-folder", "打开新项目…").icon(&ic::FOLDER_ADD_LEFT))
 }
 
 /// Executes a picked item from [`project_menu`].
-pub(crate) fn run_project_menu(s: &mut App, server: &ServerKey, menu_id: &str, tx: &mut Tx) -> bool {
+fn run_project_menu(s: &mut App, server: &ServerKey, menu_id: &str, tx: &mut Tx) -> bool {
     let Some(rest) = menu_id.strip_prefix("proj:") else { return false };
     if rest == "open-folder" {
-        s.open_project_dialog(tx);
+        crate::servers::runtime::with_server(s, server, |a| a.open_project_dialog(tx));
         return true;
     }
     if let Some(pid) = rest.strip_prefix("settings:") {
@@ -75,63 +120,8 @@ pub(crate) fn run_project_menu(s: &mut App, server: &ServerKey, menu_id: &str, t
     false
 }
 
-/// Builds the "分区" submenu allowing a session tab to create, join, or leave a sidebar section.
-pub(crate) fn section_menu(s: &App, server: &ServerKey, id: &str, uid: Option<&str>) -> Option<Menu> {
-    let resolved_uid = uid.map(str::to_owned).unwrap_or_else(|| crate::tabs::session_uid(server, id));
-    let doc = &sec::state(s).doc;
-    let own = doc.section_of(&resolved_uid).map(|x| x.id.as_str());
-    let mut menu = Menu::new("分区")
-        .min_width(176.0)
-        .item(Item::new("sec:new", "新建分区").icon(&ic::PLUS));
-    if !doc.sections.is_empty() {
-        menu = menu.separator();
-        for sec_item in &doc.sections {
-            menu = menu.item(
-                Item::new(format!("sec:in:{}", sec_item.id), sec_item.name.clone())
-                    .checked(own == Some(sec_item.id.as_str())),
-            );
-        }
-    }
-    if own.is_some() {
-        menu = menu.separator().item(Item::new("sec:out", "移出分区").icon(&ic::CLOSE_SMALL));
-    }
-    Some(menu)
-}
-
-/// Executes a picked item from [`section_menu`].
-pub(crate) fn run_section_menu(s: &mut App, server: &ServerKey, id: &str, uid: Option<&str>, menu_id: &str, tx: &mut Tx) -> bool {
-    if !menu_id.starts_with("sec:") {
-        return false;
-    }
-    let resolved_uid = if let Some(u) = uid {
-        u.to_owned()
-    } else {
-        let candidate = crate::tabs::session_uid(server, id);
-        if s.tab(&candidate).is_none() {
-            crate::servers::runtime::with_server(s, server, |a| a.open_in_background(id));
-        }
-        candidate
-    };
-    if !s.settings.sidebar_sections() {
-        s.settings.sidebar_sections = Some(true);
-        crate::settings::save(&s.settings);
-    }
-    let uids = vec![resolved_uid];
-    match menu_id {
-        "sec:new" => sec::create(s, &uids, tx),
-        "sec:out" => sec::ungroup(s, &uids),
-        _ => {
-            if let Some(sec_id) = menu_id.strip_prefix("sec:in:") {
-                sec::move_to(s, &uids, sec_id);
-            }
-        }
-    }
-    tx.instant();
-    true
-}
-
 /// Forks the full session `(server, id)` from its latest settled message.
-pub(crate) fn fork_latest(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) {
+fn fork_latest(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) {
     crate::servers::runtime::with_server(s, server, |a| {
         if !a.fork_full(id, tx) {
             a.toast_fail("无法创建分支", "当前会话暂无可分叉的消息或正在分叉中");
@@ -140,98 +130,11 @@ pub(crate) fn fork_latest(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx
 }
 
 /// Opens `(server, id)` and launches the "Fork from message" turn picker.
-pub(crate) fn fork_pick(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) {
+fn fork_pick(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) {
     crate::servers::runtime::with_server(s, server, |a| {
         a.open(id, tx);
-        if !a.open_fork_dialog(tx) {
+        if a.active_session_id() != Some(id) || !a.open_fork_dialog(tx) {
             a.toast_fail("无法创建分支", "当前会话暂无可选择的历史消息节点");
         }
     });
-}
-
-/// Shares `(server, id)` by copying a clean Markdown transcript to the clipboard (falling back to
-/// JSON export if the transcript has not been loaded locally yet).
-pub(crate) fn share_session(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) {
-    let markdown = crate::servers::runtime::with_server(s, server, |a| {
-        a.unpack_all_cold(id);
-        let title = a.session(id).map(crate::session_menu::title_of).unwrap_or_else(|| id.to_owned());
-        let transcript = a.transcript(id)?;
-        if transcript.messages.is_empty() {
-            return None;
-        }
-        let mut out = format!("# {title}\n\n");
-        for msg in &transcript.messages {
-            match msg {
-                Message::User { text, .. } => {
-                    let body = text.as_cow();
-                    if !body.trim().is_empty() {
-                        out.push_str("## User\n\n");
-                        out.push_str(body.trim());
-                        out.push_str("\n\n");
-                    }
-                }
-                Message::Assistant(ast) => {
-                    let mut reply = String::new();
-                    for part in &ast.parts {
-                        if let opencode_kit::model::Part::Text { text: t } = part {
-                            let s = t.as_cow();
-                            if !s.trim().is_empty() {
-                                if !reply.is_empty() {
-                                    reply.push_str("\n\n");
-                                }
-                                reply.push_str(s.trim());
-                            }
-                        }
-                    }
-                    if !reply.is_empty() {
-                        out.push_str("## Assistant\n\n");
-                        out.push_str(&reply);
-                        out.push_str("\n\n");
-                    }
-                }
-                _ => {}
-            }
-        }
-        Some(out)
-    })
-    .flatten();
-
-    if let Some(md) = markdown {
-        tx.copy(md);
-        s.toast_succeed("已复制分享内容", "Markdown 对话内容已复制到剪贴板");
-    } else {
-        crate::session_menu::export_session_on(s, server, id);
-    }
-}
-
-/// Whether `(server, id)` is currently archived.
-pub(crate) fn is_archived(s: &App, server: &ServerKey, id: &str) -> bool {
-    active_session_info(s, server, id).is_some_and(|i| i.archived().is_some())
-}
-
-/// Moves a pinned tab toward the top of `s.tabs` so pinning is immediately visible in Side Tabs.
-pub(crate) fn reorder_pinned_tab(s: &mut App, server: &ServerKey, id: &str, now_pinned: bool) {
-    if !now_pinned {
-        return;
-    }
-    let Some(idx) = s.tabs.iter().position(|t| !t.is_draft() && t.server == *server && t.id == id) else {
-        return;
-    };
-    let pinned_count = s
-        .tabs
-        .iter()
-        .take(idx)
-        .filter(|t| {
-            !t.is_draft()
-                && s.project_state
-                    .recent
-                    .pins
-                    .contains(&crate::view::sidebar::state::key(t.server.as_str(), &t.id))
-        })
-        .count();
-    if pinned_count < idx {
-        let tab = s.tabs.remove(idx);
-        s.tabs.insert(pinned_count, tab);
-        s.save_tabs();
-    }
 }

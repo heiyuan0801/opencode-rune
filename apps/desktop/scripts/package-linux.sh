@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package a native release build. All three formats install the same executable.
+# Package a native release build (AppImage, .deb, .rpm, and deterministic .tar.zst).
 set -euo pipefail
 bin=$(realpath "${1:?usage: package-linux.sh binary output-directory}")
 mkdir -p "${2:?missing output directory}"
@@ -8,19 +8,34 @@ version=${OPENCODE_RUNE_VERSION:?}
 expected="opencode-rune $version (${OPENCODE_RUNE_BUILD_CHANNEL:?})"
 [[ $("$bin" --version) == "$expected" ]] || { echo "Expected $expected" >&2; exit 1; }
 
-# The stable channel is the production OpenCode: its name, icons and window class (the app id
-# `apps/desktop/src/workspace/lifecycle/launch/boot.rs` sets), not the Rune build's.
-if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
-  app_name=WeiLai wm_class=ai.opencode.desktop icon_assets=$(dirname "$0")/../assets/icon-prod
-  # The package, executable, share folder and icon take the name of the Electron app they replace
-  # in place. The Rune build's stay apart, so both can be installed at once.
-  slug=opencode
-  deb_replaces=$'Replaces: opencode\n'
-else
-  app_name=WeiLai wm_class=opencode-rune icon_assets=$(dirname "$0")/../assets/icon
-  slug=opencode-rune
-  deb_replaces=
-fi
+# Use separate package names and desktop entries so installing WeiLai never replaces OpenCode.
+# (packages/desktop/src/main/identity.ts; apps/desktop/src/workspace/lifecycle/launch/boot.rs).
+case $OPENCODE_RUNE_BUILD_CHANNEL in
+  stable)
+    app_name=${OPENCODE_RUNE_APP_NAME:-WeiLai}
+    wm_class=${OPENCODE_RUNE_BUNDLE_ID:-ai.weilai.desktop}
+    icon_assets=$(dirname "$0")/../assets/icon-prod
+    slug=weilai
+    ;;
+  dev)
+    app_name=${OPENCODE_RUNE_APP_NAME:-WeiLai}
+    wm_class=${OPENCODE_RUNE_BUNDLE_ID:-ai.weilai.desktop.dev}
+    icon_assets=$(dirname "$0")/../assets/icon
+    slug=weilai-dev
+    ;;
+  beta)
+    app_name=${OPENCODE_RUNE_APP_NAME:-WeiLai Beta}
+    wm_class=${OPENCODE_RUNE_BUNDLE_ID:-ai.weilai.desktop.beta}
+    icon_assets=$(dirname "$0")/../assets/icon
+    slug=weilai-beta
+    ;;
+  *)
+    app_name=${OPENCODE_RUNE_APP_NAME:-WeiLai}
+    wm_class=${OPENCODE_RUNE_BUNDLE_ID:-ai.weilai.desktop.local}
+    icon_assets=$(dirname "$0")/../assets/icon
+    slug=weilai-dev-local
+    ;;
+esac
 
 machine=$(uname -m)
 case $machine in
@@ -28,10 +43,11 @@ case $machine in
   aarch64) arch=arm64 deb_arch=arm64 runtime_asset_id=326011362 runtime_sha=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
   *) echo "Unsupported machine: $machine" >&2; exit 1 ;;
 esac
-stem="$out/OpenCode-Rune-$version-linux-$arch"
+stem="$out/WeiLai-$version-linux-$arch"
 work=$(mktemp -d "$out/.package.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-repo_root=$(realpath "$(dirname "$0")/../../..")
+script_dir=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(realpath "$script_dir/../../..")
 root=$work/root
 # Standard hicolor-icon-theme sizes (freedesktop hicolor index.theme stops at 512x512; 1024x1024
 # is not listed in index.theme so KDE/GTK icon loaders ignore it).
@@ -46,10 +62,9 @@ doc=share/doc/$slug
 scheme=${OPENCODE_RUNE_URL_SCHEME:-}
 if [[ -z $scheme ]]; then
   case $OPENCODE_RUNE_BUILD_CHANNEL in
-    stable) scheme=opencode ;;
+    stable|dev) scheme=opencode ;;
     beta) scheme=opencode-rune-beta ;;
-    local) scheme=opencode-rune-dev ;;
-    *) scheme=opencode-rune ;;
+    *) scheme=opencode-local ;;
   esac
 fi
 scheme=${scheme,,}
@@ -109,10 +124,73 @@ cli_rpm_files=""
 if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ]; then
   bash "$repo_root/scripts/guardrails/run-js.sh" "$repo_root/scripts/fetch-cli.mjs" \
     --target "linux-$arch" --dest "$root/usr/share/$slug" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
-  if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
-    check_elf_glibc "$root/usr/share/$slug/opencode-cli" "$OPENCODE_RUNE_MAX_GLIBC"
+  if [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+    chmod 0755 "$root/usr/share/$slug/opencode-cli"
+    if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ]; then
+      check_elf_glibc "$root/usr/share/$slug/opencode-cli" "$OPENCODE_RUNE_MAX_GLIBC"
+    fi
+  fi
+  if [ -f "$root/usr/share/$slug/opencode-cli.version" ]; then
+    chmod 0644 "$root/usr/share/$slug/opencode-cli.version"
   fi
   cli_rpm_files=$'/usr/share/'$slug$'/opencode-cli\n/usr/share/'$slug$'/opencode-cli.version'
+fi
+i18n_src="$(dirname "$bin")/i18n"
+i18n_rpm_files=""
+i18n_staged=0
+i18n_sample_txt=""
+i18n_sample_spans=""
+# Match `crates/opencode-i18n/build.rs` so externalized builds never silently ship without locales.
+i18n_required=0
+if [[ ${OPENCODE_RUNE_EMBED_I18N:-0} != 1 ]] && {
+  [[ ${OPENCODE_RUNE_PACKAGED:-0} == 1 ]] \
+    || [[ -n ${OPENCODE_RUNE_BUILD_CHANNEL:-} && ${OPENCODE_RUNE_BUILD_CHANNEL:-} != local ]] \
+    || [[ ${OPENCODE_RUNE_BUNDLE_ASSETS:-0} == 1 ]] \
+    || [[ ${OPENCODE_RUNE_BUNDLE_I18N:-0} == 1 ]]
+}; then
+  i18n_required=1
+fi
+if [[ ${OPENCODE_RUNE_EMBED_I18N:-0} != 1 && -d $i18n_src ]]; then
+  # Externalized non-English locales written beside the binary by `crates/opencode-i18n/build.rs`.
+  shopt -s nullglob
+  i18n_files=("$i18n_src"/*.txt "$i18n_src"/*.spans)
+  shopt -u nullglob
+  i18n_txt_stems=()
+  i18n_spans_stems=()
+  if (( ${#i18n_files[@]} > 0 )); then
+    for f in "${i18n_files[@]}"; do
+      [[ -f $f ]] || continue
+      base=$(basename "$f")
+      install -Dm644 "$f" "$root/usr/share/$slug/i18n/$base"
+      if [[ $base == *.txt ]]; then
+        i18n_sample_txt=${i18n_sample_txt:-$base}
+        i18n_txt_stems+=("${base%.txt}")
+      else
+        i18n_sample_spans=${i18n_sample_spans:-$base}
+        i18n_spans_stems+=("${base%.spans}")
+      fi
+    done
+  fi
+  if (( ${#i18n_txt_stems[@]} > 0 || ${#i18n_spans_stems[@]} > 0 )); then
+    i18n_txt_sorted=""
+    if (( ${#i18n_txt_stems[@]} > 0 )); then
+      i18n_txt_sorted=$(printf '%s\n' "${i18n_txt_stems[@]}" | LC_ALL=C sort)
+    fi
+    i18n_spans_sorted=""
+    if (( ${#i18n_spans_stems[@]} > 0 )); then
+      i18n_spans_sorted=$(printf '%s\n' "${i18n_spans_stems[@]}" | LC_ALL=C sort)
+    fi
+    if [[ $i18n_txt_sorted != "$i18n_spans_sorted" ]]; then
+      echo "package-linux: mismatched i18n locale pairs in $i18n_src (${#i18n_txt_stems[@]} .txt, ${#i18n_spans_stems[@]} .spans)" >&2
+      exit 1
+    fi
+    i18n_rpm_files="/usr/share/$slug/i18n"
+    i18n_staged=1
+  fi
+fi
+if (( i18n_required && !i18n_staged )); then
+  echo "package-linux: missing or empty required i18n directory $i18n_src (set OPENCODE_RUNE_EMBED_I18N=1 if the binary embeds all locales)" >&2
+  exit 1
 fi
 icon_rpm_files=""
 for size in 16 22 24 32 48 64 128 256; do
@@ -158,24 +236,9 @@ Categories=Development;
 Terminal=false
 MimeType=x-scheme-handler/$scheme;
 EOF
-# Electron's launcher was `opencode-desktop.desktop`: pins that name it keep working. Hidden, and
-# without the scheme, so the menu shows one OpenCode and the one visible file claims the links.
-compat_desktop=share/applications/opencode-desktop.desktop
-compat_rpm_files=""
-if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
-  cat > "$root/usr/$compat_desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=$app_name
-Exec=/usr/bin/$slug %u
-Icon=$slug
-StartupWMClass=$wm_class
-Categories=Development;
-Terminal=false
-NoDisplay=true
-EOF
-  compat_rpm_files=/usr/$compat_desktop
-fi
+chmod 0644 "$root/usr/$desktop"
+# Normalize directory modes under $root/usr so a restrictive umask (e.g. 0077) cannot leak 0700 dirs.
+find "$root/usr" -type d -exec chmod 0755 {} +
 
 # Type 2 AppImage: a pinned architecture-specific runtime followed by the AppDir as squashfs.
 # Reuse a verified cached runtime if present; otherwise retry across the release URL and the GitHub
@@ -244,26 +307,99 @@ fetch_appimage_runtime() {
 
 fetch_appimage_runtime "$work/runtime"
 echo "$runtime_sha  $work/runtime" | sha256sum --check --status
+# Legacy opencode-rune AppImage zsync embed, opt-in via OPENCODE_RUNE_APPIMAGE_ZSYNC=1 so
+# unified opencode.ai/update builds do not embed anomalyco/opencode-rune GitHub Release zsync URLs.
+appimage_update_info=""
+if [[ $OPENCODE_RUNE_BUILD_CHANNEL == dev && ${OPENCODE_RUNE_APPIMAGE_ZSYNC:-0} == 1 ]]; then
+  command -v python3 >/dev/null 2>&1 || { echo "package-linux: python3 not found" >&2; exit 1; }
+  appimage_update_info="gh-releases-zsync|heiyuan0801|opencode-rune|latest|WeiLai-*-linux-$arch.AppImage.zsync"
+  python3 "$script_dir/make-zsync.py" embed-update-info "$work/runtime" "$appimage_update_info"
+fi
 mkdir "$work/AppDir"
 cp -al "$root/usr" "$work/AppDir/"
 # Break the hardlink from $root/usr/$desktop so AppImage keeps a relative Exec while .deb/.rpm keep /usr/bin/$slug.
 rm -f "$work/AppDir/usr/$desktop"
 sed "s|^Exec=/usr/bin/$slug |Exec=$slug |" "$root/usr/$desktop" > "$work/AppDir/usr/$desktop"
+chmod 0644 "$work/AppDir/usr/$desktop"
 ln -s "usr/bin/$slug" "$work/AppDir/AppRun"
 ln -s "usr/$icon" "$work/AppDir/$slug.png"
 ln -s "usr/$icon" "$work/AppDir/.DirIcon"
 ln -s "usr/$desktop" "$work/AppDir/$wm_class.desktop"
+# Pack startup files at the front of the SquashFS image (higher priority comes first in mksquashfs,
+# range -32768..32767, default 0) so the desktop ELF sits contiguously at the head of the image
+# ahead of the optional non-English locales and bundled opencode-cli at the tail.
+{
+  printf 'AppRun 32000\n'
+  printf 'usr/bin/%s 31000\n' "$slug"
+  printf '%s.desktop 20000\n' "$wm_class"
+  printf 'usr/%s 20000\n' "$desktop"
+  printf '.DirIcon 15000\n'
+  printf '%s.png 15000\n' "$slug"
+  printf 'usr/%s 10000\n' "$icon_dir"
+  if (( i18n_staged )); then
+    printf 'usr/share/%s/i18n -20000\n' "$slug"
+  fi
+  if [[ -e "$work/AppDir/usr/share/$slug/opencode-cli.version" ]]; then
+    printf 'usr/share/%s/opencode-cli.version -31000\n' "$slug"
+  fi
+  if [[ -e "$work/AppDir/usr/share/$slug/opencode-cli" ]]; then
+    printf 'usr/share/%s/opencode-cli -32000\n' "$slug"
+  fi
+} > "$work/squashfs.sort"
+if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
+  zstd_level=19
+  deb_xz_flags=(-Zxz)
+else
+  zstd_level=3
+  deb_xz_flags=(-Zxz -z1)
+fi
 # Pinned type2-runtime 20251108 links libzstd statically into squashfuse 0.5.2.
-mksquashfs "$work/AppDir" "$work/app.squashfs" -root-owned -noappend -comp zstd -Xcompression-level 19 -no-progress
+mksquashfs "$work/AppDir" "$work/app.squashfs" -root-owned -noappend -sort "$work/squashfs.sort" -comp zstd -Xcompression-level "$zstd_level" -no-progress
 cat "$work/runtime" "$work/app.squashfs" > "$stem.AppImage"
 chmod +x "$stem.AppImage"
 [[ $(cd "$work" && "$stem.AppImage" --appimage-extract-and-run --version) == "$expected" ]]
+if [[ -n $appimage_update_info ]]; then
+  [[ $("$stem.AppImage" --appimage-updateinformation) == "$appimage_update_info" ]]
+  if command -v zsyncmake >/dev/null 2>&1; then
+    zsyncmake -u "$(basename "$stem").AppImage" -o "$stem.AppImage.zsync" "$stem.AppImage"
+  else
+    python3 "$script_dir/make-zsync.py" generate \
+      --url "$(basename "$stem").AppImage" \
+      --output "$stem.AppImage.zsync" \
+      "$stem.AppImage"
+  fi
+  python3 "$script_dir/make-zsync.py" verify "$stem.AppImage" "$stem.AppImage.zsync"
+fi
+
+# Deterministic .tar.zst preserving the $root/usr tree (bin/$slug, share/$slug/opencode-cli,
+# share/$slug/i18n, share/applications/..., share/icons/hicolor/...) for unpacked installs and ocpatch-v1 binary
+# deltas. Uses strict POSIX ustar + zstd -19 (8 MiB window) matching crates/tar-zst.
+if command -v zstd >/dev/null 2>&1; then
+  LC_ALL=C tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+    -C "$root/usr" -cf - bin share | zstd -f -T0 -"$zstd_level" -q -o "$stem.tar.zst"
+  tar_listing=$(zstd -dc "$stem.tar.zst" | tar --numeric-owner -tvf -)
+  grep -Eq "^-rwxr-xr-x 0/0 .* bin/$slug\$" <<< "$tar_listing"
+  grep -Eq "^-rw-r--r-- 0/0 .* $desktop\$" <<< "$tar_listing"
+  for size in 16 22 24 32 48 64 128 256 512; do
+    grep -Eq "^-rw-r--r-- 0/0 .* $icon_dir/${size}x${size}/apps/$slug\.png\$" <<< "$tar_listing"
+  done
+  if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+    grep -Eq "^-rwxr-xr-x 0/0 .* share/$slug/opencode-cli\$" <<< "$tar_listing"
+  fi
+  if (( i18n_staged )); then
+    grep -Eq "^-rw-r--r-- 0/0 .* share/$slug/i18n/[^/]+\.txt\$" <<< "$tar_listing"
+    grep -Eq "^-rw-r--r-- 0/0 .* share/$slug/i18n/[^/]+\.spans\$" <<< "$tar_listing"
+  fi
+elif [ "${OPENCODE_LINUX_REQUIRE_ZST:-0}" = "1" ]; then
+  echo "package-linux: zstd not found; required because OPENCODE_LINUX_REQUIRE_ZST=1" >&2
+  exit 1
+else
+  echo "warning: zstd CLI not found; skipping $stem.tar.zst" >&2
+fi
 # Tilde sorts prereleases before stable; the run number stays numeric for upgrades.
 # deb and rpm versions can't carry '-': 0.0.0-dev-484 is 0.0.0~dev.484, 0.0.0-pr-12-3 is 0.0.0~pr.12.3.
 pkg_version=${version/-/\~}
 pkg_version=${pkg_version//-/.}
-rpm_obsoletes=
-if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then rpm_obsoletes=$'Obsoletes: opencode < '$pkg_version$'\n'; fi
 mkdir -p "$work/rpm"
 cat > "$work/app.spec" <<EOF
 %global __provides_exclude_from ^/usr/lib/$slug/.*$
@@ -272,7 +408,7 @@ Version: $pkg_version
 Release: 1
 Summary: $app_name desktop client
 License: MIT
-${rpm_obsoletes}Requires: libxkbcommon.so.0()(64bit), libfontconfig.so.1()(64bit), libasound.so.2()(64bit), libnss3.so()(64bit), libnspr4.so()(64bit), libatk-1.0.so.0()(64bit), libatk-bridge-2.0.so.0()(64bit), libcups.so.2()(64bit), libdrm.so.2()(64bit), libdbus-1.so.3()(64bit), libXcomposite.so.1()(64bit), libXdamage.so.1()(64bit), libXfixes.so.3()(64bit), libXrandr.so.2()(64bit), libgbm.so.1()(64bit), libpango-1.0.so.0()(64bit), libcairo.so.2()(64bit)
+Requires: libxkbcommon.so.0()(64bit), libfontconfig.so.1()(64bit), libasound.so.2()(64bit), libnss3.so()(64bit), libnspr4.so()(64bit), libatk-1.0.so.0()(64bit), libatk-bridge-2.0.so.0()(64bit), libcups.so.2()(64bit), libdrm.so.2()(64bit), libdbus-1.so.3()(64bit), libXcomposite.so.1()(64bit), libXdamage.so.1()(64bit), libXfixes.so.3()(64bit), libXrandr.so.2()(64bit), libgbm.so.1()(64bit), libpango-1.0.so.0()(64bit), libcairo.so.2()(64bit)
 
 %description
 $app_name native desktop client.
@@ -285,11 +421,11 @@ cp -a "$root/usr" "%{buildroot}/"
 /usr/bin/$slug
 $icon_rpm_files
 /usr/$desktop
-$compat_rpm_files
 /usr/$doc/LICENSE
 /usr/$doc/THIRD_PARTY_NOTICES.md
 /usr/$apparmor_src
 $cli_rpm_files
+$i18n_rpm_files
 
 %post
 if command -v apparmor_status >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1; then
@@ -321,7 +457,7 @@ if [ -d /usr/share/icons/hicolor ]; then
     gtk4-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
   fi
 fi
-if [ "\$1" = "0" ] && [ -f /etc/apparmor.d/opencode-rune-browser-engine ] && [ ! -f /usr/share/opencode/apparmor-profile ] && [ ! -f /usr/share/opencode-rune/apparmor-profile ]; then
+if [ "\$1" = "0" ] && [ -f /etc/apparmor.d/opencode-rune-browser-engine ] && [ ! -f /usr/share/opencode/apparmor-profile ] && [ ! -f /usr/share/opencode-dev/apparmor-profile ] && [ ! -f /usr/share/opencode-rune/apparmor-profile ] && [ ! -f /usr/share/weilai/apparmor-profile ] && [ ! -f /usr/share/weilai-dev/apparmor-profile ] && [ ! -f /usr/share/weilai-beta/apparmor-profile ] && [ ! -f /usr/share/weilai-dev-local/apparmor-profile ]; then
   if command -v apparmor_parser >/dev/null 2>&1 && ! { [ -x /usr/bin/ischroot ] && /usr/bin/ischroot; }; then
     apparmor_parser --remove /etc/apparmor.d/opencode-rune-browser-engine >/dev/null 2>&1 || true
   fi
@@ -329,13 +465,13 @@ if [ "\$1" = "0" ] && [ -f /etc/apparmor.d/opencode-rune-browser-engine ] && [ !
 fi
 EOF
 # The same for an opencode-rune package from before the shared profile: its %postun removes the file.
-if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
-  cat >> "$work/app.spec" <<'EOF'
+if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable || $OPENCODE_RUNE_BUILD_CHANNEL == dev ]]; then
+  cat >> "$work/app.spec" <<EOF
 
 %triggerpostun -- opencode-rune
-if [ -f /usr/share/opencode/apparmor-profile ] && command -v apparmor_status >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1; then
-  if command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser --skip-kernel-load --debug /usr/share/opencode/apparmor-profile >/dev/null 2>&1; then
-    install -Dm644 /usr/share/opencode/apparmor-profile /etc/apparmor.d/opencode-rune-browser-engine || true
+if [ -f /usr/share/$slug/apparmor-profile ] && command -v apparmor_status >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1; then
+  if command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser --skip-kernel-load --debug /usr/share/$slug/apparmor-profile >/dev/null 2>&1; then
+    install -Dm644 /usr/share/$slug/apparmor-profile /etc/apparmor.d/opencode-rune-browser-engine || true
     if ! { [ -x /usr/bin/ischroot ] && /usr/bin/ischroot; }; then
       apparmor_parser --replace --write-cache --skip-read-cache /etc/apparmor.d/opencode-rune-browser-engine || true
     fi
@@ -346,27 +482,31 @@ EOF
 fi
 # Keep __strip a no-op: opencode-cli is a Bun single-file executable whose payload sits at EOF.
 # Use multi-threaded zstd level 19 payload (RPM 4.14+: Fedora 31+, RHEL 8+, openSUSE, Ubuntu 20.04+).
-rpmbuild -bb --define "_topdir $work/rpm" --define 'debug_package %{nil}' --define '__strip /bin/true' --define '_binary_payload w19T0.zstdio' "$work/app.spec"
+rpmbuild -bb --define "_topdir $work/rpm" --define 'debug_package %{nil}' --define '__strip /bin/true' --define "_binary_payload w${zstd_level}T0.zstdio" "$work/app.spec"
 cp "$work/rpm/RPMS/$machine/"*.rpm "$stem.rpm"
 [[ $(rpm -qp --qf '%{PAYLOADCOMPRESSOR}' "$stem.rpm") == zstd ]]
 rpm -qp --list "$stem.rpm" | grep -Fx "/usr/bin/$slug"
 for size in 16 22 24 32 48 64 128 256 512; do
   rpm -qp --list "$stem.rpm" | grep -Fx "/usr/$icon_dir/${size}x${size}/apps/$slug.png"
 done
-[[ -z $compat_rpm_files ]] || rpm -qp --list "$stem.rpm" | grep -Fx "$compat_rpm_files"
+if (( i18n_staged )); then
+  rpm_listing=$(rpm -qp --list "$stem.rpm")
+  grep -Fxq "/usr/share/$slug/i18n/$i18n_sample_txt" <<< "$rpm_listing"
+  grep -Fxq "/usr/share/$slug/i18n/$i18n_sample_spans" <<< "$rpm_listing"
+fi
 mkdir "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<EOF
 Package: $slug
 Version: $pkg_version
 Architecture: $deb_arch
-Maintainer: Anomaly <support@opencode.ai>
-${deb_replaces}Depends: libc6, libgcc-s1, libstdc++6, libasound2t64 | libasound2, libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libnss3, libnspr4, libatk1.0-0t64 | libatk1.0-0, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libcups2t64 | libcups2, libdrm2, libdbus-1-3, libxcomposite1, libxdamage1, libxfixes3, libxrandr2, libgbm1, libpango-1.0-0, libcairo2
+Maintainer: WeiLai <78628929+heiyuan0801@users.noreply.github.com>
+Depends: libc6, libgcc-s1, libstdc++6, libasound2t64 | libasound2, libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libnss3, libnspr4, libatk1.0-0t64 | libatk1.0-0, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libcups2t64 | libcups2, libdrm2, libdbus-1-3, libxcomposite1, libxdamage1, libxfixes3, libxrandr2, libgbm1, libpango-1.0-0, libcairo2
 Description: $app_name native desktop client
 EOF
 cat > "$root/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
-# `triggered` (stable only, see DEBIAN/triggers) puts the profile back after an older opencode-rune's
+# `triggered` (stable/dev, see DEBIAN/triggers) puts the profile back after an older opencode-rune's
 # postrm removed the shared /etc file.
 if [ "${1:-}" = "configure" ] || [ "${1:-}" = "triggered" ]; then
   SRC=/usr/share/@SLUG@/apparmor-profile
@@ -395,7 +535,7 @@ fi
 EOF
 # An opencode-rune from before the two shared the profile removes it in its postrm; this package is
 # told of that change in its folder and restores the file.
-if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
+if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable || $OPENCODE_RUNE_BUILD_CHANNEL == dev ]]; then
   echo "interest-noawait /usr/share/opencode-rune" > "$root/DEBIAN/triggers"
   chmod 0644 "$root/DEBIAN/triggers"
 fi
@@ -404,7 +544,7 @@ cat > "$root/DEBIAN/postrm" <<'EOF'
 set -e
 if [ "${1:-}" = "remove" ] || [ "${1:-}" = "purge" ]; then
   DST=/etc/apparmor.d/opencode-rune-browser-engine
-  if [ -f "$DST" ] && [ ! -f /usr/share/opencode/apparmor-profile ] && [ ! -f /usr/share/opencode-rune/apparmor-profile ]; then
+  if [ -f "$DST" ] && [ ! -f /usr/share/opencode/apparmor-profile ] && [ ! -f /usr/share/opencode-dev/apparmor-profile ] && [ ! -f /usr/share/opencode-rune/apparmor-profile ] && [ ! -f /usr/share/weilai/apparmor-profile ] && [ ! -f /usr/share/weilai-dev/apparmor-profile ] && [ ! -f /usr/share/weilai-beta/apparmor-profile ] && [ ! -f /usr/share/weilai-dev-local/apparmor-profile ]; then
     if command -v apparmor_parser >/dev/null 2>&1 && ! { [ -x /usr/bin/ischroot ] && /usr/bin/ischroot; }; then
       apparmor_parser --remove "$DST" >/dev/null 2>&1 || true
     fi
@@ -424,7 +564,7 @@ EOF
 sed -i "s|@SLUG@|$slug|g" "$root/DEBIAN/postinst"
 chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/postrm"
 # Use xz (not zstd): Debian 12 ships dpkg 1.21.22 which rejects zstd-compressed .deb archives.
-dpkg-deb -Zxz --root-owner-group --build "$root" "$stem.deb"
+dpkg-deb "${deb_xz_flags[@]}" --root-owner-group --build "$root" "$stem.deb"
 deb_members=$(ar t "$stem.deb")
 [ -n "$deb_members" ] || {
   echo "package-linux: ar t $stem.deb returned no archive members" >&2
@@ -447,8 +587,7 @@ grep -Fxq "MimeType=x-scheme-handler/$scheme;" "$work/installed/usr/$desktop"
 for size in 16 22 24 32 48 64 128 256 512; do
   [[ -f "$work/installed/usr/$icon_dir/${size}x${size}/apps/$slug.png" ]]
 done
-if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
-  grep -Fxq "NoDisplay=true" "$work/installed/usr/$compat_desktop"
-  if grep -q "^MimeType=" "$work/installed/usr/$compat_desktop"; then echo "The hidden desktop file must not claim the scheme" >&2; exit 1; fi
-  grep -Fxq "Exec=/usr/bin/$slug %u" "$work/installed/usr/$compat_desktop"
+if (( i18n_staged )); then
+  [[ -f "$work/installed/usr/share/$slug/i18n/$i18n_sample_txt" ]]
+  [[ -f "$work/installed/usr/share/$slug/i18n/$i18n_sample_spans" ]]
 fi

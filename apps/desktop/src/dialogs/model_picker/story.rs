@@ -13,7 +13,7 @@ use crate::App;
 use crate::pickers::Kind;
 use crate::stories::{Story, Trigger, replay};
 
-const CURRENT: &str = "opencode:claude-opus-5-5";
+const CURRENT: &str = "opencode:claude-opus-4-1";
 
 const KEYS: &[Trigger] = &[
     replay(open),
@@ -45,15 +45,15 @@ fn open(s: &mut App, _: &mut Play<App>) {
     let variant = *s.fixture_run.variant;
     let starred = variant >= 5;
     let mut models = serde_json::json!([
-        model("claude-opus-5-5", "opencode", "Claude Opus 5.5"),
-        model("claude-sonnet-5-5", "opencode", "Claude Sonnet 5.5"),
-        model("gpt-6.1-terra", "github-copilot", "GPT-6.1 Terra"),
-        model("gpt-6.1-terra", "openai", "GPT-6.1 Terra"),
-        model("gpt-6-astra", "openai", "GPT-6 Astra"),
-        model("gpt-6.1-terra", "console-openai-test", "GPT-6.1 Terra"),
-        model("kimi-k3.1-pro", "console-moonshot-ai", "Kimi K3.1 Pro"),
-        model("gemini-4-carbon", "console-google", "Gemini 4 Carbon"),
-        model("grok-5", "xai", "Grok 5"),
+        model("claude-opus-4-1", "opencode", "Claude Opus 4.1"),
+        model("claude-sonnet-4-5", "opencode", "Claude Sonnet 4.5"),
+        model("gpt-5", "github-copilot", "GPT-5"),
+        model("gpt-5", "openai", "GPT-5"),
+        model("gpt-5-mini", "openai", "GPT-5 Mini"),
+        model("gpt-5", "console-openai-test", "GPT-5"),
+        model("kimi-k2.5", "console-moonshot-ai", "Kimi K2.5"),
+        model("gemini-2.5-pro", "console-google", "Gemini 2.5 Pro"),
+        model("grok-4", "xai", "Grok 4"),
     ]);
     if starred && let Some(list) = models.as_array_mut() {
         list.extend([
@@ -81,9 +81,9 @@ fn open(s: &mut App, _: &mut Play<App>) {
     s.composer_ext.pickers.stage_effort(CURRENT, "xhigh");
     s.choose_picker(CURRENT);
     // `Vec::from` moves the owned array in; `.to_vec()` would clone each `String` once more.
-    s.composer_ext.pickers.prefs.recent = Vec::from(["console-openai-test:gpt-6.1-terra", "openai:gpt-6-astra", "xai:grok-5"].map(str::to_owned));
+    s.composer_ext.pickers.prefs.recent = Vec::from(["console-openai-test:gpt-5", "openai:gpt-5-mini", "xai:grok-4"].map(str::to_owned));
     if variant == 2 {
-        s.composer_ext.pickers.prefs.favorites = vec!["openai:gpt-6-astra".to_owned()];
+        s.composer_ext.pickers.prefs.favorites = vec!["openai:gpt-5-mini".to_owned()];
     }
     if starred {
         s.composer_ext.pickers.prefs.favorites = vec![STARRED.to_owned()];
@@ -92,7 +92,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
     if variant == 3 {
         let label = opencode_i18n::t!("usage.budget.left", amount = opencode_i18n::usd(72.0, 2));
         let mut badges = std::collections::HashMap::with_capacity(2);
-        for id in ["opencode:claude-opus-5-5", "opencode:claude-sonnet-5-5"] {
+        for id in ["opencode:claude-opus-4-1", "opencode:claude-sonnet-4-5"] {
             badges.insert(id.to_owned(), (label.clone(), false, Some(72.0)));
         }
         s.plugins.set_model_badges("story", 0, badges);
@@ -112,7 +112,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
         s.composer_ext.pickers.open_manage();
     }
     if variant >= 6 {
-        s.composer_ext.pickers.search = rune::TextEdit::new("nimbus");
+        *s.composer_ext.pickers.search = rune::TextEdit::new("nimbus");
         s.composer_ext.pickers.search.focused = true;
         s.composer_ext.pickers.query_changed();
     }
@@ -122,7 +122,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
     }
 }
 
-fn seed_free_group_catalog(s: &mut App, zen_copy: bool) {
+fn seed_free_group_catalog(s: &mut App) {
     use crate::connect::catalog::ProviderInfo;
     use opencode_kit::integration::{Connection, Integration};
 
@@ -135,17 +135,13 @@ fn seed_free_group_catalog(s: &mut App, zen_copy: bool) {
     let free = |id: &str, provider: &str, name: &str| {
         serde_json::json!({"id": id, "providerID": provider, "name": name, "variants": efforts, "cost": [{"input": 0.0}]})
     };
-    let mut models = vec![
+    let models = serde_json::json!([
         paid("kimi", "opencode-go", "Kimi K2.5"),
         free("big-pickle", "opencode", "Big Pickle"),
         paid("claude-opus", "opencode", "Claude Opus 4.6"),
         paid("sonnet", "anthropic", "Claude Sonnet 4.6"),
         paid("gemini", "console-google", "Gemini 3.1 Pro"),
-    ];
-    if zen_copy {
-        models.push(paid("kimi", "opencode", "Kimi K2.5"));
-    }
-    let models = serde_json::Value::Array(models);
+    ]);
     let providers = serde_json::json!([
         { "id": "opencode-go", "name": "NVIDIA / OpenCode Go", "integrationID": "opencode" },
         { "id": "opencode", "name": "NVIDIA / OpenCode", "integrationID": "opencode" },
@@ -155,9 +151,6 @@ fn seed_free_group_catalog(s: &mut App, zen_copy: bool) {
     s.composer_ext.pickers.load_live(&models, &serde_json::json!([{"id": "build"}]));
     s.composer_ext.pickers.load_providers(&providers);
     s.composer_ext.pickers.prefs = Default::default();
-    if zen_copy {
-        s.composer_ext.pickers.prefs.favorites = vec!["opencode:kimi".to_owned(), "opencode-go:kimi".to_owned()];
-    }
     s.composer.focused = false;
     s.seed_catalogs(
         vec![
@@ -184,21 +177,15 @@ rune_register::register!(crate::stories::STORY_LIST: Story = [
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
     ("model-picker-free-group", |s| {
-        seed_free_group_catalog(s, false);
+        seed_free_group_catalog(s);
         s.open_picker(Kind::Model);
-    }),
-    ("model-picker-balance-twin", |s| {
-        seed_free_group_catalog(s, true);
-        s.open_picker(Kind::Model);
-        s.composer_ext.pickers.activate("opencode:kimi".into());
-        s.toggle_effort_flyout("opencode:kimi");
     }),
     ("manage-models-free-group", |s| {
-        seed_free_group_catalog(s, false);
+        seed_free_group_catalog(s);
         s.composer_ext.pickers.open_manage();
     }),
     ("settings-models-free-group", |s| {
-        seed_free_group_catalog(s, false);
+        seed_free_group_catalog(s);
         s.open_settings_at(opencode_feature_settings::pages::Page::Models);
     }),
 ]);

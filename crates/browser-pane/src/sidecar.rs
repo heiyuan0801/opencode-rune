@@ -4,14 +4,14 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::client::BrowserHost;
+use crate::client::{BrowserHost, notify_win_startup_tier_gate};
 use crate::installer::{self, EngineStatus, Fault};
 use crate::machine::{ConnectOrigin, EngineEffect, EngineEvent};
 use crate::prefetch::Mode;
 use crate::profile;
 use crate::transport::{
-    Link, MuxKey, UnixStream, connect_gate, has_live_session_for_sock, spawn_and_attach,
-    try_attach_existing, wire_stream,
+    AttachExisting, Link, MuxKey, UnixStream, connect_gate, has_live_session_for_sock,
+    is_sock_preserved, spawn_and_attach, try_attach_existing, wire_stream,
 };
 
 impl BrowserHost {
@@ -75,6 +75,7 @@ impl BrowserHost {
         // One that stopped answering is ended: its pages open again in a new one.
         let end_hung = self.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::EndHung);
         if let EngineEffect::EndHung { kill_sidecar, sock, outbox } = end_hung {
+            self.preview_chunk_budget.reset_all();
             let binding = self.mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take_bound();
             if let Some(binding) = binding {
                 binding.end_hung();
@@ -102,45 +103,95 @@ impl BrowserHost {
 
     /// A page is likely within `hold` (the pointer on a launcher for one, an agent's turn): the
     /// installed engine's process starts now, so the page doesn't wait for it, and it stops again
-    /// once `hold` passes with no tab opened. Nothing starts while a tab is open, an engine runs
-    /// or starts, or none is installed, and nothing downloads. One sleeping thread per call
-    /// keeps the hold; the next call's hold replaces it.
+    /// once `hold` passes with no tab opened. Nothing starts while a live engine tab is open, an
+    /// engine runs or starts, or none is installed, and nothing downloads. Scheduled on the shared
+    /// timer instead of a dedicated sleeping thread; the next call's hold replaces it.
     pub fn prepare(&mut self, hold: std::time::Duration) {
-        use std::sync::atomic::Ordering;
-        if !self.tabs.is_empty() || !matches!(self.status(), EngineStatus::Unchecked | EngineStatus::Installed | EngineStatus::Ready | EngineStatus::Connecting) {
+        if self.has_engine_tabs() || !matches!(self.status(), EngineStatus::Unchecked | EngineStatus::Installed | EngineStatus::Ready | EngineStatus::Connecting) {
             return;
         }
         rune::marks::mark("browser.engine.prepare");
-        let call = self.prepared.fetch_add(1, Ordering::Relaxed) + 1;
         if !self.is_connected() && self.status() != EngineStatus::Connecting {
             self.connect(Start::Only);
         }
+        self.arm_idle_hold(hold);
+    }
+
+    /// Starts or recovers the engine for an explicit profile maintenance action (cookie import or
+    /// clear), escalating a missing, paused, or background install to urgent and arming an idle
+    /// shutdown hold when no live engine tab keeps it alive.
+    pub fn prepare_for_maintenance(&mut self, hold: std::time::Duration) {
+        if matches!(self.status(), EngineStatus::Unsupported) {
+            return;
+        }
+        if matches!(self.status(), EngineStatus::Failed(_)) {
+            self.recover_transient_fault();
+        }
+        self.ensure_connected();
+        if !self.has_engine_tabs() && !matches!(self.status(), EngineStatus::Failed(_)) {
+            self.arm_idle_hold(hold);
+        }
+    }
+
+    fn arm_idle_hold(&self, hold: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        let call = self.prepared.fetch_add(1, Ordering::Relaxed) + 1;
         if self.keep_engine {
             return;
         }
-        let (opened, prepared, shared, mux_binding) = (
+        let (opened, prepared, shared, mux_binding, preview_chunk_budget) = (
             self.opened.clone(),
             self.prepared.clone(),
             self.shared.clone(),
             self.mux_binding.clone(),
+            self.preview_chunk_budget.clone(),
         );
         let sock = self.engine_socket().ok();
         let profile = profile::for_spawn(self.profile_dir.as_deref());
         let tabs = opened.load(Ordering::Relaxed);
-        std::thread::Builder::new()
-            .name("opencode-browser-hold".into())
-            .spawn(move || {
-                std::thread::sleep(hold);
-                if prepared.load(Ordering::Relaxed) == call && opened.load(Ordering::Relaxed) == tabs {
-                    let effect = shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::Unprepare);
-                    if let EngineEffect::Shutdown { outbox: Some(tx), sock: active_sock, .. } = effect {
-                        let binding = mux_binding.lock().unwrap_or_else(PoisonError::into_inner).take_bound();
-                        rune::marks::mark("browser.engine.unprepared");
-                        if let Some(binding) = binding {
-                            binding.detach_unprepare();
-                            drop(tx);
-                        } else {
-                            if let Some(sock) = active_sock.or(sock)
+        rune::task::spawn_after("opencode-browser-hold", hold, move || {
+            if prepared.load(Ordering::Relaxed) == call && opened.load(Ordering::Relaxed) == tabs {
+                // Hold `mux_binding -> shared` (matching `MuxSession::attach_client`) so a
+                // concurrent reconnect or relaunch preserve cannot swap the binding between
+                // `Unprepare` and `take_bound`.
+                let (old_gen, effect, binding) = {
+                    let mut slot = mux_binding.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_preserved() {
+                        return;
+                    }
+                    let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    if s.has_tabs {
+                        return;
+                    }
+                    let old_gen = s.generation;
+                    let effect = s.step(EngineEvent::Unprepare);
+                    let binding = if matches!(effect, EngineEffect::Shutdown { outbox: Some(_), .. }) {
+                        slot.take_bound()
+                    } else {
+                        None
+                    };
+                    drop(s);
+                    drop(slot);
+                    (old_gen, effect, binding)
+                };
+                // Scope to `old_gen`: this hold task lacks `&mut BrowserHost`, so a
+                // reconnect can establish a newer generation after both locks are released.
+                if matches!(effect, EngineEffect::Shutdown { .. }) {
+                    notify_win_startup_tier_gate();
+                    preview_chunk_budget.reset_generation(old_gen);
+                }
+                if let EngineEffect::Shutdown { outbox: Some(tx), sock: active_sock, .. } = effect {
+                    rune::marks::mark("browser.engine.unprepared");
+                    if let Some(binding) = binding {
+                        binding.detach_unprepare();
+                        drop(tx);
+                    } else {
+                        let target = active_sock.or(sock);
+                        let target_preserved = target
+                            .as_deref()
+                            .is_some_and(|s| is_sock_preserved(s, profile.as_deref()));
+                        if !target_preserved {
+                            if let Some(sock) = target
                                 && !has_live_session_for_sock(&sock, profile.as_deref())
                             {
                                 std::fs::remove_file(sock).ok();
@@ -149,8 +200,9 @@ impl BrowserHost {
                         }
                     }
                 }
-            })
-            .ok();
+            }
+        })
+        .ok();
     }
 
     /// The first page of the run is open on a running engine: a newer release the source offers
@@ -200,21 +252,24 @@ impl BrowserHost {
         let EngineEffect::Generation(generation) = effect else {
             return;
         };
+        notify_win_startup_tier_gate();
+        self.preview_chunk_budget.reset_all();
         self.cdp_responses.clear();
         self.cdp_response_order.clear();
         self.cancelled_cdp.clear();
         self.clear_cdp_events();
-        let sock = match self.engine_socket() {
+        let profile = profile::for_spawn(self.profile_dir.as_deref());
+        let sock = match installer::socket_path_or_fault(self.socket_override.as_deref()) {
             Ok(path) => path,
-            Err(err) => {
+            Err(fault) => {
+                crate::engine_log::log(profile.as_deref(), &format!("browser socket rejected: {fault}"));
                 self.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::LinkStatus {
                     generation,
-                    status: EngineStatus::Failed(Fault::Dirs(err).into()),
+                    status: EngineStatus::Failed(fault.into()),
                 });
                 return;
             }
         };
-        let profile = profile::for_spawn(self.profile_dir.as_deref());
         let mux_key = MuxKey::new(&sock, profile.as_deref());
         self.record_launched_extensions();
         let extension_args = self.startup_extension_args();
@@ -247,15 +302,19 @@ impl BrowserHost {
             }
             let gate = connect_gate(&link.mux_key);
             let connect_guard = gate.lock().unwrap_or_else(PoisonError::into_inner);
-            if !link.current() {
+            if !link.current() || is_sock_preserved(&sock, profile.as_deref()) {
                 return;
             }
-            if try_attach_existing(&link, start == Start::FreshForPage, &connect_guard) {
-                crate::engine_log::log(
-                    link.profile.as_deref(),
-                    &format!("gen={generation} attach-mux sock={}", sock.display()),
-                );
-                return;
+            match try_attach_existing(&link, start == Start::FreshForPage, &connect_guard) {
+                AttachExisting::Attached => {
+                    crate::engine_log::log(
+                        link.profile.as_deref(),
+                        &format!("gen={generation} attach-mux sock={}", sock.display()),
+                    );
+                    return;
+                }
+                AttachExisting::Preserved => return,
+                AttachExisting::Miss => {}
             }
             if start != Start::FreshForPage
                 && let Ok(stream) = UnixStream::connect(&sock)
@@ -264,7 +323,7 @@ impl BrowserHost {
                     link.profile.as_deref(),
                     &format!("gen={generation} attach-existing sock={}", sock.display()),
                 );
-                let _ = wire_stream(stream, None, &link, ConnectOrigin::Reused, None, None);
+                let _ = wire_stream(stream, None, &link, ConnectOrigin::Reused, None, None, &connect_guard);
                 return;
             }
             let Some(profile) = profile else {
@@ -307,7 +366,7 @@ impl BrowserHost {
                 }
             };
             rune::marks::mark("browser.engine.spawn");
-            spawn_and_attach(&engine, &sock, &profile, None, &link);
+            spawn_and_attach(&engine, &sock, &profile, None, &link, &connect_guard);
             drop(connect_guard);
             // Earlier versions this one replaces, now nothing starts them (for a page only: an
             // engine started ahead of one leaves the folder alone).

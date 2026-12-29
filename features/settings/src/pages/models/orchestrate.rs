@@ -12,7 +12,7 @@ use rune::{Align, Color, El, TextStyle, Tx, col, icon, row, text};
 use rune_theme_opencode::icons as ic;
 use serde_json::Value;
 
-use super::NAME;
+use crate::pages::NAME;
 use super::group_models;
 use crate::host::{OrchestrateRole, SettingsHost};
 

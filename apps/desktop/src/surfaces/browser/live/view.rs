@@ -57,7 +57,7 @@ pub(crate) fn toolbar(s: &App, p: &Pal, id: u64) -> Option<El> {
     }
     let tab = s.workspace_panes.browser.host.tab(id)?;
     if !super::candidate(tab)
-        || s.browser_tab_session(id) != s.active_session_id()
+        || s.browser_tab_owner(id) != s.active_session_id().map(|sid| (crate::servers::runtime::active(s), sid))
         || !s.session_server_is_local(s.active_session_id())
     {
         return None;

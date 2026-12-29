@@ -61,7 +61,7 @@ fn label(s: &App, model: &ModelRef) -> String {
         .map(|m| m.group.as_str())
         .filter(|group| !group.is_empty())
         .unwrap_or(&model.provider);
-    let variant = session_view::pickers::normalized_variant(&model.variant);
+    let variant = opencode_pickers::normalized_variant(&model.variant);
     if variant.is_empty() { format!("{provider} · {}", model.id) } else { format!("{provider} · {} · {variant}", model.id) }
 }
 

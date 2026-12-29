@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use opencode_kit::client::{FileInput, Inline, Prompt};
+use opencode_kit::json::__serde::de::Deserialize;
 use opencode_kit::model::Attachment;
 use opencode_storage::chunk::blob_id;
 use opencode_storage::{OutboxAttachment, OutboxEntry, OutboxPut, OutboxRow, OutboxUpdate};
@@ -27,9 +28,10 @@ fn push_key(out: &mut Vec<u8>, first: &mut bool, key: &str) {
 
 /// Serializes `p` directly to compact JSON bytes, substituting inline attachments with
 /// `blob:<id>` + `blobPrefix` without building an intermediate `serde_json::Value` DOM.
+#[inline(never)]
 fn serialize_prompt_with_blobs(
     p: &Prompt,
-    blob: &mut impl FnMut(&Arc<[u8]>) -> String,
+    blob: &mut dyn FnMut(&Arc<[u8]>) -> String,
 ) -> serde_json::Result<String> {
     // Destructure exhaustively so adding a field to `Prompt` requires updating this serializer.
     let Prompt {
@@ -46,7 +48,6 @@ fn serialize_prompt_with_blobs(
         agent,
         model,
         admission,
-        secrets,
     } = p;
     let mut out = Vec::with_capacity(text.len().saturating_add(256));
     out.push(b'{');
@@ -114,10 +115,6 @@ fn serialize_prompt_with_blobs(
         push_key(&mut out, &mut first, "admission");
         serde_json::to_writer(&mut out, guard)?;
     }
-    if !secrets.is_empty() {
-        push_key(&mut out, &mut first, "secrets");
-        serde_json::to_writer(&mut out, secrets)?;
-    }
     out.push(b'}');
     Ok(String::from_utf8(out).unwrap_or_else(|_| "null".into()))
 }
@@ -159,7 +156,10 @@ pub fn build(server: String, s: Sent) -> OutboxPut {
     let draft_json = if s.context.is_empty() {
         text(serde_json::to_string(&s.draft))
     } else {
-        serde_json::json!({ "text": s.draft.text, "pills": s.draft.pills, "context": s.context }).to_string()
+        let context = s.context.iter().map(|f| serde_json::json!({
+            "path": f.path, "start": f.start, "end": f.end,
+        })).collect::<Vec<_>>();
+        serde_json::json!({ "text": s.draft.text, "pills": s.draft.pills, "context": context }).to_string()
     };
     let row = OutboxRow {
         server,
@@ -231,7 +231,16 @@ pub fn sent(entry: OutboxEntry) -> Sent {
             Attachment { mime: a.mime.clone(), name: a.name.clone(), bytes: data.unwrap_or_else(|| Arc::from([])), media: a.media.clone() }
         })
         .collect();
+    // Old rows can reference the retired secret attachments. Do not silently replay
+    // such a prompt without the credential reference the user selected.
+    let mut legacy_secret = false;
     let prompt = row.prompt_json.as_deref().and_then(|t| {
+        if t.contains("\"secrets\"") && serde_json::from_str::<Value>(t).ok()?
+            .get("secrets").is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
+            legacy_secret = true;
+            return None;
+        }
         if !t.contains("blob:") {
             return serde_json::from_str::<Prompt>(t).ok();
         }
@@ -261,7 +270,7 @@ pub fn sent(entry: OutboxEntry) -> Sent {
                 m.remove("blobPrefix");
             }
         }
-        let mut p: Prompt = serde_json::from_value(v).ok()?;
+        let mut p = Prompt::deserialize(&v).ok()?;
         for (f, i) in p.files.iter_mut().zip(inline) {
             f.inline = i;
         }
@@ -277,8 +286,13 @@ pub fn sent(entry: OutboxEntry) -> Sent {
     );
     let operation = serde_json::from_str::<super::machine::Operation>(&row.operation_json);
     let context = if row.draft_json.contains("\"context\"") {
-        serde_json::from_str::<Value>(&row.draft_json).ok().and_then(|mut v| {
-            v.get_mut("context").map_or_else(|| Some(Vec::new()), |value| serde_json::from_value(value.take()).ok())
+        serde_json::from_str::<Value>(&row.draft_json).ok().and_then(|draft| {
+            let Some(rows) = draft.get("context") else { return Some(Vec::new()) };
+            rows.as_array()?.iter().map(|row| Some(opencode_runtime::ContextFile {
+                path: row["path"].as_str()?.to_owned(),
+                start: u32::try_from(row["start"].as_u64()?).ok()?,
+                end: u32::try_from(row["end"].as_u64()?).ok()?,
+            })).collect::<Option<Vec<_>>>()
         })
     } else {
         Some(Vec::new())
@@ -293,7 +307,8 @@ pub fn sent(entry: OutboxEntry) -> Sent {
         || (row.state == "Waiting" && matches!(operation, Ok(super::machine::Operation::Worktree { .. })));
     let phase = match row.state.as_str() {
         "Accepted" => Phase::Accepted,
-        _ if missing => Phase::Held { why: "无法读取附件，请恢复附件后重试".into() },
+        _ if missing => Phase::Held { why: super::reason::ATTACHMENT_UNREADABLE.into() },
+        _ if legacy_secret => Phase::Held { why: "旧版消息含已停用的密钥引用，请核对内容后重新填写".into() },
         _ if !valid => Phase::Held { why: "原始消息或操作不完整，请先核对".into() },
         _ if preparing_tree => Phase::Held { why: "工作树创建结果待核对，请检查目录再编辑消息".into() },
         "Held" => Phase::Held { why },

@@ -177,12 +177,12 @@ fn step(sync: &mut TeamSync, server: String, ev: SyncEvent) -> Effect {
     Effect::Fetch(ticket)
 }
 
-fn fetch(srv: &Server) -> Result<Vec<TeamView>, Failure> {
-    let result = srv.write("POST", "/api/rpc/rune.weilai-team/listTeams", Some(json!({ "input": { "includeEnded": false } })));
+async fn fetch(srv: &Server) -> Result<Vec<TeamView>, Failure> {
+    let result = srv.write("POST", "/api/rpc/rune.weilai-team/listTeams", Some(json!({ "input": { "includeEnded": false } }))).await;
     match result {
         Ok(value) => parse_teams_reply(&value).ok_or(Failure::Offline),
         Err(error) if error.to_string().to_lowercase().contains("rpc is unavailable") => {
-            let list = srv.write("POST", "/api/rpc/rune.weilai-plugins/listPlugins", Some(json!({ "input": {} })));
+            let list = srv.write("POST", "/api/rpc/rune.weilai-plugins/listPlugins", Some(json!({ "input": {} }))).await;
             let disabled = list.as_ref().ok().and_then(|v| v["output"]["plugins"].as_array()).is_some_and(|items| {
                 items.iter().any(|p| p["filename"] == "weilai-team.ts" && p["builtin"] == true && p["enabled"] == false)
             });
@@ -232,8 +232,8 @@ impl App {
         match effect {
             Effect::None => {}
             Effect::Wake(delay) => self.later(Box::new(move |_, tx| tx.wake_after(delay))),
-            Effect::Fetch(ticket) => self.job(move |srv| {
-                let result = fetch(srv);
+            Effect::Fetch(ticket) => self.job_async(move |srv| async move {
+                let result = fetch(&srv).await;
                 Box::new(move |s: &mut App, tx: &mut Tx| {
                     s.dispatch_team_sync(SyncEvent::Finished { ticket, result, now: *s.now_ms });
                     tx.instant();

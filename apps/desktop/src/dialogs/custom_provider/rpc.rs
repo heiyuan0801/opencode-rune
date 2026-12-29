@@ -82,19 +82,18 @@ fn parse_provider_items(arr: &[Value]) -> Vec<CustomProviderItem> {
         .collect()
 }
 
-fn call_rpc(srv: &Server, dir: Option<&str>, method: &str, body: Value) -> Result<Value, String> {
+async fn call_rpc(srv: &Server, dir: Option<&str>, method: &str, body: Value) -> Result<Value, String> {
     let path = format!("/api/rpc/rune.custom-openai/{method}{}", location_query(dir));
     // Cold workspaces lazy-load plugins on first request; retry briefly when RPC is still initializing.
     for delay_ms in [0u64, 300, 600, 900, 1200] {
-        #[cfg(not(target_arch = "wasm32"))]
         if delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            opencode_kit::async_task::sleep_async(std::time::Duration::from_millis(delay_ms)).await;
         }
-        match srv.write_with_timeout("POST", &path, Some(json!({ "input": body.clone() })), std::time::Duration::from_secs(35)) {
+        match srv.write_with_timeout("POST", &path, Some(json!({ "input": body.clone() })), std::time::Duration::from_secs(35)).await {
             Ok(v) => return Ok(v.get("output").cloned().unwrap_or(v)),
             Err(e) => {
                 if is_rpc_unavailable(&e) {
-                    if !cfg!(target_arch = "wasm32") && delay_ms < 1200 {
+                    if delay_ms < 1200 {
                         continue;
                     }
                     return Err(RPC_UNAVAILABLE.into());
@@ -106,12 +105,12 @@ fn call_rpc(srv: &Server, dir: Option<&str>, method: &str, body: Value) -> Resul
     Err(RPC_UNAVAILABLE.into())
 }
 
-pub(super) fn rpc_list(srv: &Server, dir: Option<&str>) -> Result<Vec<CustomProviderItem>, String> {
-    let out = call_rpc(srv, dir, "list", json!({}))?;
+pub(super) async fn rpc_list(srv: &Server, dir: Option<&str>) -> Result<Vec<CustomProviderItem>, String> {
+    let out = call_rpc(srv, dir, "list", json!({})).await?;
     out["providers"].as_array().map(|a| parse_provider_items(a)).ok_or_else(|| "未收到最新供应商列表，请重新加载核对".to_owned())
 }
 
-pub(super) fn rpc_save(
+pub(super) async fn rpc_save(
     srv: &Server,
     dir: Option<&str>,
     editing: (Option<&str>, Option<&str>, Protocol),
@@ -132,7 +131,7 @@ pub(super) fn rpc_save(
     if let Some(version) = editing.1 {
         body["revision"] = json!(version);
     }
-    let out = call_rpc(srv, dir, "save", body)?;
+    let out = call_rpc(srv, dir, "save", body).await?;
     if !out["ok"].as_bool().unwrap_or(false) {
         let msg = out["error"].as_str().filter(|msg| api_key.is_empty() || !msg.contains(api_key));
         return Err(msg.unwrap_or("保存自定义供应商失败，请检查接口和密钥").to_owned());
@@ -152,18 +151,18 @@ fn parse_mutation(out: &Value, error: Option<String>) -> Result<MutationResult, 
     })
 }
 
-pub(super) fn rpc_refresh(srv: &Server, dir: Option<&str>, id: &str) -> Result<MutationResult, String> {
-    let out = call_rpc(srv, dir, "refresh", json!({ "id": id }))?;
+pub(super) async fn rpc_refresh(srv: &Server, dir: Option<&str>, id: &str) -> Result<MutationResult, String> {
+    let out = call_rpc(srv, dir, "refresh", json!({ "id": id })).await?;
     let error = (out["ok"] != true).then(|| out["error"].as_str().unwrap_or("刷新模型列表失败").to_owned());
     parse_mutation(&out, error)
 }
 
-pub(super) fn rpc_remove(srv: &Server, dir: Option<&str>, id: &str, revision: Option<&str>) -> Result<MutationResult, String> {
+pub(super) async fn rpc_remove(srv: &Server, dir: Option<&str>, id: &str, revision: Option<&str>) -> Result<MutationResult, String> {
     let mut body = json!({ "id": id });
     if let Some(version) = revision {
         body["revision"] = json!(version);
     }
-    let out = call_rpc(srv, dir, "remove", body)?;
+    let out = call_rpc(srv, dir, "remove", body).await?;
     if !out["ok"].as_bool().unwrap_or(false) {
         return Err(out["error"].as_str().unwrap_or("删除自定义供应商失败").to_owned());
     }

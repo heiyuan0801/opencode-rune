@@ -5,12 +5,12 @@ mod delivery;
 mod dialog;
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use opencode_feature_inbox::send_failed::{self, Sent};
 use opencode_kernel::{KernelBuilder, Slot};
 use opencode_kit::client::Server;
-use opencode_kit::model::{Delivery, ModelRef};
+use opencode_kit::model::{Delivery, InboxRead, ModelRef};
 use opencode_kit::prompt::Admission;
 use rune::Tx;
 
@@ -42,7 +42,6 @@ struct Intent {
     draft: crate::prompt_history::Entry,
     attach: u64,
     quotes: u64,
-    secrets: u64,
     agent: String,
     transport: String,
 }
@@ -52,7 +51,9 @@ enum State {
     #[default]
     Idle,
     Checking {
-        ticket: Arc<()>,
+        // The job owns the ticket. Closing a server's job queue releases it, so
+        // an identical draft can be checked again after replacing that server.
+        ticket: Weak<()>,
         intent: Box<Intent>,
         approved: Option<Box<Admission>>,
     },
@@ -86,7 +87,7 @@ enum Effect {
     Fetch(Arc<()>, Box<Intent>),
     Ask,
     Resume(Box<Intent>),
-    Receipt(String, String, send_failed::receipt::Receipt),
+    Receipt(String, String, check::CheckedReceipt),
     Warn(&'static str),
 }
 
@@ -96,13 +97,13 @@ fn step(state: &mut State, event: Event) -> Effect {
             if matches!(state, State::Confirm { .. } | State::Granted { .. }) {
                 return Effect::None;
             }
-            if let State::Checking { intent: old, .. } = state
-                && *old == intent
+            if let State::Checking { intent: old, ticket, .. } = state
+                && ticket.strong_count() != 0 && *old == intent
             {
                 return Effect::None;
             }
             let ticket = Arc::new(());
-            *state = State::Checking { ticket: ticket.clone(), intent: intent.clone(), approved: None };
+            *state = State::Checking { ticket: Arc::downgrade(&ticket), intent: intent.clone(), approved: None };
             Effect::Fetch(ticket, intent)
         }
         Event::Confirm => {
@@ -111,11 +112,11 @@ fn step(state: &mut State, event: Event) -> Effect {
             }
             let State::Confirm { intent, proposal } = std::mem::take(state) else { return Effect::None };
             let ticket = Arc::new(());
-            *state = State::Checking { ticket: ticket.clone(), intent: intent.clone(), approved: Some(proposal) };
+            *state = State::Checking { ticket: Arc::downgrade(&ticket), intent: intent.clone(), approved: Some(proposal) };
             Effect::Fetch(ticket, intent)
         }
         Event::Checked { ticket, outcome } => {
-            if !matches!(state, State::Checking { ticket: current, .. } if Arc::ptr_eq(current, &ticket)) {
+            if !matches!(state, State::Checking { ticket: current, .. } if current.ptr_eq(&Arc::downgrade(&ticket))) {
                 return Effect::None;
             }
             let State::Checking { intent, approved, .. } = std::mem::take(state) else { return Effect::None };
@@ -216,14 +217,16 @@ fn queued_model(id: &str) -> Option<ModelRef> {
     (!target.id.is_empty()).then_some(target)
 }
 
-fn read(server: &Server, intent: &Intent, sent: Option<&Sent>) -> Result<Outcome, &'static str> {
+async fn read(server: &Server, intent: &Intent, pending: Option<(Sent, InboxRead)>) -> Result<Outcome, &'static str> {
+    let (sent, registration) = pending.unzip();
+    let sent = sent.as_ref();
     let result = check::review(
         server,
         &intent.request,
-        sent.map(|s| s.id.as_str()),
+        sent.zip(registration).map(|(s, read)| (s.id.as_str(), read)),
         sent.is_some_and(Sent::creates),
         sent.and_then(|s| s.prompt.as_ref()).is_some_and(|p| p.delivery == Some(Delivery::Queue)),
-    )?;
+    ).await?;
     if let (Some(sent), Outcome::Eligible(next)) = (sent, &result)
         && let Some(old) = sent.prompt.as_ref().and_then(|p| p.admission.as_deref())
         && (old.server != next.server
@@ -341,7 +344,6 @@ impl App {
             agent: picked.agent,
             draft: crate::prompt_history::Entry::of(&self.composer),
             attach: rune::Tracked::version(self.composer_ext.attach.queue_tracked()),
-            secrets: self.kernel.slots.version(&crate::session::composer::secrets::COMPOSER_SECRETS),
             quotes: self.kernel.slots.version(&crate::quote::QUOTE),
             transport: srv.base.clone(),
         })
@@ -359,8 +361,12 @@ impl App {
                     Action::Retry(id) => self.unsent.get(id).cloned(),
                     _ => None,
                 };
-                self.job(move |srv| {
-                    let outcome = read(srv, &intent, sent.as_ref());
+                let pending = sent.map(|s| {
+                    let read = self.inboxes.entry(s.session.clone()).or_default().begin_background_read();
+                    (s, read)
+                });
+                self.job_async(move |srv| async move {
+                    let outcome = read(&srv, &intent, pending).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| {
                         let current = s.intent(intent.action.clone());
                         let outcome = if current.as_ref() == Some(&intent) && !crate::reconnect::down(s) {
@@ -375,7 +381,7 @@ impl App {
             Effect::Resume(intent) => {
                 match intent.action {
                     Action::Submit(mode) => self.submit_mode(mode, tx),
-                    Action::Quote(_) => crate::quote::editor::send(self, tx),
+                    Action::Quote(_) => opencode_feature_annotations::quote::editor::send(self, tx),
                     Action::Comment { key, alternate, from } => {
                         // The original line/browser comment callback has already returned.
                         // Remove exactly its card only after its prompt was taken.
@@ -486,7 +492,7 @@ impl App {
             return false;
         }
         if edit.is_some() {
-            if !self.composer_ext.attach.uploads.is_empty() {
+            if self.composer_ext.attach.has_pending_uploads_for(crate::servers::runtime::active(self), Some(session)) {
                 crate::status_toast::say(
                     self,
                     opencode_i18n::t!("rune.send.uploading.title"),
@@ -530,7 +536,7 @@ impl App {
         let Some(session) = self.open_root_session() else { return };
         let Some(grant) = self.authorize(Action::Compact { slash }) else { return };
         let model = match grant {
-            Some(g) if g.previous.as_ref().is_some_and(|m| session_view::pickers::same_model(m, &g.model)) => None,
+            Some(g) if g.previous.as_ref().is_some_and(|m| opencode_pickers::same_model(m, &g.model)) => None,
             Some(g) => Some(g.model),
             None => self.picked_choice().1,
         };

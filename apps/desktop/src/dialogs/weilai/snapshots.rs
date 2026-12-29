@@ -206,7 +206,7 @@ fn step(state: &mut State, event: Event) -> Vec<Effect> {
     vec![Effect::Fetch(state.seq, request)]
 }
 
-fn rpc(srv: &Server, dir: &str, request: &Request) -> Result<Reply, String> {
+async fn rpc(srv: &Server, dir: &str, request: &Request) -> Result<Reply, String> {
     let (method, input) = match request {
         Request::List => ("list", json!({})),
         Request::Preview(id) => ("preview", json!({ "id": id })),
@@ -215,8 +215,8 @@ fn rpc(srv: &Server, dir: &str, request: &Request) -> Result<Reply, String> {
     let path = format!("/api/rpc/rune.weilai-snapshots/{method}{}", location_query(Some(dir)));
     let body = json!({ "input": input });
     let mut data = match request {
-        Request::List | Request::Preview(_) => super::workspace::read_rpc(srv, &path, body),
-        Request::Restore { .. } => srv.write("POST", &path, Some(body)),
+        Request::List | Request::Preview(_) => super::workspace::read_rpc(srv, &path, body).await,
+        Request::Restore { .. } => srv.write("POST", &path, Some(body)).await,
     }.map_err(|_| {
         if matches!(request, Request::Restore { .. }) {
             "未能确认恢复结果，请刷新列表并检查文件后再操作。".to_string()
@@ -256,8 +256,8 @@ fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
             Effect::Fetch(seq, request) => {
                 let Some(target) = s.kernel.slots.untracked(&STATE).dialog.as_ref().and_then(|dialog| dialog.target.as_ref()) else { continue };
                 let dir = target.dir.clone();
-                s.job(move |srv| {
-                    let result = Box::new(rpc(srv, &dir, &request));
+                s.job_async(move |srv| async move {
+                    let result = Box::new(rpc(&srv, &dir, &request).await);
                     let selected = match request { Request::Preview(id) => Some(id), _ => None };
                     Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::Finished(seq, result, selected), tx)) as Apply
                 });

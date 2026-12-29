@@ -6,7 +6,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
+use rune_sha::{Sha256, hex_lower};
 
 const WEILAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/weilai-chat.ts");
 const CUSTOM_OPENAI_PLUGIN: &str = include_str!("../../../../../../.opencode/plugins/custom-openai.ts");
@@ -53,13 +53,13 @@ fn legacy(name: &str, digest: &str) -> bool {
 }
 
 fn shipped(name: &str, bytes: &[u8]) -> bool {
-    if legacy(name, &format!("{:x}", Sha256::digest(bytes))) {
+    if legacy(name, &hex_lower(&Sha256::digest(bytes))) {
         return true;
     }
     // Windows source checkouts may use CRLF. Only accept a known release digest
     // after normalizing line endings, leaving all user edits unowned.
     std::str::from_utf8(bytes).is_ok_and(|source| {
-        source.contains("\r\n") && legacy(name, &format!("{:x}", Sha256::digest(source.replace("\r\n", "\n"))))
+        source.contains("\r\n") && legacy(name, &hex_lower(&Sha256::digest(source.replace("\r\n", "\n").as_bytes())))
     })
 }
 
@@ -119,7 +119,7 @@ fn install(dir: &Path, receipts: &Path, name: &str, content: &str) -> io::Result
     } else {
         active
     };
-    let receipt = |bytes: &[u8]| receipts.join(format!("{name}.{:x}", Sha256::digest(bytes)));
+    let receipt = |bytes: &[u8]| receipts.join(format!("{name}.{}", hex_lower(&Sha256::digest(bytes))));
     let previous = if regular(&path)? {
         let bytes = fs::read(&path)?;
         if bytes == content.as_bytes() {

@@ -7,10 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_arch = "wasm32")]
+pub mod accounts_split;
 pub mod catalog;
 pub mod dialog;
 pub mod form;
-pub mod go_onboarding;
 mod list_intern;
 pub mod machine;
 pub mod picker_reads;
@@ -22,6 +23,8 @@ pub mod usage_limit;
 pub mod view;
 pub mod welcome;
 
+use std::cell::Cell;
+
 use rune::machine::Effects;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use serde_json::Value;
@@ -30,11 +33,12 @@ use opencode_kit::servers::ServerKey;
 
 pub use catalog::{
     CatalogRead, Catalogs, ProviderInfo, ProviderModelsRead, SyncAfter, apply_provider_models,
-    fetch_provider_models, integration_of, integrations, invalidate_catalogs,
-    on_credential_or_integration_updated, provider_infos, seed_catalogs, sync_catalogs,
+    dialog_integration_of, dialog_integrations, dialog_provider_infos, fetch_provider_models,
+    integration_of, integrations, invalidate_catalogs, on_credential_or_integration_updated,
+    provider_infos, seed_catalogs, sync_catalogs,
 };
 pub use picker_reads::{PickerList, PickerRead, PickerReads, SyncActiveStamp};
-pub use run::{ConnectJob, ConnectReply, ConnectRequest, apply_reply, execute_request};
+pub use run::{CatalogReply, CatalogRequest, ConnectJob, ConnectReply, ConnectRequest, apply_reply, apply_reply_on, execute_request};
 
 use dialog::{Accounts, Dialog, Event, Provider, Step};
 
@@ -46,8 +50,6 @@ pub const WELCOME_OVERLAY_ID: &str = "dialog.connect.welcome";
 pub const USAGE_LIMIT_OVERLAY_ID: &str = "dialog.connect.usage-limit";
 /// Overlay stack identifier for the unpaid free-model picker (`opencode_kernel::OverlayStack`).
 pub const UNPAID_OVERLAY_ID: &str = "dialog.connect.unpaid";
-/// Overlay stack identifier for the OpenCode Go onboarding dialog (`opencode_kernel::OverlayStack`).
-pub const GO_ONBOARDING_OVERLAY_ID: &str = "dialog.connect.go-onboarding";
 
 /// `providers/connect/remote.tsx::authServerName`. An HTTP connection on *any* loopback
 /// port counts as local here. A plugin's SSH tunnel remains remote even when it listens on
@@ -84,6 +86,9 @@ pub struct Open {
     pub search: TextEdit,
     /// The list's lit row, by integration id.
     pub active: Option<String>,
+    /// Last window-space pointer point seen on a model row; held in a `Cell` so stationary or
+    /// already-active pointer moves never bump the tracked `Connect` slot.
+    pub(crate) pointer: Cell<Option<[f32; 2]>>,
     /// The API key or the pasted code; a new step starts it empty.
     pub entry: TextEdit,
     /// A form step's text, or its own answer; a new step starts it on its default.
@@ -103,7 +108,7 @@ pub enum CopyStatus {
 }
 
 /// Active modal owned by [`Connect`]: mutually exclusive across Connect, ChatGPT welcome,
-/// ChatGPT usage limit, unpaid free-model picker, and OpenCode Go onboarding.
+/// ChatGPT usage limit, and unpaid free-model picker.
 #[derive(Default)]
 pub enum Modal {
     #[default]
@@ -112,7 +117,6 @@ pub enum Modal {
     Welcome,
     UsageLimit { workspace: bool, copy: CopyStatus },
     Unpaid { active: Option<usize> },
-    GoOnboarding(Box<go_onboarding::GoOnboarding>),
 }
 
 pub enum ModalEvent {
@@ -134,10 +138,6 @@ pub enum ModalEvent {
     OpenUnpaid,
     /// Close the unpaid free-model picker modal.
     CloseUnpaid,
-    /// Open the OpenCode Go onboarding dialog, replacing any active modal.
-    OpenGoOnboarding(Box<go_onboarding::GoOnboarding>),
-    /// Close the OpenCode Go onboarding dialog.
-    CloseGoOnboarding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +157,6 @@ impl Modal {
             Self::Welcome => Some(WELCOME_OVERLAY_ID),
             Self::UsageLimit { .. } => Some(USAGE_LIMIT_OVERLAY_ID),
             Self::Unpaid { .. } => Some(UNPAID_OVERLAY_ID),
-            Self::GoOnboarding(_) => Some(GO_ONBOARDING_OVERLAY_ID),
         }
     }
 
@@ -212,37 +211,14 @@ impl Modal {
                 *m = Self::Closed;
                 Effects::two(ModalEffect::CloseOverlay(UNPAID_OVERLAY_ID), ModalEffect::FocusComposer)
             }
-            (m, ModalEvent::OpenGoOnboarding(open)) => {
-                *m = Self::GoOnboarding(open);
-                match prev {
-                    Some(id) if id != GO_ONBOARDING_OVERLAY_ID => Effects::two(ModalEffect::CloseOverlay(id), ModalEffect::OpenOverlay(GO_ONBOARDING_OVERLAY_ID)),
-                    _ => Effects::one(ModalEffect::OpenOverlay(GO_ONBOARDING_OVERLAY_ID)),
-                }
-            }
-            (m @ Self::GoOnboarding(_), ModalEvent::CloseGoOnboarding) => {
-                *m = Self::Closed;
-                Effects::two(ModalEffect::CloseOverlay(GO_ONBOARDING_OVERLAY_ID), ModalEffect::FocusComposer)
-            }
             _ => Effects::none(),
         }
     }
 }
 
-/// One-shot override skipping project-navigation's automatic tab restore after an explicit remote
-/// Home landing from Connect.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum HomeRestore {
-    #[default]
-    Normal,
-    SkipOnce,
-}
-
 #[derive(Default)]
 pub struct Connect {
     pub modal: Modal,
-    home_restore: std::cell::Cell<HomeRestore>,
-    pub(crate) go_session_seq: u64,
-    pub(crate) late_recheck: Option<go_onboarding::LateRecheck>,
 }
 
 impl Connect {
@@ -282,27 +258,8 @@ impl Connect {
         }
     }
 
-    /// Whether the OpenCode Go onboarding dialog is open.
-    pub fn is_go_onboarding_open(&self) -> bool {
-        matches!(self.modal, Modal::GoOnboarding(_))
-    }
-
-    pub fn go_onboarding(&self) -> Option<&go_onboarding::GoOnboarding> {
-        match &self.modal {
-            Modal::GoOnboarding(open) => Some(open),
-            _ => None,
-        }
-    }
-
-    pub fn go_onboarding_mut(&mut self) -> Option<&mut go_onboarding::GoOnboarding> {
-        match &mut self.modal {
-            Modal::GoOnboarding(open) => Some(open),
-            _ => None,
-        }
-    }
-
-    /// Whether any Connect modal (provider dialog, ChatGPT welcome/usage limit, unpaid picker,
-    /// or Go onboarding) is open.
+    /// Whether any Connect modal (provider dialog, ChatGPT welcome/usage limit, or unpaid picker)
+    /// is open.
     pub fn is_modal_open(&self) -> bool {
         !matches!(self.modal, Modal::Closed)
     }
@@ -319,16 +276,6 @@ impl Connect {
             Modal::Dialog(open) => Some(open),
             _ => None,
         }
-    }
-
-    /// Arms a one-shot skip of project-navigation's automatic tab restore on the next Home landing.
-    pub fn skip_next_home_restore(&self) {
-        self.home_restore.set(HomeRestore::SkipOnce);
-    }
-
-    /// Consumes the one-shot Home landing tab-restore skip if armed.
-    pub fn take_skip_home_restore(&self) -> bool {
-        self.home_restore.replace(HomeRestore::Normal) == HomeRestore::SkipOnce
     }
 
     pub(crate) fn search_mut(&mut self) -> Option<&mut TextEdit> {
@@ -369,6 +316,12 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     /// Optional native Custom OpenAI-compatible provider dialog override. Returns true if handled.
     fn open_custom_provider(&mut self, _tx: &mut Tx) -> bool {
         false
+    }
+
+    /// Whether `a` and `b` identify the same live server peer (hosts with aliased peer keys may
+    /// override this to compare canonical peers).
+    fn same_peer_key(&self, a: &ServerKey, b: &ServerKey) -> bool {
+        a == b
     }
 
     /// Folder for a composer-launched sign-in (the active session's or draft's directory).
@@ -429,27 +382,14 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     }
     /// Selects a free model from the unpaid free-model picker.
     fn select_free_model(&mut self, _provider: &str, _id: &str, _tx: &mut Tx) {}
-    /// Selects an activated OpenCode Go model (marking it visible and recent).
-    fn select_go_model(&mut self, _provider: &str, _id: &str, _scope: Option<&str>, _tx: &mut Tx) {}
-    /// Opens the Usage dialog (`/usage`, `usage.view`).
-    fn open_usage(&mut self, _tx: &mut Tx) {}
-    /// Opens the model picker filtered to OpenCode Go models.
-    fn open_go_model_picker(&mut self, _tx: &mut Tx) {}
-    /// This install's Go onboarding A/B experiment arm at `dir` (or default location when `None`,
-    /// `useGoOnboardingArm`, `packages/app/src/onboarding/arm.ts`, `opencode#70459`): defined for
-    /// both arms on Desktop when `go_onboarding` is on so device sign-in reports control installs.
-    fn go_onboarding_arm(&self, _dir: Option<&str>) -> Option<go_onboarding::GoArm> {
-        None
-    }
-    /// Whether the new Go onboarding surfaces are enabled at `dir`: Desktop, `go_onboarding` on,
-    /// the remote `desktop_go_onboarding_kill` switch off, and this install in the treatment arm
-    /// (`useGoOnboardingEnabled`, `opencode#70459`, `#70468`).
-    fn go_onboarding_enabled(&self, dir: Option<&str>) -> bool {
-        self.go_onboarding_arm(dir) == Some(go_onboarding::GoArm::On)
-    }
 
     /// Models currently known to the composer's pickers.
     fn models(&self) -> &[Model];
+    /// Models currently known for `server` (defaults to [`Self::models`]).
+    fn models_for(&self, server: &ServerKey) -> &[Model] {
+        let _ = server;
+        self.models()
+    }
     /// Updates the host's picker providers list from `/api/provider`.
     fn load_providers(&mut self, list: &Value);
     /// Updates the host's picker config from `/api/config`.
@@ -476,6 +416,21 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
             PickerList::Integrations => {}
         }
     }
+    /// Applies `list`'s compact UTF-8 JSON payload keyed by its globally unique non-zero
+    /// `content_id`, letting hosts stream directly from `&str` without materializing a
+    /// `serde_json::Value` DOM on cache miss.
+    fn apply_picker_list_str(&mut self, list: PickerList, content_id: u64, raw: &str) {
+        let value = serde_json::from_str(raw).unwrap_or_else(|_| Value::Array(Vec::new()));
+        self.apply_picker_list(list, content_id, &value);
+    }
+    /// Whether process-global `/api/config` side effects (such as plugin options) already reflect
+    /// `content_id`. Hosts without cross-server global config state may return `true`.
+    fn has_config_content_id(&self, _content_id: u64) -> bool {
+        true
+    }
+    /// Refreshes process-global `/api/config` side effects from `raw` without re-projecting the
+    /// host's per-server picker list when `content_id` is already active on this server.
+    fn sync_config_options_str(&mut self, _content_id: u64, _raw: &str) {}
     /// Finalizes a batch of [`Self::apply_picker_list`] calls (e.g. syncing `Model::group` once
     /// after `Providers` and `Models` swap together).
     fn finish_picker_batch(&mut self) {}
@@ -484,6 +439,21 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     /// Applies the model picked on the final Models step (into `scope`, or starts a new session
     /// when `scope` is `None`).
     fn apply_connected_model(&mut self, key: &str, variant: Option<&str>, scope: Option<&str>, tx: &mut Tx);
+    /// Like [`Self::apply_connected_model`], pinned to `server`.
+    fn apply_connected_model_on(
+        &mut self,
+        server: &ServerKey,
+        key: &str,
+        variant: Option<&str>,
+        scope: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        let _ = server;
+        self.apply_connected_model(key, variant, scope, tx);
+    }
+    /// Notified when cached integration/provider/model catalogs changed on `server`.
+    /// Split hosts override this to keep dialog transition code out of the entry bundle until loaded.
+    fn on_catalogs_changed(&mut self, server: &ServerKey, tx: &mut Tx);
     /// Notified after catalog/model data changes (optional hook for host picker/UI refreshes).
     fn on_models_changed(&mut self, tx: &mut Tx) {
         let _ = tx;
@@ -507,6 +477,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     }
     /// Schedules an off-thread server request, timer, or next-poll deferred reply.
     fn spawn_job(&mut self, job: ConnectJob);
+    /// Schedules an off-thread server request, timer, or deferred reply pinned to `server`.
+    fn spawn_job_on(&mut self, server: &ServerKey, job: ConnectJob) {
+        let _ = server;
+        self.spawn_job(job);
+    }
 }
 
 fn focused(text: &str) -> TextEdit {
@@ -553,13 +528,14 @@ fn open_with(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: 
     apply_modal(
         host,
         ModalEvent::OpenDialog(Box::new(Open {
-            server,
+            server: server.clone(),
             dialog: Dialog::default(),
             auth_host,
             dir: dir.clone(),
             scope,
             search: focused(""),
             active: None,
+            pointer: Cell::new(None),
             entry: TextEdit::new(""),
             field: TextEdit::new(""),
             menu: None,
@@ -568,7 +544,7 @@ fn open_with(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: 
         tx,
     );
     fresh_inputs(host);
-    catalog::sync_catalogs(host, dir);
+    catalog::sync_catalogs_on(host, &server, dir);
     if let Some(id) = provider {
         let accounts = accounts_of(host, id);
         // A provider that isn't connected yet opens at its group, as picking it from the list does
@@ -584,7 +560,7 @@ fn open_with(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: 
 /// (`controller.ts` `grouped`, `opencode#70138`).
 fn grouped(host: &dyn ConnectHost, id: &str) -> bool {
     let standalone = host.connect().dialog().is_some_and(|o| o.dialog.standalone);
-    let list = catalog::integrations(host, connect_dir(host)).unwrap_or_default();
+    let list = catalog::dialog_integrations(host).unwrap_or_default();
     !standalone && list.iter().any(|i| view::listed_under(&i.id) == Some(id))
 }
 
@@ -617,6 +593,16 @@ pub fn close(host: &mut dyn ConnectHost, tx: &mut Tx) {
     apply_modal(host, ModalEvent::CloseDialog { show_welcome }, tx);
 }
 
+/// Closes the Connect dialog UI without dispatching `Event::Disposed` (so no remote sign-in
+/// cancellation is sent), for callers tearing down a dialog whose server was removed or replaced.
+pub fn close_detached(host: &mut dyn ConnectHost, tx: &mut Tx) {
+    if !host.connect().is_open() {
+        return;
+    }
+    tx.instant();
+    apply_modal(host, ModalEvent::CloseDialog { show_welcome: false }, tx);
+}
+
 /// Opens the Connect dialog directly onto a synthetic `provider` + `step` (for scene previews).
 pub fn preview_step(host: &mut dyn ConnectHost, provider: &str, step: Step) {
     open(host, None, false, &mut Tx::default());
@@ -637,7 +623,7 @@ pub fn preview_step(host: &mut dyn ConnectHost, provider: &str, step: Step) {
 /// or `Some(Some(dir))` for a specific folder.
 pub(crate) fn connect_target_dir(host: &dyn ConnectHost) -> Option<Option<&str>> {
     let server = host.server_key();
-    host.connect().dialog().filter(|o| o.server == server).map(|o| o.dir.as_deref())
+    host.connect().dialog().filter(|o| host.same_peer_key(&o.server, &server)).map(|o| o.dir.as_deref())
 }
 
 /// The folder the currently open Connect dialog targets on the active server, if any.
@@ -647,7 +633,7 @@ pub fn connect_dir(host: &dyn ConnectHost) -> Option<&str> {
 
 /// The integration's accounts as the server lists them, the active one first.
 pub fn accounts_of(host: &dyn ConnectHost, id: &str) -> Accounts {
-    let Some(i) = catalog::integration_of(host, connect_dir(host), id) else { return Accounts::default() };
+    let Some(i) = catalog::dialog_integration_of(host, id) else { return Accounts::default() };
     let list = i.accounts();
     let identity = i.identity_account().and_then(|a| a.identity.clone());
     Accounts {
@@ -660,14 +646,16 @@ pub fn accounts_of(host: &dyn ConnectHost, id: &str) -> Accounts {
 
 /// Runs one event through the dialog and its effects.
 pub fn connect_event(host: &mut dyn ConnectHost, event: Event, tx: &mut Tx) {
-    let (effects, moved, scope) = {
+    let (effects, moved, server, dir, scope) = {
         let Some(open) = host.connect_mut().dialog_mut() else { return };
+        let server = open.server.clone();
+        let dir = open.dir.clone();
         let scope = open.scope.clone();
         let (next, effects) = dialog::transition(&open.dialog, event);
         // A transition to another step (or method, or form) starts its inputs afresh.
         let moved = steps::inputs_id(&open.dialog) != steps::inputs_id(&next);
         open.dialog = next;
-        (effects, moved, scope)
+        (effects, moved, server, dir, scope)
     };
     if moved {
         fresh_inputs(host);
@@ -680,7 +668,7 @@ pub fn connect_event(host: &mut dyn ConnectHost, event: Event, tx: &mut Tx) {
         }
     }
     for effect in effects {
-        run::run_effect(host, effect, scope.as_deref(), tx);
+        run::run_effect(host, &server, dir.as_deref(), effect, scope.as_deref(), tx);
     }
 }
 
@@ -702,12 +690,17 @@ fn fresh_inputs(host: &mut dyn ConnectHost) {
 
 /// The catalogs changed: the dialog follows the accounts and Claude Agent's login.
 pub fn catalogs_changed(host: &mut dyn ConnectHost, tx: &mut Tx) {
-    go_onboarding::on_catalogs_changed(host, tx);
     let server = host.server_key();
-    let Some((id, claude)) = host
+    catalogs_changed_on(host, &server, tx);
+}
+
+/// The catalogs changed on `server`: updates the open dialog when it targets `server`.
+pub fn catalogs_changed_on(host: &mut dyn ConnectHost, server: &ServerKey, tx: &mut Tx) {
+    let h: &dyn ConnectHost = &*host;
+    let Some((id, claude)) = h
         .connect()
         .dialog()
-        .filter(|o| o.server == server)
+        .filter(|o| h.same_peer_key(&o.server, server))
         .and_then(|o| o.dialog.provider.as_ref())
         .map(|p| (p.id.clone(), matches!(p.step, Step::Claude { .. })))
     else {
@@ -723,9 +716,13 @@ pub fn catalogs_changed(host: &mut dyn ConnectHost, tx: &mut Tx) {
 
 /// The models a connection to `id` offers: its providers' (`id` or integrating as `id`).
 pub fn connection_models(host: &dyn ConnectHost, id: &str) -> Vec<Model> {
-    let infos = catalog::provider_infos(host, connect_dir(host)).unwrap_or_default();
+    let infos = catalog::dialog_provider_infos(host).unwrap_or_default();
     let of = |provider: &str| provider == id || infos.iter().any(|p| p.id == provider && p.integration.as_deref() == Some(id));
-    host.models().iter().filter(|m| of(m.provider())).cloned().collect()
+    let models = match host.connect().dialog() {
+        Some(open) => host.models_for(&open.server),
+        None => host.models(),
+    };
+    models.iter().filter(|m| of(m.provider())).cloned().collect()
 }
 
 /// Whether the connection offers any models to pick from (`controller.ts:hasModels`).
@@ -735,21 +732,21 @@ pub fn has_models(host: &dyn ConnectHost, provider: &str) -> bool {
 
 /// Display name for integration/provider `id` in the open dialog's location.
 pub fn provider_name(host: &dyn ConnectHost, id: &str) -> String {
-    let dir = connect_dir(host);
-    catalog::integration_of(host, dir, id)
+    catalog::dialog_integration_of(host, id)
         .map(|i| i.name.clone())
-        .or_else(|| catalog::provider_infos(host, dir).and_then(|ps| ps.iter().find(|p| p.id == id).map(|p| p.name.clone())))
+        .or_else(|| catalog::dialog_provider_infos(host).and_then(|ps| ps.iter().find(|p| p.id == id).map(|p| p.name.clone())))
         .unwrap_or_else(|| id.to_owned())
 }
 
 /// The dialog's keys: Escape closes it (or its open account menu), and the list's arrows and
 /// Enter pick a provider.
 pub fn key(host: &mut dyn ConnectHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if welcome::key(host, ev, tx)
-        || usage_limit::key(host, ev, tx)
-        || unpaid::key(host, ev, tx)
-        || go_onboarding::key(host, ev, tx)
-    {
+    #[cfg(not(target_arch = "wasm32"))]
+    if welcome::key(host, ev, tx) || usage_limit::key(host, ev, tx) || unpaid::key(host, ev, tx) {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if welcome::key(host, ev, tx) || usage_limit::key(host, ev, tx) {
         return true;
     }
     let (menu_open, in_picker, in_models) = match host.connect().dialog() {
@@ -760,7 +757,12 @@ pub fn key(host: &mut dyn ConnectHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ),
         None => return false,
     };
+    #[cfg(not(target_arch = "wasm32"))]
     if menu_open && steps::accounts::menu_key(host, ev, tx) {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if menu_open && accounts_split::menu_key(host, ev, tx) {
         return true;
     }
     if ev.key == Key::Escape {

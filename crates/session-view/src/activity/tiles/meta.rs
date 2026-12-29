@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use rune::{Color, El, TextStyle, Transition, row, text};
+use rune::{Align, Color, El, LiveText, TextStyle, Transition, row, text};
 
 use super::{SubagentStage, SubagentTimer, TileState, TileStatus};
 use crate::palette::Pal;
@@ -139,9 +139,33 @@ fn format_coarse(ms: i64) -> String {
     }
 }
 
-fn time_slot_min_w(ms: i64, coarse: bool) -> f32 {
+/// Formats a running subagent's live elapsed duration for `mode`, matching [`time_slot`].
+pub fn format_live_time(ms: i64, mode: SubagentTimer) -> String {
+    if mode == SubagentTimer::Coarse {
+        format_coarse(ms)
+    } else {
+        format_duration(ms, true)
+    }
+}
+
+/// Width-reservation tier matching [`time_slot_min_w`]: `0` for `< 60 s`, `1` for `< 1 h`,
+/// `2` for `< 100 h`, `3` for `>= 100 h`.
+#[inline]
+pub fn time_slot_tier(ms: i64) -> u8 {
+    if ms < 60_000 {
+        0
+    } else if ms < 3_600_000 {
+        1
+    } else if ms < 360_000_000 {
+        2
+    } else {
+        3
+    }
+}
+
+fn time_slot_min_w(ms: i64) -> f32 {
     thread_local! {
-        static CACHE: Cell<(u64, [f32; 4])> = const { Cell::new((u64::MAX, [0.0; 4])) };
+        static CACHE: Cell<(u64, [f32; 5])> = const { Cell::new((u64::MAX, [0.0; 5])) };
     }
     let epoch = rune::text::font_epoch();
     let widths = CACHE.with(|c| {
@@ -150,15 +174,16 @@ fn time_slot_min_w(ms: i64, coarse: bool) -> f32 {
             return w;
         }
         let m = |s: &str| rune::text::measure(s, &[], TIME_FONT, None).0.ceil();
-        let next = [m("00s"), m("00m 00s"), m("00h 00m"), m("<10s")];
+        let next = [m("00s").max(m("0.0s")), m("00m 00s"), m("00h 00m"), m("000h 00m"), m("<10s")];
         c.set((epoch, next));
         next
     });
-    if coarse && ms < 10_000 {
-        return widths[3].max(widths[0]);
+    match time_slot_tier(ms) {
+        0 => widths[4].max(widths[0]),
+        1 => widths[1],
+        2 => widths[2],
+        _ => widths[3],
     }
-    let idx = if ms < 60_000 { 0 } else if ms < 3_600_000 { 1 } else { 2 };
-    widths[idx]
 }
 
 /// Inputs for rendering a tile row's trailing elapsed time slot.
@@ -169,37 +194,45 @@ pub struct TimeSpec<'a> {
     pub running: bool,
     pub mode: SubagentTimer,
     pub reduced_motion: bool,
+    /// Optional live-text binding for non-rolling running timers so 1 Hz ticks repaint in place
+    /// inside the tier's reserved width without rebuilding the row or timeline.
+    pub live: Option<&'a LiveText>,
 }
 
 /// Right-aligned tabular duration slot whose `min_w` holds steady across live `9s -> 10s -> 59s`
 /// ticks and knob switches so adjacent `Explore ·` and `Needs you` labels never jitter
-/// horizontally, while settled durations hug their natural width.
+/// horizontally, including the final fractional-second label.
 pub fn time_slot(p: &Pal, spec: TimeSpec<'_>) -> El {
-    let coarse = spec.running && spec.mode == SubagentTimer::Coarse;
-    let label = if coarse {
-        format_coarse(spec.ms)
-    } else {
-        format_duration(spec.ms, spec.running)
-    };
+    let min_w = time_slot_min_w(spec.ms);
     let body = if spec.running
-        && spec.mode == SubagentTimer::Rolling
-        && !spec.reduced_motion
-        && let Some(key) = spec.key
+        && spec.mode != SubagentTimer::Rolling
+        && let Some(live) = spec.live
     {
-        let secs = (spec.ms.max(0) / 1000) as f64;
-        crate::odometer::odometer_end(key, label, secs, TIME_FONT, p.faint)
+        text(&*live.get())
+            .key(spec.key.unwrap_or("time"))
+            .w(min_w)
+            .align(Align::End)
+            .font(TIME_FONT)
+            .color(p.faint)
+            .live_text(live)
     } else {
-        text(label).key("time").font(TIME_FONT).color(p.faint)
+        let label = if spec.running {
+            format_live_time(spec.ms, spec.mode)
+        } else {
+            format_duration(spec.ms, false)
+        };
+        if spec.running
+            && spec.mode == SubagentTimer::Rolling
+            && !spec.reduced_motion
+            && let Some(key) = spec.key
+        {
+            let secs = (spec.ms.max(0) / 1000) as f64;
+            crate::odometer::odometer_end(key, label, secs, TIME_FONT, p.faint)
+        } else {
+            text(label).key(spec.key.unwrap_or("time")).font(TIME_FONT).color(p.faint)
+        }
     };
-    let mut slot = row()
-        .key("time-slot")
-        .justify_end()
-        .center_y()
-        .child(body);
-    if spec.running {
-        slot = slot.min_w(time_slot_min_w(spec.ms, coarse));
-    }
-    slot
+    row().key("time-slot").justify_end().center_y().min_w(min_w).child(body)
 }
 
 /// Trailing metadata cluster: optional status word (`Needs you` / `Failed` / `Done` / `Updated` /
@@ -221,11 +254,10 @@ pub fn right_meta(
         return None;
     }
     // A pointer that can't hover (a touch screen) shows the time at rest, where it always belongs.
-    let hover_only = time.is_some_and(|t| t.running && t.mode == SubagentTimer::Hidden);
-    let hide_time = hover_only && !crate::style::hover_none();
+    let leading_time = time.is_some_and(|t| t.mode == SubagentTimer::Hidden) && !crate::style::hover_none();
     let mut r = row().key("right").gap(6.0).center_y().transition(Transition::none());
     let mut need_dot_before_time = false;
-    if hide_time && let Some(spec) = time {
+    if leading_time && let Some(spec) = time {
         // Hover-only timer: `[time]` leads the word so the word holds the right margin at rest.
         let mut lead = row().key("time-lead").gap(6.0).center_y().child(time_slot(p, spec));
         if matches!(word, Some(RightWord::Alert(..))) {
@@ -233,34 +265,34 @@ pub fn right_meta(
         } else if word.is_some() || agent.is_some() {
             lead = lead.child(text("\u{00b7}").key("sep").font(UI).color(p.faint));
         }
-        r = r.child(lead.group_opacity(0.0, 1.0));
+        r = r.child(if spec.running { lead.group_opacity(0.0, 1.0) } else { lead });
     }
     if let Some(word) = word {
         match word {
             RightWord::Alert(w, ink) => {
-                let mut t = text(w.to_owned()).key("word").font(UI).color(ink);
-                if agent.is_some() || (time.is_some() && !hide_time) {
+                let mut t = text(w).key("word").font(UI).color(ink);
+                if agent.is_some() || (time.is_some() && !leading_time) {
                     t = t.mr(4.0);
                 }
                 r = r.child(t);
             }
             RightWord::Status(w, ink) => {
-                r = r.child(text(w.to_owned()).key("word").font(UI).color(ink));
+                r = r.child(text(w).key("word").font(UI).color(ink));
                 if agent.is_some() {
                     r = r.child(text("\u{00b7}").key("word-sep").font(UI).color(p.faint));
-                } else if time.is_some() && !hide_time {
+                } else if time.is_some() && !leading_time {
                     need_dot_before_time = true;
                 }
             }
         }
     }
     if let Some(a) = agent {
-        r = r.child(text(a.to_owned()).key("subagent-agent").font(UI).color(p.faint));
-        if time.is_some() && !hide_time {
+        r = r.child(text(a).key("subagent-agent").font(UI).color(p.faint));
+        if time.is_some() && !leading_time {
             need_dot_before_time = true;
         }
     }
-    if !hide_time && let Some(spec) = time {
+    if !leading_time && let Some(spec) = time {
         let mut tail = row().key("time-tail").gap(6.0).center_y();
         if need_dot_before_time {
             tail = tail.child(text("\u{00b7}").key("sep").font(UI).color(p.faint));

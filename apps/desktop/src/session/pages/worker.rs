@@ -3,17 +3,19 @@
 //! back to zero OS threads) across all connected servers, frees the raw JSON tree before decoding
 //! scaled thumbnails, and collects the worker's mimalloc heap before parking.
 
-use std::sync::{Arc, mpsc::Sender};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use opencode_kit::model::WireMessagePage;
+use opencode_kit::model::{Transcript, WireMessagePage};
 use rune::Waker;
 use rune::time::Instant;
 
-use super::{DeliveredPage, ENTRIES, Fetch, FetchOpts, Job, Lane, LaneHealthEvent, MEMORY_BYTES, Page, QueueEvent, QueueState, Shared, bridge, now};
+use super::{DeliveredOutcome, DeliveredPage, ENTRIES, Fetch, FetchOpts, Job, Lane, LaneHealthEvent, MEMORY_BYTES, OwnedPage, Page, QueueEvent, QueueState, Shared, WorkerIo, bridge, now};
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{SharedQueue, WorkerIo};
+use super::SharedQueue;
 
 /// Explicit scheduling state for a queued page-fetch job.
 /// On native targets, transient foreground failures requeue with `Backoff` instead of sleeping on
@@ -96,18 +98,24 @@ impl Default for PoolId {
     }
 }
 
-/// Aborts every in-flight `session-pages` HTTP fetch belonging to `pool_id` on `wasm32`.
+/// Aborts every in-flight `session-pages` HTTP fetch and wakes backoff pauses for `pool_id` on `wasm32`.
 pub(super) fn abort_pool(pool_id: PoolId) {
     #[cfg(target_arch = "wasm32")]
-    ureq_web::abort_tag_prefix(&format!("session-pages:{}:", pool_id.0));
+    {
+        ureq_web::abort_tag_prefix(&format!("session-pages:{}:", pool_id.0));
+        wake_pauses(pool_id.0);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = pool_id;
 }
 
-/// Aborts every in-flight `session-pages` HTTP fetch belonging to `(pool_id, epoch)` on `wasm32`.
+/// Aborts every in-flight `session-pages` HTTP fetch and wakes backoff pauses for `(pool_id, epoch)` on `wasm32`.
 pub(super) fn abort_epoch(pool_id: PoolId, epoch: u64) {
     #[cfg(target_arch = "wasm32")]
-    ureq_web::abort_tag_prefix(&format!("session-pages:{}:{epoch}:", pool_id.0));
+    {
+        ureq_web::abort_tag_prefix(&format!("session-pages:{}:{epoch}:", pool_id.0));
+        wake_pauses(pool_id.0);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (pool_id, epoch);
 }
@@ -125,6 +133,7 @@ fn abort_inactive_fg(q: &super::Queue, active: Option<&str>) {
 pub(super) struct PoolHandle(#[cfg(not(target_arch = "wasm32"))] Option<u64>);
 
 impl PoolHandle {
+    #[cfg(any(all(not(target_arch = "wasm32"), feature = "stories"), feature = "frame-profile"))]
     pub(super) fn none() -> Self { Self(#[cfg(not(target_arch = "wasm32"))] None) }
 
     pub(super) fn register(shared: &Shared, io: &super::WorkerIo) -> Self {
@@ -147,9 +156,90 @@ impl Drop for PoolHandle {
     }
 }
 
+/// Spawns bounded `wasm32` page-fetch drains (`4` shared + `2` foreground-reserved = `6` max
+/// concurrent per server) so speculative prefetches cannot starve foreground reads or spike memory.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn pump_web(shared: &Shared, io: &WorkerIo) {
+    use std::cell::RefCell;
+    use rustc_hash::FxHashMap;
+
+    const MAX_FG_RESERVED: usize = 2;
+    const MAX_SHARED: usize = 4;
+
+    thread_local! {
+        static LIVE: RefCell<FxHashMap<u64, (usize, usize)>> = RefCell::new(FxHashMap::default());
+    }
+
+    struct DrainGuard { pool_id: u64, fg_only: bool }
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            LIVE.with_borrow_mut(|map| {
+                if let Some(counts) = map.get_mut(&self.pool_id) {
+                    if self.fg_only { counts.0 = counts.0.saturating_sub(1); } else { counts.1 = counts.1.saturating_sub(1); }
+                    if counts.0 == 0 && counts.1 == 0 { map.remove(&self.pool_id); }
+                }
+            });
+        }
+    }
+
+    let (pool_id, mut pending_fg, mut pending_bg) = {
+        let g = shared.lock();
+        let QueueState::Running(inner) = &*g else { return };
+        let (mut fg, mut bg) = (0usize, 0usize);
+        for j in &inner.jobs {
+            if j.lane == Lane::Foreground { fg += 1; } else { bg += 1; }
+        }
+        (inner.pool_id.0, fg, bg)
+    };
+    if pending_fg == 0 && pending_bg == 0 { return; }
+
+    let (spawn_shared, spawn_fg) = LIVE.with_borrow_mut(|map| {
+        let counts = map.entry(pool_id).or_insert((0, 0));
+        let mut s = 0usize;
+        while counts.1 < MAX_SHARED && (pending_fg + pending_bg) > 0 {
+            counts.1 += 1;
+            s += 1;
+            if pending_fg > 0 { pending_fg -= 1; } else { pending_bg -= 1; }
+        }
+        let mut f = 0usize;
+        while counts.0 < MAX_FG_RESERVED && pending_fg > 0 {
+            counts.0 += 1;
+            f += 1;
+            pending_fg -= 1;
+        }
+        if counts.0 == 0 && counts.1 == 0 { map.remove(&pool_id); }
+        (s, f)
+    });
+
+    for (count, fg_only) in [(spawn_shared, false), (spawn_fg, true)] {
+        for _ in 0..count {
+            let guard = DrainGuard { pool_id, fg_only };
+            let shared = shared.clone();
+            let io = io.clone();
+            opencode_kit::async_task::spawn_async("session-pages", async move {
+                let mut stopped = false;
+                loop {
+                    let next = take_now(&shared, true)
+                        .map(|job| (true, job))
+                        .or_else(|| (!guard.fg_only).then(|| take_now(&shared, false).map(|job| (false, job))).flatten());
+                    let Some((foreground, job)) = next else { break };
+                    if !read(&shared, &io.0, &io.1, &io.2, &io.3, foreground, job).await {
+                        stopped = true;
+                        break;
+                    }
+                }
+                let recheck = guard.fg_only && !stopped;
+                drop(guard);
+                if recheck { pump_web(&shared, &io); }
+            })
+            .ok();
+        }
+    }
+}
+
 /// The next job for the lane, if one waits: the web's lanes take what's queued and stop.
 #[cfg(target_arch = "wasm32")]
-pub(super) fn take_now(q: &Shared, foreground: bool) -> Option<Job> {
+fn take_now(q: &Shared, foreground: bool) -> Option<Job> {
     let mut state = q.lock_mut();
     let QueueState::Running(inner) = &mut *state else { return None };
     let at = now();
@@ -191,7 +281,7 @@ pub(crate) fn effective_next_cursor(
 /// On native targets, a transient foreground failure requeues `job` with `RetryState::Backoff`
 /// and returns immediately so shared pool threads never sleep during retries.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake: &Waker, images: &rune::ImageCache, foreground: bool, mut job: Job) -> bool {
+pub(super) async fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake: &Waker, images: &rune::ImageCache, foreground: bool, mut job: Job) -> bool {
     if stopped(q) { return false; }
     let explicit_open = job.explicit_open();
     let publish = |job: &mut Job, wire: WireMessagePage, mut read: crate::telemetry::Read, asked: usize| {
@@ -199,7 +289,10 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
         let parsing = Instant::now();
         let cursor = effective_next_cursor(wire.next_cursor, wire.stubs.len(), asked, job.one);
         let stubs = if job.one { Vec::new() } else { wire.stubs };
-        let messages = wire.messages;
+        let mut messages = wire.messages;
+        // Shrink excess parser slack off the UI thread so initial adoption and merges never reallocate.
+        messages.shrink_to_fit();
+        let msg_count = messages.len();
         let preparing = Instant::now();
         // Decode thumbnails eagerly only while this foreground job is still the active routed
         // session, never for speculative prefetches (`WARM` / hover) or tabs already left behind.
@@ -210,34 +303,59 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
                 QueueState::Stopped => return,
             }
         };
-        let prepared = if still_active { crate::attachments::prepare_images(&messages, images) } else { vec![] };
-        let done = Instant::now();
-        (read.parse, read.images, read.messages) = (Some((parsing, preparing)), Some((preparing, done)), messages.len());
+        let prepared_imgs = if still_active { crate::attachments::prepare_images(&messages, images) } else { vec![] };
         (read.inline_images, read.inline_image_bytes) = crate::attachments::inline_images(&messages);
-        read.prepared = prepared.iter().map(|p| p.handle()).collect();
+        read.prepared = prepared_imgs.iter().map(|p| p.handle()).collect();
         read.thread = std::thread::current().name().unwrap_or("").to_owned();
-        let wire = if read.bytes > 0 { read.bytes } else { read.inline_image_bytes + messages.len() * 1024 };
-        let page = Arc::new(Page {
-            epoch: job.epoch,
-            explicit_open,
-            key: job.key.clone(), messages, stubs, asked,
-            cursor, history: job.cursor.is_some(), read_of: bridge::ReadOf::of(job.cursor.as_deref(), job.one),
-            bytes: wire + prepared.iter().map(|p| p.weight()).sum::<usize>(),
-            images: prepared,
-            read,
-        });
-        {
-            let mut state = q.lock_mut();
-            if let QueueState::Running(inner) = &mut *state {
-                if job.epoch == inner.epoch && !page.history && super::ready::should_store(&inner.ready, &page) {
-                    super::ready::insert_loaded(&mut inner.ready, &inner.protected_tabs, page.clone(), ENTRIES, MEMORY_BYTES);
-                }
-                // Clear active before waking the UI thread so an immediate re-enqueue cannot race.
-                inner.active.remove(&job.active_key());
+        let wire_bytes = if read.bytes > 0 { read.bytes } else { read.inline_image_bytes + msg_count * 1024 };
+        let img_weight: usize = prepared_imgs.iter().map(|p| p.weight()).sum();
+        let history = job.cursor.is_some();
+        // Pre-restamp and pre-build the `Send` `TranscriptIndex` off-UI for newest pages so
+        // initial adoption moves `Vec<Message>` + `TranscriptIndex` into `App::transcripts` in O(1).
+        let (messages, prepared_transcript) = if !history {
+            match Transcript::prepare_page(job.key.id.clone(), messages) {
+                Ok(t) => (Vec::new(), Some(t)),
+                Err(m) => (m, None),
             }
-        }
+        } else {
+            (messages, None)
+        };
+        let done = Instant::now();
+        (read.parse, read.images, read.messages) = (Some((parsing, preparing)), Some((preparing, done)), msg_count);
+        let owned = Box::new(OwnedPage {
+            page: Page {
+                epoch: job.epoch,
+                explicit_open,
+                key: job.key.clone(), messages, stubs, asked,
+                cursor, history, read_of: bridge::ReadOf::of(job.cursor.as_deref(), job.one),
+                bytes: wire_bytes + img_weight,
+                images: prepared_imgs,
+                read,
+            },
+            prepared: prepared_transcript,
+        });
+        let mut evicted = Vec::new();
+        let outcome = {
+            let mut state = q.lock_mut();
+            let QueueState::Running(inner) = &mut *state else { return };
+            // Clear active before waking the UI thread so an immediate re-enqueue cannot race.
+            inner.active.remove(&job.active_key());
+            if job.epoch == inner.epoch && !owned.page.history && super::ready::should_store(&inner.ready, &owned.page) {
+                super::ready::insert_awaiting(
+                    &mut inner.ready,
+                    &inner.protected_tabs,
+                    owned,
+                    ENTRIES,
+                    MEMORY_BYTES,
+                    &mut evicted,
+                )
+            } else {
+                DeliveredOutcome::Direct(owned)
+            }
+        };
+        drop(evicted);
         let flight = job.flight.take();
-        if out.send(((job.epoch, Ok(page)), flight)).is_ok() { wake(); }
+        if out.send(((job.epoch, outcome), flight)).is_ok() { wake(); }
     };
     let mut effective_limit = job.limit.max(1);
     let first = foreground && job.cursor.is_none();
@@ -271,10 +389,10 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
         let (fetched, tag_aborted) = {
             let lane_tag = if foreground && job.cursor.is_none() { "fg" } else { "bg" };
             let tag = format!("session-pages:{pool_id}:{}:{lane_tag}:{}", job.epoch, job.key.id);
-            ureq_web::with_abort_tag(&tag, || fetch(&path, FetchOpts { explicit_open, single_message: single_large }))
+            ureq_web::with_abort_tag_async(&tag, fetch(&path, FetchOpts { explicit_open, single_message: single_large })).await
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let fetched = fetch(&path, FetchOpts { explicit_open, single_message: single_large });
+        let fetched = fetch(&path, FetchOpts { explicit_open, single_message: single_large }).await;
         match fetched {
             Ok(value) => break Ok(value),
             Err(error) => {
@@ -299,16 +417,7 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
                                 TagAbort::Retry(job)
                             }
                             QueueState::Running(inner) => {
-                                inner.active.remove(&job.active_key());
-                                if job.had_resident {
-                                    job.lane = Lane::Resident;
-                                    job.limit = effective_limit;
-                                    job.retry = RetryState::Ready;
-                                    if !inner.jobs.iter().any(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
-                                        inner.jobs.push_back(job);
-                                    }
-                                }
-                                forgive_if_no_fg(inner);
+                                finish_inactive_fg(inner, job, effective_limit);
                                 TagAbort::Done
                             }
                         }
@@ -381,38 +490,35 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let dropped = {
+                    enum DropCheck { Dropped, Keep(Job) }
+                    let drop_check = {
                         let mut state = q.lock_mut();
-                        match &mut *state {
+                        let inactive = matches!(
+                            &*state,
                             QueueState::Running(inner)
                                 if inner.epoch == job.epoch
                                     && foreground
-                                    && !job.had_resident
                                     && job.cursor.is_none()
-                                    && inner.active_session.as_deref() != Some(job.key.id.as_str()) =>
-                            {
-                                inner.active.remove(&job.active_key());
-                                forgive_if_no_fg(inner);
-                                true
-                            }
-                            _ => {
-                                if foreground {
-                                    state.step(QueueEvent::Health(LaneHealthEvent::TransientFailure(now())));
-                                }
-                                false
-                            }
+                                    && inner.active_session.as_deref() != Some(job.key.id.as_str())
+                        );
+                        if inactive {
+                            if let QueueState::Running(inner) = &mut *state { finish_inactive_fg(inner, job, effective_limit); }
+                            DropCheck::Dropped
+                        } else {
+                            if foreground { state.step(QueueEvent::Health(LaneHealthEvent::TransientFailure(now()))); }
+                            DropCheck::Keep(job)
                         }
                     };
-                    if dropped { return true; }
+                    let DropCheck::Keep(returned) = drop_check else { return true };
+                    job = returned;
                     wake();
-                    let active_watch = (foreground && !job.had_resident && job.cursor.is_none()).then_some(job.key.id.as_str());
-                    match pause(q, backoff(attempt), job.epoch, active_watch) {
+                    let active_watch = (foreground && job.cursor.is_none()).then_some(job.key.id.as_str());
+                    match pause(q, backoff(attempt), job.epoch, active_watch).await {
                         Pause::Waited => {}
                         Pause::Abandoned => {
                             let mut state = q.lock_mut();
                             if let QueueState::Running(inner) = &mut *state {
-                                inner.active.remove(&job.active_key());
-                                forgive_if_no_fg(inner);
+                                finish_inactive_fg(inner, job, effective_limit);
                             }
                             return true;
                         }
@@ -448,7 +554,7 @@ pub(super) fn read(q: &Shared, fetch: &Fetch, out: &Sender<DeliveredPage>, wake:
             }
             let read_of = bridge::ReadOf::of(job.cursor.as_deref(), job.one);
             let flight = job.flight.take();
-            if out.send(((job.epoch, Err((job.key.clone(), read_of, explicit_open, error))), flight)).is_ok() { wake(); }
+            if out.send(((job.epoch, DeliveredOutcome::Err((job.key.clone(), read_of, explicit_open, error))), flight)).is_ok() { wake(); }
         }
     }
     true
@@ -496,22 +602,28 @@ fn forgive_if_no_fg(q: &mut super::Queue) {
 impl super::Pages {
     /// Updates the currently routed session (`P0`), cancels unstarted foreground jobs for tabs
     /// the reader left, and aborts superseded in-flight foreground fetches on `wasm32` so rapid
-    /// tab switches never pile up abandoned downloads on JSPI fibers.
-    pub fn set_active(&self, id: Option<&str>) {
+    /// tab switches never pile up abandoned downloads in the background.
+    pub(crate) fn set_active(&self, id: Option<&str>) {
         {
             let mut last = self.last_active.borrow_mut();
             if last.as_deref() == id { return; }
             *last = id.map(Box::from);
         }
-        let changed = self.with_queue_mut(false, |q| {
-            if q.active_session.as_deref() == id { return false; }
+        let changed = self.with_queue_mut(None, |q| {
+            if q.active_session.as_deref() == id { return None; }
             q.active_session = id.map(str::to_owned);
             cancel_inactive_fg(q, id);
             #[cfg(target_arch = "wasm32")]
             abort_inactive_fg(q, id);
-            true
+            Some(q.pool_id)
         });
-        if changed { self.pool.notify(); }
+        if let Some(pool_id) = changed {
+            #[cfg(target_arch = "wasm32")]
+            wake_pauses(pool_id.0);
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = pool_id;
+            self.pool.notify();
+        }
     }
 
     /// Lock-free check whether any pre-connect early read, queued/running worker job, or
@@ -523,13 +635,13 @@ impl super::Pages {
     }
 
     /// How long the open lane has gone without an answer from the server, if it has.
-    pub fn stalled_for(&self) -> Option<Duration> {
+    pub(crate) fn stalled_for(&self) -> Option<Duration> {
         if !self.shared.is_stalled() { return None; }
         self.with_queue(None, |q| q.health.stalled_for(now()))
     }
 
     /// Starts the silence over, as when the event stream comes back.
-    pub fn forgive(&self) {
+    pub(crate) fn forgive(&self) {
         {
             let mut guard = self.shared.lock_mut();
             guard.step(QueueEvent::Health(LaneHealthEvent::Forgiven));
@@ -548,25 +660,109 @@ impl super::State {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn finish_inactive_fg(inner: &mut super::Queue, mut job: Job, effective_limit: usize) {
+    inner.active.remove(&job.active_key());
+    if job.had_resident && inner.epoch == job.epoch {
+        job.lane = Lane::Resident;
+        job.limit = effective_limit;
+        job.retry = RetryState::Ready;
+        if !inner.jobs.iter().any(|j| j.key.id == job.key.id && j.cursor == job.cursor && j.one == job.one) {
+            inner.jobs.push_back(job);
+        }
+    }
+    forgive_if_no_fg(inner);
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static NEXT_PAUSE_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PAUSE_WAKERS: std::cell::RefCell<rustc_hash::FxHashMap<u64, Vec<(u64, std::task::Waker)>>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+#[cfg(target_arch = "wasm32")]
+struct PauseRegistration {
+    pool_id: u64,
+    id: u64,
+    registered: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl PauseRegistration {
+    fn new(pool_id: u64) -> Self {
+        let id = NEXT_PAUSE_ID.with(|next| {
+            let id = next.get();
+            next.set(id.wrapping_add(1));
+            id
+        });
+        Self { pool_id, id, registered: false }
+    }
+
+    fn set(&mut self, waker: &std::task::Waker) {
+        PAUSE_WAKERS.with_borrow_mut(|map| {
+            let list = map.entry(self.pool_id).or_default();
+            if let Some((_, existing)) = list.iter_mut().find(|(id, _)| *id == self.id) {
+                existing.clone_from(waker);
+            } else {
+                list.push((self.id, waker.clone()));
+            }
+        });
+        self.registered = true;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for PauseRegistration {
+    fn drop(&mut self) {
+        if !self.registered { return; }
+        PAUSE_WAKERS.with_borrow_mut(|map| {
+            let Some(list) = map.get_mut(&self.pool_id) else { return };
+            list.retain(|(id, _)| *id != self.id);
+            if list.is_empty() { map.remove(&self.pool_id); }
+        });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wake_pauses(pool_id: u64) {
+    let wakers = PAUSE_WAKERS.with_borrow_mut(|map| map.remove(&pool_id));
+    if let Some(wakers) = wakers {
+        for (_, waker) in wakers { waker.wake(); }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 enum Pause { Waited, Abandoned, Obsolete, Stopped }
 
-/// Sleeps `total`, returning early if the pool stopped, `epoch` was superseded, or `active_id`
-/// ceased to be the active routed session.
+/// Sleeps `total` via one cancellable timer, waking early when the pool stops, `epoch` is
+/// superseded, or `active_id` ceases to be the active routed session.
 #[cfg(target_arch = "wasm32")]
-fn pause(q: &Shared, total: Duration, epoch: u64, active_id: Option<&str>) -> Pause {
-    let check = || {
-        let g = q.lock();
-        match &*g {
-            QueueState::Stopped => Pause::Stopped,
-            QueueState::Running(inner) if inner.epoch != epoch => Pause::Obsolete,
-            QueueState::Running(inner) if active_id.is_some_and(|id| inner.active_session.as_deref() != Some(id)) => Pause::Abandoned,
-            QueueState::Running(_) => Pause::Waited,
-        }
+async fn pause(q: &Shared, total: Duration, epoch: u64, active_id: Option<&str>) -> Pause {
+    use std::task::Poll;
+
+    let check = || match &*q.lock() {
+        QueueState::Stopped => (None, Pause::Stopped),
+        QueueState::Running(inner) if inner.epoch != epoch => (None, Pause::Obsolete),
+        QueueState::Running(inner) if active_id.is_some_and(|id| inner.active_session.as_deref() != Some(id)) => (None, Pause::Abandoned),
+        QueueState::Running(inner) => (Some(inner.pool_id.0), Pause::Waited),
     };
-    let until = Instant::now() + total;
-    while Instant::now() < until {
-        match check() { Pause::Waited => {} other => return other }
-        rune::task::sleep(Duration::from_millis(10).min(until - Instant::now()));
-    }
-    check()
+    let pool_id = match check() {
+        (Some(id), Pause::Waited) => id,
+        (_, status) => return status,
+    };
+    if total.is_zero() { return Pause::Waited; }
+    let mut reg = PauseRegistration::new(pool_id);
+    let mut sleep = std::pin::pin!(opencode_kit::async_task::sleep_async(total));
+    std::future::poll_fn(|cx| {
+        let (_, status) = check();
+        if !matches!(status, Pause::Waited) { return Poll::Ready(status); }
+        match sleep.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(check().1),
+            Poll::Pending => {
+                reg.set(cx.waker());
+                Poll::Pending
+            }
+        }
+    })
+    .await
 }

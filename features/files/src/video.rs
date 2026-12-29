@@ -19,16 +19,17 @@ mod controls;
 mod locate;
 mod scrub;
 
-use rune::{Drag, Phase, Player, PlayerState, Tx};
+use rune::{Drag, Key, KeyEvent, Phase, Player, PlayerState, Tx};
 pub use opencode_ui::video_overlay::{Effect, Event, Overlay, step};
-pub use controls::stage;
+pub use controls::{fullscreen_overlay, stage};
 pub use locate::{is_open_web_video, remote_read_request, source};
 pub use scrub::{PreviewSeek, Scrub};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use auth::AuthVideoDownloads;
 
+use opencode_ui::video_overlay::{sound, speed};
 use self::scrub::{ScrubEvent, step_scrub};
-use crate::FilesHost;
+use crate::{FilesHost, FilesPane};
 
 pub use opencode_kit::path::is_video;
 
@@ -81,6 +82,9 @@ struct Presentation {
     scrub_bits: Option<u64>,
     playing: bool,
     muted: bool,
+    volume_bits: u32,
+    speed: speed::State,
+    rate_bits: u32,
     has_sound: Option<bool>,
     size: Option<(u32, u32)>,
     duration_bits: Option<u64>,
@@ -93,6 +97,8 @@ pub struct FileVideo {
     /// Control visibility machine (`Overlay`), stored in a `Cell` so timer renewals on pointer
     /// move don't bump the `FILES` slot or trigger panel rebuilds when visibility didn't change.
     overlay: Cell<Overlay>,
+    speed: Cell<speed::State>,
+    volume: Cell<sound::State>,
     /// Periodic `timeupdate` timer state while playing with controls visible.
     time_update: Cell<TimeUpdate>,
     /// Last presentation snapshot reported to the Files panel.
@@ -104,7 +110,7 @@ pub struct FileVideo {
     /// fetches a fresh URL while keeping an already-open player visible (`opencode#68279`,
     /// `opencode#68381`).
     #[cfg(not(target_arch = "wasm32"))]
-    ticket_expires_at: Option<std::time::Instant>,
+    ticket_expires_at: Option<rune::time::Instant>,
     /// Keeps an authenticated remote download alive on disk until this player drops.
     #[cfg(not(target_arch = "wasm32"))]
     _temp_file: Option<opencode_kit::client::TempMediaFile>,
@@ -117,9 +123,15 @@ impl FileVideo {
         player.set_muted(false);
         if let Some(waker) = waker { player.set_waker(waker); }
         player.preload();
+        Self::from_player(player)
+    }
+
+    fn from_player(player: Player) -> FileVideo {
         FileVideo {
             player,
             overlay: Cell::default(),
+            speed: Cell::default(),
+            volume: Cell::default(),
             time_update: Cell::default(),
             reported: Cell::default(),
             scrub: Cell::new(Scrub::Idle),
@@ -134,7 +146,7 @@ impl FileVideo {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_ticket(url: &str, expires_in: Option<std::time::Duration>, waker: Option<rune::Waker>) -> FileVideo {
         let mut clip = Self::new(url, waker);
-        clip.ticket_expires_at = expires_in.and_then(|d| std::time::Instant::now().checked_add(d));
+        clip.ticket_expires_at = expires_in.and_then(|d| rune::time::Instant::now().checked_add(d));
         clip
     }
 
@@ -165,7 +177,7 @@ impl FileVideo {
     pub fn ticket_expired(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.ticket_expires_at.is_some_and(|at| std::time::Instant::now() >= at)
+            self.ticket_expires_at.is_some_and(|at| rune::time::Instant::now() >= at)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -190,7 +202,7 @@ impl FileVideo {
     }
     pub fn scrub(&self) -> Scrub { self.scrub.get() }
     /// Chromium's controls show (and so does Desktop's expand button).
-    pub fn controls_shown(&self) -> bool { self.overlay.get().shown() || self.scrub.get() != Scrub::Idle }
+    pub fn controls_shown(&self) -> bool { self.speed.get() == speed::State::Choosing || self.overlay.get().shown() || self.scrub.get() != Scrub::Idle }
 
     fn presentation(&self) -> Presentation {
         let p = &self.player;
@@ -203,6 +215,9 @@ impl FileVideo {
             scrub_bits,
             playing: p.is_playing(),
             muted: p.muted(),
+            volume_bits: p.volume().to_bits(),
+            speed: self.speed.get(),
+            rate_bits: p.rate().to_bits(),
             has_sound: p.has_sound(),
             size: p.natural_size(),
             duration_bits: p.duration().map(f64::to_bits),
@@ -248,53 +263,330 @@ impl FileVideo {
 }
 
 
-fn video_ref<'a>(host: &'a dyn FilesHost, sid: &str, path: &str) -> Option<&'a FileVideo> {
-    host.files().sessions.get(sid)?.videos.get(path)
+enum Source {
+    File { require_visible_tab: bool },
+    // Timeline slots are weak. Keep the very same clip alive through window resizes
+    // and row recycling, without opening the path again or creating a second decoder.
+    Reply { video: Box<FileVideo>, _clip: std::rc::Rc<dyn AsRef<Player>> },
 }
 
-fn video_mut<'a>(host: &'a mut dyn FilesHost, sid: &str, path: &str) -> Option<&'a mut FileVideo> {
-    host.files_mut().sessions.get_mut(sid)?.videos.get_mut(path)
+#[derive(Clone, Copy, PartialEq)]
+enum Window {
+    OverlayOnly,
+    Entering,
+    Owned,
+    AlreadyFullscreen,
+    Exited,
+}
+
+impl Window {
+    fn owned(self) -> bool { matches!(self, Self::Entering | Self::Owned) }
+
+    fn observed(self, full_screen: bool) -> Self {
+        match (self, full_screen) {
+            (Self::Entering, true) => Self::Owned,
+            (Self::OverlayOnly, true) => Self::AlreadyFullscreen,
+            (Self::Owned | Self::AlreadyFullscreen, false) => Self::Exited,
+            _ => self,
+        }
+    }
+}
+
+pub struct FullscreenVideo {
+    sid: String,
+    path: String,
+    source: Source,
+    window: Cell<Window>,
+}
+
+impl FullscreenVideo {
+    fn reply(&self) -> Option<&FileVideo> {
+        match &self.source {
+            Source::Reply { video, .. } => Some(video),
+            Source::File { .. } => None,
+        }
+    }
+
+    fn video<'a>(&'a self, pane: &'a FilesPane) -> Option<&'a FileVideo> {
+        self.reply().or_else(|| pane.sessions.get(&self.sid)?.videos.get(&self.path))
+    }
+
+    fn visible(&self, pane: &FilesPane) -> bool {
+        self.window.get() != Window::Exited && self.video(pane).is_some_and(|v| !v.failed())
+    }
+}
+
+impl FilesPane {
+    /// Whether `(sid, path)` is currently presented in the full-screen video overlay.
+    pub fn is_fullscreen_video_path(&self, sid: &str, path: &str) -> bool {
+        self.fullscreen_video.as_ref().is_some_and(|fs| {
+            fs.reply().is_none() && fs.sid == sid && fs.path == path && fs.visible(self)
+        })
+    }
+
+    pub fn has_fullscreen_video(&self) -> bool {
+        self.fullscreen_video.as_ref().is_some_and(|fs| fs.visible(self))
+    }
+
+    /// Whether temporary video-owned OS full screen (or its in-flight exit transition) is active,
+    /// so window placement persistence must not save `full_screen = true`.
+    pub fn owns_window_full_screen(&self) -> bool {
+        self.restoring_window_fs.get()
+            || self.fullscreen_video.as_ref().is_some_and(|fs| fs.window.get().owned())
+    }
+
+    /// Records the host window's `Cx::is_full_screen()` state and marks an active full-screen
+    /// video for immediate exit whenever OS/browser full screen is dismissed externally (both when
+    /// video full screen toggled OS full screen and when the window was already full screen).
+    pub fn observe_window_full_screen(&self, full_screen: bool) {
+        self.window_full_screen.set(full_screen);
+        if !full_screen {
+            self.restoring_window_fs.set(false);
+        }
+        let Some(fs) = &self.fullscreen_video else { return };
+        let next = fs.window.get().observed(full_screen);
+        if fs.window.replace(next) != next && next == Window::Exited && let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    pub(crate) fn fullscreen_video_needs_reconcile(&self) -> bool {
+        self.fullscreen_video.as_ref().is_some_and(|fs| {
+            !fs.visible(self) || fs.reply().is_some_and(FileVideo::has_pending_work)
+        })
+    }
+}
+
+fn fullscreen_session_active(host: &dyn FilesHost, fs_sid: &str) -> bool {
+    let Some(active) = host.active_session_id() else {
+        return false;
+    };
+    active == fs_sid || host.panel_root(active) == host.panel_root(fs_sid)
+}
+
+fn is_video_tab_visible(host: &dyn FilesHost, fs_sid: &str, fs_path: &str) -> bool {
+    let fs_root = host.panel_root(fs_sid);
+    host.visible_file_tabs()
+        .iter()
+        .any(|(s, p)| p == fs_path && (s == fs_sid || host.panel_root(s) == fs_root))
+}
+
+fn fullscreen_video_alive(host: &dyn FilesHost, fs: &FullscreenVideo) -> bool {
+    !host.fullscreen_blocked_by_overlay() && fs.visible(host.files()) && match fs.source {
+        Source::Reply { .. } => host.active_session_id() == Some(&fs.sid),
+        Source::File { require_visible_tab } => fullscreen_session_active(host, &fs.sid)
+            && (!require_visible_tab || is_video_tab_visible(host, &fs.sid, &fs.path)),
+    }
+}
+
+pub(super) fn is_fullscreen_video(host: &dyn FilesHost, sid: &str, path: &str) -> bool {
+    host.files()
+        .fullscreen_video
+        .as_ref()
+        .is_some_and(|fs| fs.reply().is_none() && fs.sid == sid && fs.path == path && fullscreen_video_alive(host, fs))
+}
+
+pub(super) fn active_fullscreen<'a>(host: &'a dyn FilesHost) -> Option<(&'a str, &'a str, &'a FileVideo)> {
+    let pane = host.files();
+    let fs = pane.fullscreen_video.as_ref()?;
+    if !fullscreen_video_alive(host, fs) {
+        return None;
+    }
+    let v = fs.video(pane)?;
+    Some((&fs.sid, &fs.path, v))
+}
+
+fn active_fullscreen_target(host: &dyn FilesHost) -> Option<(String, String)> {
+    let (sid, path, _) = active_fullscreen(host)?;
+    Some((sid.to_owned(), path.to_owned()))
+}
+
+/// Expands the side-panel video at `(sid, path)` to fill the screen, entering OS/browser full
+/// screen when the host window is not already full screen.
+pub fn enter_fullscreen(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) -> bool {
+    if video_ref(host, sid, path).is_none_or(FileVideo::failed) {
+        return false;
+    }
+    let require_visible_tab = is_video_tab_visible(host, sid, path);
+    present(host, sid, path, Source::File { require_visible_tab }, tx)
+}
+
+pub fn enter_reply_fullscreen(host: &mut dyn FilesHost, name: &str, clip: std::rc::Rc<dyn AsRef<Player>>, tx: &mut Tx) {
+    let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
+    let player: &Player = (*clip).as_ref();
+    let video = Box::new(FileVideo::from_player(player.clone()));
+    if !video.failed() {
+        present(host, &sid, name, Source::Reply { video, _clip: clip }, tx);
+    }
+}
+
+fn present(host: &mut dyn FilesHost, sid: &str, path: &str, source: Source, tx: &mut Tx) -> bool {
+    if host.files().fullscreen_video.is_some() { return false; }
+    let window = if host.files().window_full_screen.get() {
+        Window::AlreadyFullscreen
+    } else if host.can_toggle_window_full_screen() {
+        Window::Entering
+    } else {
+        Window::OverlayOnly
+    };
+    let pane = host.files_mut();
+    pane.restoring_window_fs.set(false);
+    pane.fullscreen_video = Some(FullscreenVideo {
+        sid: sid.to_owned(), path: path.to_owned(), source, window: Cell::new(window),
+    });
+    if let Some(v) = video_ref(host, sid, path) {
+        let now = tx.clock();
+        v.step_overlay(Event::Moved { now }, tx);
+        v.sync_time_update(now, tx);
+        v.presentation_changed();
+    }
+    if window == Window::Entering {
+        tx.set_full_screen(true);
+    }
+    host.touch_files();
+    tx.instant();
+    true
+}
+
+/// Exits full-screen video presentation and restores the host window if entering full screen
+/// toggled it.
+pub fn exit_fullscreen(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
+    let Some(fs) = host.files_mut().fullscreen_video.take() else {
+        return false;
+    };
+    if let Some(v) = fs.video(host.files()) {
+        let now = tx.clock();
+        v.step_overlay(Event::Moved { now }, tx);
+        v.sync_time_update(now, tx);
+        v.presentation_changed();
+    }
+    if fs.window.get().owned() {
+        let pane = host.files();
+        if fs.window.get() == Window::Owned {
+            pane.restoring_window_fs.set(true);
+        }
+        tx.set_full_screen(false);
+    }
+    host.touch_files();
+    tx.instant();
+    true
+}
+
+fn reconcile_fullscreen(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
+    let should_exit = host
+        .files()
+        .fullscreen_video
+        .as_ref()
+        .is_some_and(|fs| !fullscreen_video_alive(host, fs));
+    if should_exit { exit_fullscreen(host, tx) } else { false }
+}
+
+fn toggle_mute(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) -> bool {
+    let Some(v) = video_ref(host, sid, path).filter(|v| !v.failed()) else {
+        return false;
+    };
+    if v.player.has_sound() == Some(false) {
+        return true;
+    }
+    v.player.set_muted(!v.player.muted());
+    let now = tx.clock();
+    let vis_changed = v.step_overlay(Event::Moved { now }, tx);
+    commit_video_interaction(v, now, vis_changed, tx);
+    host.touch_files();
+    true
+}
+
+fn seek_by(host: &mut dyn FilesHost, sid: &str, path: &str, delta: f64, tx: &mut Tx) -> bool {
+    let Some(v) = video_ref(host, sid, path).filter(|v| !v.failed()) else {
+        return false;
+    };
+    let duration = v.player.duration().unwrap_or(0.0);
+    if !duration.is_finite() || duration <= 0.0 {
+        return true;
+    }
+    let to = (v.player.time() + delta).clamp(0.0, duration);
+    v.player.seek(to);
+    let now = tx.clock();
+    let vis_changed = v.step_overlay(Event::Moved { now }, tx);
+    commit_video_interaction(v, now, vis_changed, tx);
+    host.touch_files();
+    true
+}
+
+/// Handles keyboard controls while a video is presented full screen: Esc or `f` exits
+/// full screen, Space toggles play/pause, `m` toggles mute, and Left/Right seek by 5 seconds.
+/// Blocks other shortcuts so switchers, command palettes, and modals never open invisibly behind
+/// the full-screen video overlay while allowing window full-screen, close, and quit accelerators through.
+pub fn fullscreen_key(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some((sid, path)) = active_fullscreen_target(host) else {
+        return false;
+    };
+    if matches!(ev.key, Key::Modifier { .. })
+        || opencode_ui::keymap::Bind::WindowFullScreen.matches_tx(ev, tx)
+        || opencode_ui::keymap::Bind::WindowClose.matches_tx(ev, tx)
+        || opencode_ui::keymap::Bind::AppQuit.matches_tx(ev, tx)
+    {
+        return false;
+    }
+    let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo);
+    match &ev.key {
+        Key::Escape => exit_fullscreen(host, tx),
+        Key::Text(t) if plain && t == " " => toggle_play(host, &sid, &path, tx),
+        Key::Text(t) if plain && t.eq_ignore_ascii_case("f") => exit_fullscreen(host, tx),
+        Key::Text(t) if plain && t.eq_ignore_ascii_case("m") => toggle_mute(host, &sid, &path, tx),
+        Key::Left if plain => seek_by(host, &sid, &path, -5.0, tx),
+        Key::Right if plain => seek_by(host, &sid, &path, 5.0, tx),
+        _ => true,
+    }
+}
+
+fn video_ref<'a>(host: &'a dyn FilesHost, sid: &str, path: &str) -> Option<&'a FileVideo> {
+    let pane = host.files();
+    if let Some(fs) = &pane.fullscreen_video && fs.sid == sid && fs.path == path {
+        return fs.video(pane);
+    }
+    pane.sessions.get(sid)?.videos.get(path)
 }
 
 /// Folds each open video's playback into its overlay, and moves a playing one's time on.
 pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
+    let fs_changed = reconcile_fullscreen(host, tx);
     #[cfg(not(target_arch = "wasm32"))]
     let loaded_changed = auth::drain(host, tx);
     #[cfg(target_arch = "wasm32")]
     let loaded_changed = false;
-    if host.files().sessions.values().all(|ws| ws.videos.is_empty()) {
-        if loaded_changed { tx.animated(); }
-        return loaded_changed;
+    let reply = host.files().fullscreen_video.as_ref().and_then(FullscreenVideo::reply);
+    if reply.is_none() && host.files().sessions.values().all(|ws| ws.videos.is_empty()) {
+        if loaded_changed && !fs_changed { tx.animated(); }
+        return fs_changed || loaded_changed;
     }
     let now = tx.clock();
     let mut overlay_changed = false;
     let mut state_changed = false;
-    for ws in host.files().sessions.values() {
-        for v in ws.videos.values() {
-            v.flush_pending_seek();
-            let paused = !v.player.is_playing();
-            let event = match (v.overlay.get(), v.player.state()) {
-                (Overlay::Loading, PlayerState::Loading) => None,
-                (Overlay::Loading, _) => Some(Event::Loaded { paused, now }),
-                _ => Some(Event::Playback { paused, now }),
-            };
-            if let Some(event) = event {
-                overlay_changed |= v.step_overlay(event, tx);
-            }
-            overlay_changed |= v.step_overlay(Event::Tick { now }, tx);
-            state_changed |= v.sync_time_update(now, tx);
-            state_changed |= v.presentation_changed();
+    for v in host.files().sessions.values().flat_map(|ws| ws.videos.values()).chain(reply) {
+        v.flush_pending_seek();
+        let paused = !v.player.is_playing();
+        let event = match (v.overlay.get(), v.player.state()) {
+            (Overlay::Loading, PlayerState::Loading) => None,
+            (Overlay::Loading, _) => Some(Event::Loaded { paused, now }),
+            _ => Some(Event::Playback { paused, now }),
+        };
+        if let Some(event) = event {
+            overlay_changed |= v.step_overlay(event, tx);
         }
+        overlay_changed |= v.step_overlay(Event::Tick { now }, tx);
+        state_changed |= v.sync_time_update(now, tx);
+        state_changed |= v.presentation_changed();
     }
     if overlay_changed || state_changed {
         host.touch_files();
     }
-    if overlay_changed || state_changed || loaded_changed {
+    if (overlay_changed || state_changed || loaded_changed) && !fs_changed {
         // Playback ticks must not snap another feature's motion in the same frame.
         // The time and scrubber keep their immediate updates in the controls subtree.
         tx.animated();
     }
-    overlay_changed || state_changed || loaded_changed
+    fs_changed || overlay_changed || state_changed || loaded_changed
 }
 
 fn commit_video_interaction(v: &FileVideo, now: f64, vis_changed: bool, tx: &mut Tx) {
@@ -323,18 +615,39 @@ pub(crate) fn toggle_play(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &
     true
 }
 
-pub(super) fn on_stage_press(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) { toggle_play(host, sid, path, tx); }
+fn speed_event(host: &mut dyn FilesHost, sid: &str, path: &str, event: speed::Event, tx: &mut Tx) {
+    let Some(v) = video_ref(host, sid, path) else { return };
+    let mut state = v.speed.get();
+    if let Some(rate) = speed::step(&mut state, event) { v.player.set_rate(rate); }
+    v.speed.set(state);
+    let now = tx.clock();
+    v.step_overlay(Event::Moved { now }, tx);
+    commit_video_interaction(v, now, false, tx);
+    host.touch_files();
+}
+
+fn cancel_speed(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) -> bool {
+    if video_ref(host, sid, path).is_none_or(|v| v.speed.get() != speed::State::Choosing) { return false; }
+    speed_event(host, sid, path, speed::Event::Cancel, tx);
+    true
+}
+
+pub(super) fn on_stage_press(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) {
+    if !cancel_speed(host, sid, path, tx) { toggle_play(host, sid, path, tx); }
+}
 
 pub(super) fn on_stage_pointer_move(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx) {
     step_stage_overlay(host, sid, path, Event::Moved { now: tx.clock() }, tx);
 }
 
 pub(super) fn on_stage_hover_change(host: &mut dyn FilesHost, sid: &str, path: &str, inside: bool, tx: &mut Tx) {
-    if inside { tx.live_only(); } else { step_stage_overlay(host, sid, path, Event::Left, tx); }
+    if inside { tx.live_only(); }
+    else if cancel_speed(host, sid, path, tx) { tx.instant(); }
+    else { step_stage_overlay(host, sid, path, Event::Left, tx); }
 }
 
-pub(super) fn on_button_press(host: &mut dyn FilesHost, sid: &str, path: &str, press: fn(&mut FileVideo), tx: &mut Tx) {
-    let Some(v) = video_mut(host, sid, path) else { return };
+pub(super) fn on_button_press(host: &mut dyn FilesHost, sid: &str, path: &str, press: impl FnOnce(&FileVideo), tx: &mut Tx) {
+    let Some(v) = video_ref(host, sid, path) else { return };
     let was_playing = v.player.is_playing();
     press(v);
     let now = tx.clock();
@@ -344,10 +657,11 @@ pub(super) fn on_button_press(host: &mut dyn FilesHost, sid: &str, path: &str, p
         vis_changed |= v.step_overlay(Event::Moved { now }, tx);
     }
     commit_video_interaction(v, now, vis_changed, tx);
+    host.touch_files();
 }
 
 pub(super) fn on_timeline_drag(host: &mut dyn FilesHost, sid: &str, path: &str, d: &Drag, tx: &mut Tx) {
-    let Some(v) = video_mut(host, sid, path) else { return };
+    let Some(v) = video_ref(host, sid, path) else { return };
     let duration = v.player.duration().unwrap_or(0.0);
     if !duration.is_finite() || duration <= 0.0 {
         tx.live_only();
@@ -374,4 +688,5 @@ pub(super) fn on_timeline_drag(host: &mut dyn FilesHost, sid: &str, path: &str, 
         if !paused { v.step_overlay(Event::Moved { now }, tx); }
     }
     commit_video_interaction(v, now, false, tx);
+    host.touch_files();
 }

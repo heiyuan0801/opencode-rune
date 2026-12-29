@@ -10,6 +10,7 @@
 //! mailbox for the next window that polls that server.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -79,6 +80,13 @@ impl Drop for ReadReply {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Load {
+    pub(super) reads: Vec<PendingRead>,
+    cancelled: HashSet<Box<str>>,
+    cancelled_sessions: HashSet<Box<str>>,
+}
+
 /// Where the outbox's prompts are kept.
 #[derive(Debug, Default)]
 pub(crate) enum Store {
@@ -87,12 +95,46 @@ pub(crate) enum Store {
     Memory,
     /// Server `server`'s rows are being read. New prompts are written meanwhile; none is handed
     /// over until the older ones are in, so the outbox keeps their order.
-    Reading { server: String, reads: Vec<PendingRead> },
+    Reading { server: String, load: Box<Load> },
     /// Read: every change lands in the database.
     Open { server: String },
 }
 
 impl Store {
+    pub(super) fn start_read(&mut self, server: String, adopt_urls: &[String], adopt_default_hash: bool, window: &str) -> StorageOp {
+        let cancelled_sessions = match self {
+            Self::Reading { server: prev, load } if *prev == server => std::mem::take(&mut load.cancelled_sessions),
+            _ => HashSet::new(),
+        };
+        let (pending, op) = read_op(&server, adopt_urls, adopt_default_hash, window);
+        let load = Box::new(Load { reads: vec![pending], cancelled: HashSet::new(), cancelled_sessions });
+        *self = Self::Reading { server, load };
+        op
+    }
+
+    pub(super) fn cancelled(&self, id: &str) -> bool {
+        matches!(self, Self::Reading { load, .. } if load.cancelled.contains(id))
+    }
+
+    pub(super) fn cancelled_session(&self, session: &str) -> bool {
+        matches!(self, Self::Reading { load, .. } if load.cancelled_sessions.contains(session))
+    }
+
+    pub(super) fn absorb(&mut self, from: Self) {
+        match (&mut *self, from) {
+            (Self::Memory, other) => *self = other,
+            (Self::Reading { server, .. }, Self::Open { server: other }) if *server == other => {
+                *self = Self::Open { server: other };
+            }
+            (Self::Reading { server, load }, Self::Reading { server: other, load: more }) if *server == other => {
+                load.reads.extend(more.reads);
+                load.cancelled.extend(more.cancelled);
+                load.cancelled_sessions.extend(more.cancelled_sessions);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn server(&self) -> Option<&str> {
         match self {
             Store::Memory => None,
@@ -106,24 +148,90 @@ impl Store {
 
     pub(super) fn has_ready_read(&self) -> bool {
         match self {
-            Store::Reading { reads, .. } => reads.iter().any(PendingRead::is_ready),
+            Store::Reading { load, .. } => load.reads.iter().any(PendingRead::is_ready),
             Store::Memory | Store::Open { .. } => false,
         }
     }
 
-    pub(super) fn take_ready_reads(&mut self) -> Vec<Result<Vec<Sent>, String>> {
-        let Store::Reading { reads, .. } = self else { return Vec::new() };
+    pub(super) fn take_ready_reads(&mut self) -> (Vec<Result<Vec<Sent>, String>>, Vec<StorageOp>) {
+        let Store::Reading { server, load } = self else { return (Vec::new(), Vec::new()) };
+        let Load { reads, cancelled, cancelled_sessions } = &mut **load;
         let mut ready = Vec::new();
+        let mut deletes = Vec::new();
         let mut i = 0;
         while i < reads.len() {
             if reads[i].is_ready() {
-                ready.push(reads.swap_remove(i).take());
+                // Filter every peer's snapshot before the first success switches us to Open.
+                let mut result = reads.swap_remove(i).take();
+                if let Ok(rows) = &mut result {
+                    rows.retain(|s| {
+                        if cancelled.contains(s.id.as_str()) { return false; }
+                        if cancelled_sessions.contains(s.session.as_str()) {
+                            if cancelled.insert(s.id.as_str().into()) {
+                                deletes.push(delete_op(server.clone(), s.id.clone()));
+                            }
+                            return false;
+                        }
+                        true
+                    });
+                }
+                ready.push(result);
             } else {
                 i += 1;
             }
         }
-        ready
+        (ready, deletes)
     }
+}
+
+/// Delete by the journal's (server, id) key now, even if the snapshot hasn't reached the UI.
+/// A read already in flight can still contain the row, so fence it until that read ends.
+pub(super) fn cancel_loading(host: &mut dyn super::SendFailedHost, id: &str, deleting: bool) {
+    let Store::Reading { server, load } = &mut host.unsent_mut().store else { return };
+    if !load.cancelled.insert(id.into()) { return; }
+    let server = server.clone();
+    // On an unusually large cancellation burst, replace the snapshot behind the deletes
+    // rather than evicting any ID that the old snapshot might still contain.
+    let refresh = load.cancelled.len() >= 256 || id.len() > 256;
+    if !deleting {
+        host.with_storage(delete_op(server.clone(), id.to_owned()));
+    }
+    if refresh {
+        let window = host.window_id().to_owned();
+        let can_adopt = server == opencode_kit::servers::ServerKey::SIDECAR || server.starts_with("sidecar:") || server.contains("://");
+        let (adopt_urls, adopt_default_hash) = if can_adopt { host.outbox_sidecar_adopt() } else { (Vec::new(), false) };
+        let op = host.unsent_mut().store.start_read(server, &adopt_urls, adopt_default_hash, &window);
+        host.with_storage(op);
+    }
+}
+
+/// Fence `session` while `Store::Reading` is in flight so unread rows belonging to a deleted
+/// session are dropped and deleted from storage when the snapshot drains.
+pub(crate) fn cancel_loading_session(host: &mut dyn super::SendFailedHost, session: &str) {
+    if session.is_empty() { return; }
+    let Store::Reading { load, .. } = &mut host.unsent_mut().store else { return };
+    load.cancelled_sessions.insert(session.into());
+}
+
+/// Default fallback for [`super::SendFailedHost::remove_transcript_echo`]: drops message `id`
+/// from `session`'s transcript and removes the map entry if that leaves it empty with no cold chunks.
+pub(super) fn remove_transcript_echo<H: super::SendFailedHost + ?Sized>(host: &mut H, session: &str, id: &str) {
+    if !host.transcripts().get(session).is_some_and(|t| t.messages.iter().any(|m| m.id() == id)) {
+        return;
+    }
+    let mut drop_empty = false;
+    if let Some(t) = host.transcripts_mut().get_mut(session) {
+        t.messages.retain(|m| m.id() != id);
+        t.bump_structural_rev();
+        drop_empty = t.messages.is_empty() && !t.has_cold();
+    }
+    if drop_empty {
+        host.transcripts_mut().remove(session);
+    }
+}
+
+fn delete_op(server: String, id: String) -> StorageOp {
+    Box::new(move |st: &Storage| st.outbox().delete(&server, &id, None))
 }
 
 /// Whether a prompt has a row in the database.
@@ -152,7 +260,7 @@ pub(super) enum Forward {
     Gate { gate: std::sync::mpsc::SyncSender<bool>, handoff: u32 },
     /// It goes to `writer` once the row is durable (a page has one thread: the lane can't wait).
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    After { writer: rune::task::Queue<Write>, write: Box<Write>, handoff: u32 },
+    After { writer: opencode_kit::async_task::AsyncQueue<Write>, write: Box<Write>, handoff: u32 },
 }
 
 impl Forward {
@@ -274,14 +382,34 @@ pub(super) fn take(server: &str) -> Vec<Mail> {
     mine.into_iter().map(|(_, mail)| mail).collect()
 }
 
-/// Builds a storage-thread read of server `base`'s prompts, taking in the rows an import left
+/// Builds a storage-thread read of server `server`'s prompts, taking in the rows an import left
 /// under the file hash of its journal (`outbox-<sha256>.json`: this server's, or an older build's
-/// per-window one, `window`'s).
-pub(super) fn read_op(base: &str, window: &str) -> (PendingRead, StorageOp) {
-    let adopt = [format!("server\n{base}"), format!("{window}\n{base}")]
-        .map(|scope| format!("sha256:{}", opencode_storage::chunk::blob_id(scope.as_bytes())))
-        .to_vec();
-    let server = base.to_owned();
+/// per-window one, `window`'s), plus exact positively-owned managed sidecar URLs (`adopt_urls`).
+fn read_op(server: &str, adopt_urls: &[String], adopt_default_hash: bool, window: &str) -> (PendingRead, StorageOp) {
+    let mut adopt: Vec<String> = Vec::new();
+    let mut push_unique = |key: String| {
+        if key != server && !adopt.contains(&key) {
+            adopt.push(key);
+        }
+    };
+    let push_hashes = |push: &mut dyn FnMut(String), scope_base: &str| {
+        for scope in [format!("server\n{scope_base}"), format!("{window}\n{scope_base}")] {
+            push(format!("sha256:{}", opencode_storage::chunk::blob_id(scope.as_bytes())));
+        }
+    };
+    push_hashes(&mut push_unique, server);
+    for raw in adopt_urls {
+        let url = raw.trim_end_matches('/');
+        if url.is_empty() || url == server {
+            continue;
+        }
+        push_unique(url.to_owned());
+        push_hashes(&mut push_unique, url);
+    }
+    if server == opencode_kit::servers::ServerKey::SIDECAR && adopt_default_hash {
+        push_hashes(&mut push_unique, opencode_kit::client::DEFAULT_SERVER);
+    }
+    let server = server.to_owned();
     let slot = Arc::new(ReadSlot { done: AtomicBool::new(false), result: Mutex::new(None) });
     let pending = PendingRead { slot: slot.clone() };
     let reply = ReadReply { server: server.clone(), slot, sent: false };
@@ -300,7 +428,7 @@ pub(super) fn read_op(base: &str, window: &str) -> (PendingRead, StorageOp) {
 
 /// Orders a server's prompts across launches: later than any stored before, with headroom for
 /// queue-first prompts inserted ahead of waiting entries.
-pub(super) fn next_seq() -> i64 {
+pub fn next_seq() -> i64 {
     static LAST: AtomicI64 = AtomicI64::new(0);
     let now = opencode_platform::wall_ms().saturating_mul(1000);
     let mut last = LAST.load(Ordering::Relaxed);
@@ -325,8 +453,7 @@ impl Log {
         }
         if s.phase == super::Phase::Accepted {
             if std::mem::take(&mut s.row) == Row::Written {
-                let id = id.to_owned();
-                return Some(Box::new(move |st: &Storage| st.outbox().delete(&server, &id, None)));
+                return Some(delete_op(server, id.to_owned()));
             }
             return None;
         }
@@ -341,7 +468,7 @@ impl Log {
             }
             (Ok(()), None) => {}
             (Err(e), forward) => {
-                eprintln!("opencode-rune: outbox row {row_id} not saved: {e}");
+                opencode_kernel::diag_eprintln!("opencode-rune: outbox row {row_id} not saved: {e}");
                 if let Some(f) = forward {
                     f.settle(false, &to, row_id.clone());
                 }
@@ -378,8 +505,7 @@ impl Log {
     pub(super) fn forget_op(&mut self, s: &mut Sent) -> Option<StorageOp> {
         let server = self.store.server().map(str::to_owned)?;
         if std::mem::take(&mut s.row) == Row::Written {
-            let id = s.id.clone();
-            return Some(Box::new(move |st: &Storage| st.outbox().delete(&server, &id, None)));
+            return Some(delete_op(server, s.id.clone()));
         }
         None
     }

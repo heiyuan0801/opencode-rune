@@ -345,7 +345,7 @@ fn put_in_draft(app: &mut App, seq: u64, crop: Option<Arc<[u8]>>, tx: &mut Tx) {
     let [x, y, w, h] = rect;
     let [width, height] = shot.size;
     let title = format!("预览选区 · {w} × {h}");
-    let mut note = super::super::comment_describe::page_note(tab, &shot.page, &title, input.text.trim());
+    let mut note = super::super::comment::page_note(tab, &shot.page, &title, input.text.trim());
     let context = if with_image { "附图是" } else { "无附图，请在页面中定位" };
     note.subject = format!(
         "{}，视口截图为 {width} × {height} 像素。{context}从左上角 ({x}, {y}) 开始的 {w} × {h} 像素选区。请按标注修改当前项目。",

@@ -455,8 +455,8 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
             }
             Effect::LoadList { session } => {
                 let dir = active_dir(s);
-                s.job(move |srv| {
-                    let result = rpc_list(srv, dir.as_deref());
+                s.job_async(move |srv| async move {
+                    let result = rpc_list(&srv, dir.as_deref()).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| {
                         dispatch(s, Event::ListFinished { session, result }, tx);
                     }) as Apply
@@ -465,8 +465,8 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
             Effect::Save { protocol, session, id, revision, name, base_url, api_key, models } => {
                 let dir = active_dir(s);
                 let name_for_cb = name.clone();
-                s.job(move |srv| {
-                    let result = rpc_save(srv, dir.as_deref(), (id.as_deref(), revision.as_deref(), protocol), &name, &base_url, &api_key, &models);
+                s.job_async(move |srv| async move {
+                    let result = rpc_save(&srv, dir.as_deref(), (id.as_deref(), revision.as_deref(), protocol), &name, &base_url, &api_key, &models).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| {
                         dispatch(s, Event::SaveFinished { session, name: name_for_cb, result }, tx);
                     }) as Apply
@@ -474,8 +474,8 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
             }
             Effect::Refresh { session, id } => {
                 let dir = active_dir(s);
-                s.job(move |srv| {
-                    let result = rpc_refresh(srv, dir.as_deref(), &id);
+                s.job_async(move |srv| async move {
+                    let result = rpc_refresh(&srv, dir.as_deref(), &id).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| {
                         dispatch(s, Event::RefreshFinished { session, result }, tx);
                     }) as Apply
@@ -484,8 +484,8 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
             Effect::Remove { session, id, revision } => {
                 let dir = active_dir(s);
                 let removed_id = id.clone();
-                s.job(move |srv| {
-                    let result = rpc_remove(srv, dir.as_deref(), &id, revision.as_deref());
+                s.job_async(move |srv| async move {
+                    let result = rpc_remove(&srv, dir.as_deref(), &id, revision.as_deref()).await;
                     Box::new(move |s: &mut App, tx: &mut Tx| {
                         dispatch(s, Event::RemoveFinished { session, removed_id, result }, tx);
                     }) as Apply
