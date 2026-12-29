@@ -1,20 +1,37 @@
-//! Settings › About (`settings/about/about.tsx`): the version (pressing it copies it), the
-//! licence, the wordmark, the credits with the count of other contributors, where it was first
-//! published and illustrated, the site, the trademark, the typefaces, the third-party notices,
-//! the tagline, the MIT and globe marks and the copyright over Anomaly's brush mark, centred in
-//! a 560 pt column.
+//! WeiLai version, project links, upstream MIT credits, and third-party notices.
 
 pub mod notices;
+#[cfg(target_arch = "wasm32")]
+pub mod split_bridge;
 
+#[cfg(target_arch = "wasm32")]
+use std::any::Any;
 use std::cell::Cell;
+#[cfg(not(debug_assertions))]
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use opencode_i18n::t;
-use rune::{Cursor, El, Icon, Link, LinkPaint, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Cursor, El, Icon, Link, LinkPaint, TextStyle, Tx, WakeKey, col, el, icon, row, text};
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
 
-pub use self::notices::{NoticesState, close as close_notices, dialog as notices_dialog};
+pub use self::notices::NoticesState;
+#[cfg(not(target_arch = "wasm32"))]
+pub use self::notices::{close as close_notices, dialog as notices_dialog};
 use crate::host::SettingsHost;
+
+/// Closes the Third-party notices dialog if open (delegates through `split_bridge` on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub fn close_notices(host: &mut dyn SettingsHost) {
+    split_bridge::close_notices(host);
+}
+
+/// The Third-party notices modal dialog, while open (delegates through `split_bridge` on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub fn notices_dialog<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &rune::Cx<H>) -> Vec<El> {
+    split_bridge::notices_dialog(s, p, cx)
+}
 
 /// `.settings-about-content`: 13 on 20 at 440, -0.04 tracking.
 const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
@@ -30,7 +47,33 @@ const WRITERS: [&str; 16] = [
 ];
 const ILLUSTRATORS: [&str; 4] = ["usrnk1", "ludvigrask_", "arvsrn", "iamdavidhill"];
 
-static LEGAL: Icon = Icon { name: "about-legal", view: 91.0, body: include_str!("../../assets/legal.svg.body") };
+const LEGAL_NAME: &str = "about-legal";
+const LEGAL_VIEW: f32 = 91.0;
+
+#[cfg(debug_assertions)]
+static LEGAL: Icon = Icon { name: LEGAL_NAME, view: LEGAL_VIEW, body: include_str!("../../assets/legal.svg.body") };
+
+#[cfg(debug_assertions)]
+fn legal_icon() -> Option<&'static Icon> {
+    Some(&LEGAL)
+}
+
+#[cfg(not(debug_assertions))]
+opencode_kit::pack_raw_deflate!(packed_legal, include_str!("../../assets/legal.svg.body").as_bytes());
+
+#[cfg(not(debug_assertions))]
+#[cold]
+#[inline(never)]
+fn decode_legal() -> Option<Icon> {
+    let text = opencode_kit::json::decompress_raw_utf8_exact(&packed_legal::DATA, packed_legal::RAW_LEN)?;
+    Some(Icon { name: LEGAL_NAME, view: LEGAL_VIEW, body: Box::leak(text.into_boxed_str()) })
+}
+
+#[cfg(not(debug_assertions))]
+fn legal_icon() -> Option<&'static Icon> {
+    static ICON: OnceLock<Option<Icon>> = OnceLock::new();
+    ICON.get_or_init(decode_legal).as_ref()
+}
 
 fn copy_version(host: &mut dyn SettingsHost, value: &str, tx: &mut Tx) {
     tx.copy(value.to_owned());
@@ -49,7 +92,57 @@ fn open_notices(host: &mut dyn SettingsHost, tx: &mut Tx) {
     notices::open(host, tx);
 }
 
-fn credit_line<H: SettingsHost + 'static>(p: &Pal, key: &str, words: String, entries: &[(String, String)]) -> El {
+// Associated functions only (no `self` receiver): the `wasm32` blanket impl covers every
+// `H: 'static`, so call sites use explicit UFCS `<H as AboutHost>::...` to avoid E0521.
+trait AboutHost: 'static + Sized {
+    fn with_host_mut(host: &mut Self, f: impl FnOnce(&mut dyn SettingsHost));
+    fn open_external(host: &mut dyn SettingsHost, url: &str, tx: &mut Tx);
+    fn dialog_close_button(p: &Pal, key: &'static str, press: fn(&mut dyn SettingsHost, &mut Tx)) -> El;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<H: SettingsHost + 'static> AboutHost for H {
+    #[inline]
+    fn with_host_mut(host: &mut Self, f: impl FnOnce(&mut dyn SettingsHost)) { f(host); }
+    #[inline]
+    fn open_external(host: &mut dyn SettingsHost, url: &str, tx: &mut Tx) { crate::open_external(host, url, tx); }
+    #[inline]
+    fn dialog_close_button(p: &Pal, key: &'static str, press: fn(&mut dyn SettingsHost, &mut Tx)) -> El {
+        crate::dialog_close_button::<H>(p, key, move |s: &mut H, tx: &mut Tx| press(s, tx))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<H: 'static> AboutHost for H {
+    #[inline]
+    fn with_host_mut(host: &mut Self, f: impl FnOnce(&mut dyn SettingsHost)) {
+        split_bridge::with_settings_host_mut(host, f);
+    }
+    #[inline]
+    fn open_external(host: &mut dyn SettingsHost, url: &str, tx: &mut Tx) {
+        split_bridge::open_external(host, url, tx);
+    }
+    #[inline]
+    fn dialog_close_button(p: &Pal, key: &'static str, press: fn(&mut dyn SettingsHost, &mut Tx)) -> El {
+        split_bridge::dialog_close_button(p, key, press)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn build_version() -> &'static str { crate::build_version() }
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn build_version() -> &'static str { split_bridge::build_version() }
+
+fn wire_external_link<H: AboutHost>(el: El) -> El {
+    el.on_link(|s: &mut H, url: &str, tx: &mut Tx| {
+        <H as AboutHost>::with_host_mut(s, |h| <H as AboutHost>::open_external(h, url, tx));
+    })
+}
+
+fn credit_line(p: &Pal, key: &str, words: String, entries: &[(String, String)], wire_link: fn(El) -> El) -> El {
     let hover = LinkPaint::new().color(p.text).underline(p.text);
     let mut el = text(words.clone()).key(key.to_owned()).font(BODY).color(p.faint).wrap().align(rune::Align::Center);
     let mut cursor = 0usize;
@@ -61,30 +154,39 @@ fn credit_line<H: SettingsHost + 'static>(p: &Pal, key: &str, words: String, ent
             cursor = end;
         }
     }
-    el.on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx))
-}
-
-fn external_link<H: SettingsHost + 'static>(p: &Pal, key: &'static str, label: &'static str, url: &'static str) -> El {
-    let hover = LinkPaint::new().color(p.text).underline(p.text);
-    text(label)
-        .key(key)
-        .dir(rune::Direction::Ltr)
-        .font(BODY)
-        .color(p.faint)
-        .link(Link::new(0..label.len(), url).role("link").label(label).hover(hover))
-        .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx))
+    wire_link(el)
 }
 
 pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+    #[cfg(target_arch = "wasm32")]
+    {
+        split_bridge::view(s, p)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        view_impl::<H>(s, p)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn view_any<H: 'static>(host: &dyn Any, p: &Pal) -> El {
+    let Some(s) = split_bridge::as_settings_host(host) else {
+        return el();
+    };
+    view_impl::<H>(s, p)
+}
+
+fn view_impl<H: AboutHost>(s: &dyn SettingsHost, p: &Pal) -> El {
     let info = s.about_info();
-    let version = if info.version.is_empty() { crate::build_version().to_owned() } else { info.version };
+    let version = if info.version.is_empty() { build_version().to_owned() } else { info.version };
     let label = t!("settings.about.version", version = version);
     let copied = s.is_copied("settings-about-version");
     let copy = label.clone();
     let version_button = row()
         .key("settings-about-version")
         .role("button")
-        .label(if copied { t!("common.copied") } else { t!("ui.message.copy") })
+        .label(if copied { t!("common.copied").to_owned() } else { format!("{label}, {}", t!("ui.message.copy")) })
         .help(if copied { t!("common.copied") } else { t!("ui.message.copy") })
         .help_above()
         .help_open(copied)
@@ -99,27 +201,52 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
         .hover(p.layer2)
         // The ring follows the hover fill, which reaches past the label (`settings.css`, opencode#65215).
         .focus_default(p)
-        .on_press(move |s: &mut H, tx: &mut Tx| copy_version(s, &copy, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| {
+            <H as AboutHost>::with_host_mut(s, |h| copy_version(h, &copy, tx));
+        })
         .child(text(label).font(BODY).color(p.muted).group_color(p.text));
     let link_hover = LinkPaint::new().color(p.text).underline(p.text);
-    let site = external_link::<H>(p, "settings-about-site", t!("settings.about.website"), "https://weilai.chat");
-    let repo_link = external_link::<H>(
-        p,
+    let external = |key: &'static str, label: &'static str, url: &'static str| {
+        wire_external_link::<H>(
+            text(label).key(key).dir(rune::Direction::Ltr).font(BODY).color(p.faint)
+                .link(Link::new(0..label.len(), url).role("link").label(label).hover(link_hover)),
+        )
+    };
+    let site = external("settings-about-site", "weilai.chat", "https://weilai.chat");
+    let repo_link = external(
         "settings-about-repo",
         "github.com/heiyuan0801/opencode-rune",
         "https://github.com/heiyuan0801/opencode-rune",
     );
     let notices_words = t!("settings.about.notices.title");
-    let notices = text(notices_words)
-        .key("settings-about-notices")
-        .font(BODY)
-        .color(p.muted)
-        .link(Link::new(0..notices_words.len(), "notices").role("button").label(notices_words).hover(link_hover))
-        .on_link(|s: &mut H, _: &str, tx: &mut Tx| open_notices(s, tx));
-    build_about_page::<H>(s, p, info.other_contributors, version_button, site, repo_link, notices)
+    let notices = row()
+        .key(notices::TRIGGER_KEY)
+        .role("button")
+        .label_static(notices_words)
+        .cursor(Cursor::Pointer)
+        .focus_default(p)
+        .hover_group_focus()
+        .radius(4.0)
+        .on_press(|s: &mut H, tx: &mut Tx| {
+            <H as AboutHost>::with_host_mut(s, |h| open_notices(h, tx));
+        })
+        .child(
+            col()
+                .child(text(notices_words).font(BODY).color(p.muted).group_color(p.text))
+                .child(
+                    el()
+                        .pin(Some(0.0), None, Some(0.0), Some(1.0))
+                        .h(1.0)
+                        .fill(p.text)
+                        .group_opacity(0.0, 1.0),
+                ),
+        );
+    build_about_page(s, p, info.other_contributors, [version_button, site, repo_link, notices], wire_external_link::<H>)
 }
 
-fn build_about_page<H: SettingsHost + 'static>(_s: &H, p: &Pal, others: u32, version_button: El, site: El, repo_link: El, notices: El) -> El {
+#[inline(never)]
+fn build_about_page(s: &dyn SettingsHost, p: &Pal, others: u32, parts: [El; 4], wire_link: fn(El) -> El) -> El {
+    let [version_button, site, repo_link, notices] = parts;
     let line = |key: &str, words: &str, faint: bool| {
         text(words.to_owned())
             .key(key.to_owned())
@@ -134,40 +261,40 @@ fn build_about_page<H: SettingsHost + 'static>(_s: &H, p: &Pal, others: u32, ver
     let mut writer_links: Vec<(String, String)> = WRITERS.iter().map(|w| ((*w).to_owned(), profile(w))).collect();
     writer_links.push((others_label, "https://github.com/anomalyco/opencode/graphs/contributors".to_owned()));
     let illustrator_links: Vec<(String, String)> = ILLUSTRATORS.iter().map(|w| ((*w).to_owned(), profile(w))).collect();
-    let upstream_credit = credit_line::<H>(
+    let upstream_credit = credit_line(
         p,
         "upstream-credit",
-        "基于 OpenCode (anomalyco/opencode-rune) 二次开发，保留原始 MIT 开源许可证与上游致谢。".to_owned(),
-        &[("anomalyco/opencode-rune".to_owned(), "https://github.com/anomalyco/opencode-rune".to_owned())],
+        if opencode_i18n::locale().tag().starts_with("zh") {
+            "基于 OpenCode 和 OpenCode Rune 二次开发，保留上游 MIT 许可证与版权声明。"
+        } else {
+            "Based on OpenCode and OpenCode Rune. Original MIT license and copyright retained."
+        }.to_owned(),
+        &[("OpenCode".to_owned(), "https://github.com/anomalyco/opencode".to_owned()),
+          ("OpenCode Rune".to_owned(), "https://github.com/anomalyco/opencode-rune".to_owned())],
+        wire_link,
     );
-    let ink = p.muted;
-    let stem = ink.alpha(ink.a * 0.45);
-    let wordmark = row()
+    let wordmark = text(s.settings_pages().wordmark.letters_string())
         .key("settings-about-wordmark")
-        .justify_center()
-        .child(
-            text("WeiLai")
-                .font(TextStyle::new(28.0, 650.0).lh(34.0).tracking(-0.6))
-                .color(stem),
-        );
-    let clipped = |key: &str, glyph: &'static Icon, w: f32, h: f32| el().key(key.to_owned()).size(w, h).clip_soft(0.0).child(icon(glyph, w));
-    let links_row = row()
-        .key("settings-about-links")
-        .gap(12.0)
-        .center_y()
-        .child(site)
-        .child(text("·").font(BODY).color(p.faint))
-        .child(repo_link);
+        .dir(rune::Direction::Ltr)
+        .font(TextStyle::new(28.0, 650.0).lh(34.0).tracking(-0.6))
+        .color(p.muted);
+    let clipped = |key: &str, glyph: rune::IconSource, w: f32, h: f32| el().key(key.to_owned()).size(w, h).clip_soft(0.0).child(icon(glyph, w));
+    let heading = el()
+        .key("settings-about-heading")
+        .absolute(0.0, 0.0).w(1.0).h(1.0).clip_soft(0.0)
+        .role("heading").level(1).label_static(t!("settings.tab.about"))
+        .child(text(t!("settings.tab.about")).color(rune::Color::TRANSPARENT).nowrap());
     let content = col()
         .key("settings-about-content")
+        .child(heading)
         .w_full()
         .max_w(560.0)
         .min_h(462.0)
-        .pt(72.0)
-        .pb(72.0)
-        .gap(22.0)
+        .pt(80.0)
+        .pb(80.0)
+        .gap(24.0)
         .items_center()
-        .child(col().key("settings-about-intro").items_center().gap(12.0).child(version_button).child(line("license", t!("settings.about.license"), false)))
+        .child(col().key("settings-about-intro").items_center().gap(14.0).child(version_button).child(line("license", t!("settings.about.license"), false)))
         .child(wordmark)
         .child(
             col()
@@ -176,7 +303,7 @@ fn build_about_page<H: SettingsHost + 'static>(_s: &H, p: &Pal, others: u32, ver
                 .items_center()
                 .gap(10.0)
                 .child(line("description", t!("settings.about.description"), false))
-                .child(links_row)
+                .child(row().key("settings-about-links").gap(12.0).center_y().flex_wrap().justify_center().child(site).child(repo_link))
                 .child(upstream_credit),
         )
         .child(
@@ -184,65 +311,54 @@ fn build_about_page<H: SettingsHost + 'static>(_s: &H, p: &Pal, others: u32, ver
                 .key("settings-about-credits")
                 .w_full()
                 .items_center()
-                .gap(14.0)
-                .child(credit_line::<H>(p, "writers", t!("settings.about.writtenByNames", names = opencode_i18n::list(&writers)), &writer_links))
-                .child(credit_line::<H>(p, "illustrators", t!("settings.about.illustratedByNames", names = opencode_i18n::list(&ILLUSTRATORS)), &illustrator_links))
-                .child(line("typeset", t!("settings.about.typeset"), true))
-                .child(notices),
+                .gap(16.0)
+                .child(credit_line(p, "writers", t!("settings.about.writtenByNames", names = opencode_i18n::list(&writers)), &writer_links, wire_link))
+                .child(credit_line(p, "illustrators", t!("settings.about.illustratedByNames", names = opencode_i18n::list(&ILLUSTRATORS)), &illustrator_links, wire_link)),
         )
+        .child(line("typeset", t!("settings.about.typeset"), true))
+        .child(notices)
         .child(line("tagline", t!("settings.about.tagline"), false))
-        .child(clipped("settings-about-legal", &LEGAL, 109.2, 19.2))
+        .children(legal_icon().map(|ic| clipped("settings-about-legal", ic.into(), 109.2, 19.2)))
         .child(
             col()
                 .key("settings-about-copyright")
                 .w_full()
                 .items_center()
-                .gap(8.0)
+                .gap(12.0)
                 .child(line("copyright", t!("settings.about.copyright"), false))
                 .child(line("trademark", t!("settings.about.trademark"), true)),
         );
     col().key("settings-about").w_full().px(24.0).items_center().child(content)
 }
 
-/// The wordmark's letters, as `AnimatedWordmark` spells it: o p e n c o d e.
-const TARGET: [u8; 8] = [0, 1, 2, 3, 4, 0, 5, 2];
-/// The letters a scramble draws from: o, p, e, n, c, d.
-const CHOICES: u8 = 6;
-/// Each letter's rects in its 24 by 42 cell (`settings-about-letter-*`), `true` for its shadow.
-type LetterRect = (f32, f32, f32, f32, bool);
-
-const LETTERS: [&[LetterRect]; 6] = [
-    &[(0., 6., 24., 6., false), (0., 12., 6., 24., false), (18., 12., 6., 24., false), (6., 30., 12., 6., false), (6., 18., 12., 12., true)],
-    &[(0., 6., 24., 6., false), (0., 12., 6., 30., false), (18., 12., 6., 24., false), (6., 30., 12., 6., false), (6., 18., 12., 12., true)],
-    &[(0., 6., 24., 6., false), (0., 12., 6., 24., false), (18., 12., 6., 12., false), (6., 18., 12., 6., false), (6., 30., 18., 6., false), (6., 24., 18., 6., true)],
-    &[(0., 6., 18., 6., false), (0., 12., 6., 24., false), (18., 12., 6., 24., false), (6., 18., 12., 18., true)],
-    &[(0., 6., 24., 6., false), (0., 12., 6., 18., false), (0., 30., 24., 6., false), (6., 18., 18., 12., true)],
-    &[(0., 6., 18., 6., false), (18., 0., 6., 36., false), (0., 12., 6., 24., false), (6., 30., 12., 6., false), (6., 18., 12., 12., true)],
-];
+/// Six letters in the WeiLai wordmark.
+const TARGET: [u8; 6] = [0, 1, 2, 3, 4, 2];
+const CHOICES: u8 = 5;
 /// A scramble's step (`tick * 75` ms).
 const TICK: f64 = 0.075;
+
+/// Per-instance even `WakeKey` allocator (`0x0700_0A00_...`, step `+2`) for wordmark scramble ticks.
+static NEXT_ABOUT_WAKE_KEY: AtomicU64 = AtomicU64::new(0x0700_0A00_0000_0000);
 
 /// The wordmark's letters while the page shows (`AnimatedWordmark`'s `active`): each opening
 /// starts every letter on a random one, which changes each 75 ms tick until its own settle tick,
 /// 6 to 13, then stays right. Under Reduce Motion it is spelled at once.
 #[derive(Clone)]
 pub struct Wordmark {
-    pub letters: [u8; 8],
+    pub letters: [u8; 6],
     scramble: Scramble,
     /// Interior-mutable so idle `poll` frames update the clock without dirtying `SETTINGS_PAGES`.
     clock: Cell<f64>,
+    /// Preserved across `Clone` so `poll`'s scratch clone keeps the same runtime wake slot.
+    wake_key: WakeKey,
+    wake_armed: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scramble {
     Still,
     Pending { since: f64 },
-    Running { start: f64, settles: [u8; 8], drawn: u8 },
-}
-
-enum Event {
-    Active(bool),
-    Poll { now: f64, reduced: bool },
+    Running { start: f64, settles: [u8; 6], drawn: u8 },
 }
 
 #[derive(Default)]
@@ -257,6 +373,8 @@ impl Default for Wordmark {
             letters: TARGET,
             scramble: Scramble::Still,
             clock: Cell::new(0.0),
+            wake_key: WakeKey::new(NEXT_ABOUT_WAKE_KEY.fetch_add(2, Ordering::Relaxed)),
+            wake_armed: Cell::new(false),
         }
     }
 }
@@ -264,45 +382,42 @@ impl Default for Wordmark {
 impl Wordmark {
     pub fn activate(&mut self, active: bool, now: f64) {
         self.clock.set(now);
-        self.step(Event::Active(active), |_| 0.0);
+        // Inline so eager `show_page` / `open_page` callers do not pull `step` into `settings.wasm`.
+        self.scramble = if active { Scramble::Pending { since: now } } else { Scramble::Still };
+        self.letters = TARGET;
     }
 
-    /// Formats the current 8 letters as a string (for diagnostic traces).
+    /// Formats the current letters as a string (for diagnostic traces).
     pub fn letters_string(&self) -> String {
-        const NAMES: [char; 6] = ['o', 'p', 'e', 'n', 'c', 'd'];
+        const NAMES: [char; 5] = ['W', 'e', 'i', 'L', 'a'];
         self.letters.iter().map(|&l| NAMES[usize::from(l) % NAMES.len()]).collect()
     }
 
-    fn step(&mut self, event: Event, mut next_unit: impl FnMut(u64) -> f64) -> Effects {
-        match (self.scramble, event) {
-            (_, Event::Active(active)) => {
-                self.scramble = if active { Scramble::Pending { since: self.clock.get() } } else { Scramble::Still };
-                self.letters = TARGET;
-                Effects::default()
-            }
-            (Scramble::Still, Event::Poll { .. }) => Effects::default(),
-            (_, Event::Poll { reduced: true, .. }) => {
+    fn step(&mut self, now: f64, reduced: bool, mut next_unit: impl FnMut(u64) -> f64) -> Effects {
+        match self.scramble {
+            Scramble::Still => Effects::default(),
+            _ if reduced => {
                 self.scramble = Scramble::Still;
                 let drew = self.letters != TARGET;
                 self.letters = TARGET;
                 Effects { drew, wake: None }
             }
-            (Scramble::Pending { since }, Event::Poll { now, .. }) => {
+            Scramble::Pending { since } => {
                 let seed = now.to_bits();
-                let starts: [u8; 8] = std::array::from_fn(|_| pick(&mut next_unit, seed, CHOICES));
-                let settles: [u8; 8] = std::array::from_fn(|_| 6 + pick(&mut next_unit, seed, 8));
+                let starts: [u8; 6] = std::array::from_fn(|_| pick(&mut next_unit, seed, CHOICES));
+                let settles: [u8; 6] = std::array::from_fn(|_| 6 + pick(&mut next_unit, seed, 8));
                 self.letters = starts;
                 self.scramble = Scramble::Running { start: since, settles, drawn: 0 };
-                let fx = self.step(Event::Poll { now, reduced: false }, next_unit);
+                let fx = self.step(now, false, next_unit);
                 Effects { drew: true, wake: fx.wake }
             }
-            (Scramble::Running { start, settles, drawn }, Event::Poll { now, .. }) => {
+            Scramble::Running { start, settles, drawn } => {
                 let tick = ((now - start + 1e-9) / TICK).floor().clamp(0.0, 255.0) as u8;
                 let last = settles.iter().copied().max().unwrap_or(0);
                 let tick = tick.min(last);
                 let seed = now.to_bits();
                 for at in drawn + 1..=tick {
-                    for i in 0..8 {
+                    for i in 0..TARGET.len() {
                         self.letters[i] = if at >= settles[i] { TARGET[i] } else { pick(&mut next_unit, seed, CHOICES) };
                     }
                 }
@@ -343,49 +458,57 @@ fn pick(next_unit: &mut impl FnMut(u64) -> f64, seed: u64, below: u8) -> u8 {
 /// Runs the scramble on the app's clock: an opening's first letters, then each tick's.
 pub fn poll(s: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
     #[cfg(target_arch = "wasm32")]
+    {
+        split_bridge::poll(s, now, tx)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        poll_impl(s, now, tx)
+    }
+}
+
+fn poll_impl(s: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
+    #[cfg(target_arch = "wasm32")]
     let web_changed = notices::poll(s);
     #[cfg(target_arch = "wasm32")]
-    if web_changed {
-        tx.instant();
-    }
+    if web_changed { tx.instant(); }
     #[cfg(not(target_arch = "wasm32"))]
     let web_changed = false;
     let reduced = s.reduced_motion();
     let wm = &s.settings_pages().wordmark;
     if wm.scramble == Scramble::Still {
         wm.clock.set(now);
+        if wm.wake_armed.get() {
+            wm.wake_armed.set(false);
+            tx.cancel_wake(wm.wake_key);
+        }
         return web_changed;
     }
+    let wake_key = wm.wake_key;
     let mut w = wm.clone();
-    let fx = w.step(Event::Poll { now, reduced }, |seed| s.about_random_unit(seed).unwrap_or_else(|| local_unit(seed)));
-    w.clock.set(now);
-    let letters = w.letters_string();
-    s.settings_pages_mut().wordmark = w;
-    s.on_wordmark_tick(now, &letters);
+    let fx = w.step(now, reduced, |seed| s.about_random_unit(seed).unwrap_or_else(|| local_unit(seed)));
+    if fx.drew || w.scramble != wm.scramble || w.letters != wm.letters {
+        w.clock.set(now);
+        let letters = w.letters_string();
+        s.settings_pages_mut().wordmark = w;
+        s.on_wordmark_tick(now, &letters);
+    } else {
+        wm.clock.set(now);
+    }
     if fx.drew {
         tx.instant();
     }
-    if let Some(due) = fx.wake {
-        tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.001)));
+    let wm = &s.settings_pages().wordmark;
+    match fx.wake {
+        Some(due) if due.is_finite() => {
+            wm.wake_armed.set(true);
+            tx.wake_at_key(wake_key, due);
+        }
+        _ if wm.wake_armed.get() => {
+            wm.wake_armed.set(false);
+            tx.cancel_wake(wake_key);
+        }
+        _ => {}
     }
     fx.drew || web_changed
-}
-
-/// The wordmark spelling `letters`, `k` points a unit of its 234 by 42 grid, each letter 30 on.
-/// Matches `.settings-about-wordmark { width: 178px; height: 32px; }` (avoiding `42 * 178/234 = 31.95`
-/// flooring by 1 px at 1.5x scale).
-#[allow(dead_code)]
-fn wordmark(letters: &[u8; 8], k: f32, stem: rune::Color, weak: rune::Color) -> El {
-    let mut logo = el().size((234.0 * k).round(), (42.0 * k).round()).dir(rune::Direction::Ltr).pixel_snap(false);
-    for (i, &letter) in letters.iter().enumerate() {
-        for &(x, y, w, h, shadow) in LETTERS[usize::from(letter) % LETTERS.len()] {
-            logo = logo.child(
-                el().key(format!("l{i}-{x}-{y}-{w}-{h}"))
-                    .absolute((x + i as f32 * 30.0) * k, y * k)
-                    .size(w * k, h * k)
-                    .fill(if shadow { weak } else { stem }),
-            );
-        }
-    }
-    logo
 }

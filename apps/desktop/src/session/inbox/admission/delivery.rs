@@ -1,6 +1,6 @@
 //! A separate check for each queued ID, so a stalled service response never blocks
 //! another session. Every retry consults the same inbox and exact-message receipts.
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use opencode_feature_inbox::send_failed::{Phase, Sent};
 use opencode_kit::model::Delivery;
@@ -12,7 +12,7 @@ use crate::App;
 use crate::jobs::Apply;
 
 pub(super) enum Dispatch {
-    Checking { ticket: Arc<()>, request: Request },
+    Checking { ticket: Weak<()>, request: Request },
     Ready { request: Request, grant: Box<Admission> },
 }
 
@@ -26,7 +26,7 @@ fn step(state: &mut Option<Dispatch>, event: Event) -> Option<Arc<()>> {
     *state = match event {
         Event::Start(request) => {
             let ticket = Arc::new(());
-            *state = Some(Dispatch::Checking { ticket: ticket.clone(), request });
+            *state = Some(Dispatch::Checking { ticket: Arc::downgrade(&ticket), request });
             return Some(ticket);
         }
         Event::Allow(request, grant) => Some(Dispatch::Ready { request, grant }),
@@ -83,6 +83,11 @@ fn valid(previous: Option<&Admission>, next: &Admission) -> Result<(), &'static 
 impl App {
     fn dispatch_transition(&mut self, key: &(String, String), event: Event) -> Option<Arc<()>> {
         let map = &mut self.kernel.slots.get_mut(&SLOT).deliveries;
+        // A replaced server can discard an in-flight callback. Reclaim its entries
+        // before tracking the next read and never reuse a discarded authorization.
+        if matches!(event, Event::Start(_)) {
+            map.retain(|_, value| !matches!(value, Dispatch::Checking { ticket, .. } if ticket.strong_count() == 0));
+        }
         let mut state = map.remove(key);
         let ticket = step(&mut state, event);
         if let Some(next) = state {
@@ -117,7 +122,7 @@ impl App {
             return true;
         }
         match self.kernel.slots.untracked(&SLOT).deliveries.get(&key) {
-            Some(Dispatch::Checking { request: prior, .. }) if prior == &request => return false,
+            Some(Dispatch::Checking { request: prior, ticket }) if prior == &request && ticket.strong_count() != 0 => return false,
             Some(Dispatch::Ready { request: prior, grant }) if prior == &request => {
                 let mut grant = grant.clone();
                 grant.unbound_once = false;
@@ -134,8 +139,8 @@ impl App {
         let id = id.to_owned();
         let Some(ticket) = self.dispatch_transition(&key, Event::Start(request.clone())) else { return false };
         let read = self.inboxes.entry(session).or_default().begin_background_read();
-        self.job(move |server| {
-            let result = check::review(server, &request, Some((&id, read)), creating, queued).and_then(|outcome| {
+        self.job_async(move |server| async move {
+            let result = check::review(&server, &request, Some((&id, read)), creating, queued).await.and_then(|outcome| {
                 if let Outcome::Eligible(grant) = &outcome {
                     valid(original.as_deref(), grant)?;
                 }
@@ -143,7 +148,7 @@ impl App {
             });
             Box::new(move |s: &mut App, tx: &mut Tx| {
                 let state = s.kernel.slots.untracked(&SLOT).deliveries.get(&key);
-                if !matches!(state, Some(Dispatch::Checking { ticket: live, .. }) if Arc::ptr_eq(live, &ticket)) {
+                if !matches!(state, Some(Dispatch::Checking { ticket: live, .. }) if live.ptr_eq(&Arc::downgrade(&ticket))) {
                     return;
                 }
                 s.dispatch_transition(&key, Event::Take);

@@ -98,9 +98,9 @@ pub struct Listing {
 }
 
 impl Listing {
-    pub(super) fn fetch(srv: &Server, session: &str, read: InboxRead) -> Self {
+    pub(super) async fn fetch(srv: &Server, session: &str, read: InboxRead) -> Self {
         let since = read.stamp();
-        let items = srv.inbox_items(session).ok();
+        let items = srv.inbox_items(session).await.ok();
         Self { read, since, items }
     }
 
@@ -111,7 +111,7 @@ impl Listing {
         super::confirmed_replacement(host, session, id, rows)
     }
 
-    fn apply(self, host: &mut dyn QueueHost, session: &str) -> bool {
+    pub(super) fn apply(self, host: &mut dyn QueueHost, session: &str) -> bool {
         let Some(inbox) = host.inboxes().get(session) else { return false };
         if !inbox.owns_background_read(&self.read) { return false; }
         let accepted = inbox.accepts_listing(self.since) && self.items.is_some();
@@ -152,51 +152,54 @@ pub enum QueueReply {
         result: Result<RestoreStatus, Option<WireError>>,
         guard: super::restore::RestoreGuard,
         listed: Listing,
-        removed: super::Removed,
+        removed: Box<super::Removed>,
     },
 }
 
 /// Executes a [`RewriteTask`] off the UI thread against `srv`.
-pub fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(QueueReply)) -> QueueReply {
+pub async fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(QueueReply) + Send) -> QueueReply {
     let RewriteTask { session, attempt, operation, run, abort, read } = task;
-    // Progress and completion travel through independent window/server queues.
-    // Completion must carry its own admission proof if it arrives first.
-    let mut admitted = false;
+    let run_progress = Arc::clone(&run);
+    let session_progress = session.clone();
+    // A completion can overtake progress events on the UI queue.
     let mut moved = Vec::new();
-    let mut progress = |p: Progress| {
-        if let Progress::Moved(ids) = &p { moved.clone_from(ids); }
+    let mut admitted = false;
+    let moved_out = &mut moved;
+    let admitted_out = &mut admitted;
+    let mut progress = move |p: Progress| {
         {
-            let mut r = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut r = run_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match &p {
                 Progress::Committed => r.stage = Stage::Committed,
                 Progress::Hidden(id) => r.hidden.push(id.clone()),
-                Progress::Admitted => admitted = true,
-                Progress::Moved(_) => {}
+                Progress::Admitted => *admitted_out = true,
+                Progress::Moved(ids) => moved_out.clone_from(ids),
             }
         }
         if matches!(p, Progress::Moved(_) | Progress::Admitted) {
-            on_progress(QueueReply::Progress { session: session.clone(), attempt, progress: p });
+            on_progress(QueueReply::Progress { session: session_progress.clone(), attempt, progress: p });
         }
     };
     let result = match &operation {
-        Operation::Reorder { kind: ReorderKind::Exact(ids), .. } => srv.rewrite_queue(&session, Some(ids), None, &abort, &mut progress),
-        Operation::Reorder { kind: ReorderKind::First { id, after }, .. } => srv.rewrite_queue_first(&session, id, after, &abort, &mut progress),
+        Operation::Reorder { kind: ReorderKind::Exact(ids), .. } => srv.rewrite_queue(&session, Some(ids), None, &abort, &mut progress).await,
+        Operation::Reorder { kind: ReorderKind::First { id, after }, .. } => srv.rewrite_queue_first(&session, id, after, &abort, &mut progress).await,
         Operation::Edit(e) if e.delivery == Delivery::Queue => {
             let replace = Replace { original: e.original.clone(), admission: e.admission.clone(), moved: e.moved.iter().cloned().collect() };
-            srv.rewrite_queue(&session, None, Some(&replace), &abort, &mut progress)
+            srv.rewrite_queue(&session, None, Some(&replace), &abort, &mut progress).await
         }
         Operation::Edit(e) => {
-            srv.steer_edit(&session, &e.original, &e.moved_id, &e.admission, &abort, &mut progress)
+            srv.steer_edit(&session, &e.original, &e.moved_id, &e.admission, &abort, &mut progress).await
         }
         _ => Ok(()),
     };
+    drop(progress);
     let why = result.err();
     let ok = why.is_none();
     if ok {
         run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stage = Stage::Settled;
     }
     let hidden = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hidden.clone();
-    let listed = Listing::fetch(srv, &session, read);
+    let listed = Listing::fetch(srv, &session, read).await;
     QueueReply::Finished { session, attempt, ok, admitted, moved, hidden, why, listed }
 }
 
@@ -212,10 +215,26 @@ pub(super) fn retire_cancelled(host: &mut dyn QueueHost, session: &str, hidden: 
 
 /// Applies a [`QueueReply`] back onto `host` on the UI thread.
 pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
+    if let QueueReply::DeferredFailed { session, attempt, now } = reply {
+        super::step_queue(host, &session, Event::Failed { attempt, hidden: Vec::new(), why: None, now });
+        super::sync_queue(host, &session, None);
+        super::transfer::reconcile(host, &session);
+        super::transfer::flush(host, tx);
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    super::rewrite_bridge::apply_reply(host, reply);
+    #[cfg(not(target_arch = "wasm32"))]
+    apply_rewrite_reply_impl(host, reply);
+    super::transfer::flush(host, tx);
+}
+
+#[inline(never)]
+pub(super) fn apply_rewrite_reply_impl(host: &mut dyn QueueHost, reply: QueueReply) {
     match reply {
         QueueReply::Progress { session, attempt, progress } => queue_progress(host, &session, attempt, progress),
         QueueReply::Finished { session, attempt, ok, admitted, moved, hidden, why, listed } => {
-            retire_cancelled(host, &session, &hidden);
+            super::core_ops::retire_cancelled(host, &session, &hidden);
             host.queue_runs_mut().remove(&session, attempt);
             let active = host
                 .queue_ops()
@@ -233,43 +252,38 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
                     crate::send_failed::remap_first_after(sf, &session, &moved);
                 }
                 if current {
-                    super::step_queue(host, &session, Event::Moved { attempt, moved });
+                    super::core_ops::step_queue(host, &session, Event::Moved { attempt, moved });
                 }
             }
             if confirm_edit {
-                super::step_queue(host, &session, Event::Admitted { attempt });
+                super::core_ops::step_queue(host, &session, Event::Admitted { attempt });
             }
-            let had_listed = listed.apply(host, &session);
+            let had_listed = super::core_ops::apply_listing(listed, host, &session);
             let now = host.clock();
             let event = if ok { Event::Succeeded { attempt, now } } else { Event::Failed { attempt, hidden, why, now } };
-            super::step_queue(host, &session, event);
+            super::core_ops::step_queue(host, &session, event);
             if !ok && !had_listed {
-                super::sync_queue(host, &session, None);
+                super::core_ops::sync_queue(host, &session, None);
             }
-            super::transfer::reconcile(host, &session);
+            super::core_ops::reconcile(host, &session);
         }
-        QueueReply::DeferredFailed { session, attempt, now } => {
-            super::step_queue(host, &session, Event::Failed { attempt, hidden: Vec::new(), why: None, now });
-            super::sync_queue(host, &session, None);
-            super::transfer::reconcile(host, &session);
-        }
+        QueueReply::DeferredFailed { .. } => {}
         QueueReply::Restored { session, id, result, guard, listed, removed } => {
             drop(guard);
             if let Some(sf) = host.send_failed_mut() {
-                super::restore::retire_restores(sf);
+                super::core_ops::retire_restores(sf);
             }
             let confirmed = listed.confirmed(host, &session, &id);
-            listed.apply(host, &session);
-            super::restore::apply_restored(host, &session, &id, result, confirmed, removed);
+            super::core_ops::apply_listing(listed, host, &session);
+            super::restore::apply_restored(host, &session, &id, result, confirmed, *removed);
             if let Some(sf) = host.send_failed_mut() {
-                super::send_failed::pump_outbox(sf);
+                super::core_ops::pump_outbox(sf);
             }
         }
     }
-    super::transfer::flush(host, tx);
 }
 
-fn item_role(host: &dyn QueueHost, session: &str, id: &str) -> Option<Delivery> {
+pub(super) fn item_role(host: &dyn QueueHost, session: &str, id: &str) -> Option<Delivery> {
     if host.transcripts().get(session).is_some_and(|t| t.contains_id(id)) {
         return None;
     }
@@ -281,7 +295,10 @@ fn item_role(host: &dyn QueueHost, session: &str, id: &str) -> Option<Delivery> 
 
 pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operation: Operation) {
     if matches!(operation, Operation::Edit(_) | Operation::First { .. } | Operation::Reorder { .. }) {
-        return run_rewrite(host, session, attempt, operation);
+        #[cfg(target_arch = "wasm32")]
+        return super::rewrite_bridge::run_rewrite(host, session, attempt, operation);
+        #[cfg(not(target_arch = "wasm32"))]
+        return run_rewrite_impl(host, session, attempt, operation);
     }
     let (s, id) = (session.to_owned(), operation.id().to_owned());
     let expected_role = match &operation {
@@ -297,7 +314,9 @@ pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Att
     let write = match &operation {
         Operation::Steer { .. } => Write::Deliver { session: s, item: id, delivery: Delivery::Steer },
         Operation::Requeue { .. } => Write::Deliver { session: s, item: id, delivery: Delivery::Queue },
-        Operation::Remove { .. } | Operation::Undo { .. } | Operation::Delete { .. } => Write::Cancel { session: s, item: id },
+        // A removal offers Undo, so it must not report success for a prompt already delivered.
+        Operation::Remove { .. } | Operation::Delete { .. } => Write::Unqueue { session: s, item: id },
+        Operation::Undo { .. } => Write::Cancel { session: s, item: id },
         Operation::Edit(_) | Operation::First { .. } | Operation::Reorder { .. } => unreachable!(),
     };
     if host.is_fixture() {
@@ -365,22 +384,23 @@ pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Att
 }
 
 /// An edit or reorder: its chain runs off the app's thread and reports back here.
-fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operation: Operation) {
-    let operation = super::machine::activate(operation, &super::edit::base_rows(host, session));
+#[inline(never)]
+pub(super) fn run_rewrite_impl(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operation: Operation) {
+    let operation = super::core_ops::activate_operation(host, session, operation);
     match &operation {
-        Operation::Edit(e) if item_role(host, session, &e.original) != Some(Delivery::Queue) => {
+        Operation::Edit(e) if super::core_ops::item_role(host, session, &e.original) != Some(Delivery::Queue) => {
             let now = host.clock();
             if host.is_fixture() {
-                super::step_queue(host, session, Event::Failed { attempt, hidden: Vec::new(), why: None, now });
-                super::sync_queue(host, session, None);
+                super::core_ops::step_queue(host, session, Event::Failed { attempt, hidden: Vec::new(), why: None, now });
+                super::core_ops::sync_queue(host, session, None);
             } else {
                 host.spawn_queue_job(QueueJob::DeferFailed { session: session.to_owned(), attempt, now });
             }
             return;
         }
-        Operation::Reorder { kind: ReorderKind::First { id, .. }, .. } if item_role(host, session, id) != Some(Delivery::Queue) => {
+        Operation::Reorder { kind: ReorderKind::First { id, .. }, .. } if super::core_ops::item_role(host, session, id) != Some(Delivery::Queue) => {
             let now = host.clock();
-            super::step_queue(host, session, Event::NoOp { attempt, now });
+            super::core_ops::step_queue(host, session, Event::NoOp { attempt, now });
             return;
         }
         _ => {}
@@ -389,12 +409,12 @@ fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operat
         if let Operation::Edit(e) = &operation
             && !e.moved.is_empty()
         {
-            super::step_queue(host, session, Event::Moved { attempt, moved: e.moved.clone() });
+            super::core_ops::step_queue(host, session, Event::Moved { attempt, moved: e.moved.clone() });
         }
         fixture_rewrite(host, session, &operation);
         let now = host.clock();
-        super::step_queue(host, session, Event::Succeeded { attempt, now });
-        super::sync_queue(host, session, None);
+        super::core_ops::step_queue(host, session, Event::Succeeded { attempt, now });
+        super::core_ops::sync_queue(host, session, None);
         return;
     }
     if !host.can_write() {
@@ -402,18 +422,22 @@ fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operat
         host.spawn_queue_job(QueueJob::DeferFailed { session: session.to_owned(), attempt, now });
         return;
     }
+    let Some(read) = super::core_ops::begin_background_read(host, session) else {
+        let now = host.clock();
+        host.spawn_queue_job(QueueJob::DeferFailed { session: session.to_owned(), attempt, now });
+        return;
+    };
     if let Operation::Edit(e) = &operation
         && e.delivery == Delivery::Steer
+        && let Some(rev) = optimistic_steer_edit(host, session, e, false)
     {
-        let rev = optimistic_steer_edit(host, session, e, false);
-        if let (Some(rev), Some(q)) = (rev, host.queue_ops_mut().get_mut(session)) {
-            q.note_admitted_pose(
-                attempt,
-                AdmittedPose::InsertedSteerEdit { moved_id: e.moved_id.clone(), mutation_rev: rev },
-            );
-        }
+        super::core_ops::note_admitted_pose(
+            host,
+            session,
+            attempt,
+            AdmittedPose::InsertedSteerEdit { moved_id: e.moved_id.clone(), mutation_rev: rev },
+        );
     }
-    let read = host.inboxes_mut().entry(session.to_owned()).or_default().begin_background_read();
     let run = Arc::new(Mutex::new(Run::default()));
     let abort = run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).abort.clone();
     host.queue_runs_mut().insert(session.to_owned(), attempt, run.clone());
@@ -475,20 +499,12 @@ pub(super) fn apply_rollback(host: &mut dyn QueueHost, session: &str, pose: Admi
 fn queue_progress(host: &mut dyn QueueHost, session: &str, attempt: Attempt, progress: Progress) {
     if !host.queue_runs().has(session, attempt) { return; }
     match progress {
-        Progress::Moved(moved) => super::step_queue(host, session, Event::Moved { attempt, moved }),
+        Progress::Moved(moved) => super::core_ops::step_queue(host, session, Event::Moved { attempt, moved }),
         Progress::Admitted => {
-            let steered_id = host
-                .queue_ops()
-                .get(session)
-                .and_then(|q| q.running())
-                .and_then(|(a, o)| match o {
-                    Operation::Edit(e) if a == attempt && e.delivery == Delivery::Steer => Some(e.moved_id.clone()),
-                    _ => None,
-                });
-            if let Some(id) = steered_id {
+            if let Some(id) = super::core_ops::running_steered_edit_id(host, session, attempt) {
                 host.on_steered(session, &id);
             }
-            super::step_queue(host, session, Event::Admitted { attempt });
+            super::core_ops::step_queue(host, session, Event::Admitted { attempt });
         }
         Progress::Committed | Progress::Hidden(_) => {}
     }
@@ -552,11 +568,12 @@ fn remap_fixture_queued_edit(inbox: &mut opencode_kit::model::Inbox, e: &EditOp)
             }
         });
         if old == next {
+            if *old == e.original {
+                opencode_kit::model::set_user_comments(next, e.prompt.quotes.clone());
+            }
             continue;
         }
-        let had_payload = opencode_kit::model::inbox_payload(old).is_some();
         let comments = opencode_kit::model::user_comments(old).to_vec();
-        let secrets = opencode_kit::model::user_secrets(old).to_vec();
         if *old == e.original {
             let _ = opencode_kit::model::parse_inbox_item(&serde_json::json!({
                 "id": next,
@@ -565,8 +582,8 @@ fn remap_fixture_queued_edit(inbox: &mut opencode_kit::model::Inbox, e: &EditOp)
                 "payload": e.admission,
             }));
             opencode_kit::mention::set_user_path_attachments(next, e.prompt.paths.clone());
-            if !had_payload && !comments.is_empty() {
-                opencode_kit::model::set_user_comments(next, comments);
+            if !e.prompt.quotes.is_empty() && opencode_kit::model::user_comments(next).is_empty() {
+                opencode_kit::model::set_user_comments(next, e.prompt.quotes.clone());
             }
         } else {
             let files = opencode_kit::model::user_files(old).to_vec();
@@ -589,14 +606,10 @@ fn remap_fixture_queued_edit(inbox: &mut opencode_kit::model::Inbox, e: &EditOp)
                 opencode_kit::model::set_user_comments(next, comments);
             }
         }
-        if !secrets.is_empty() && opencode_kit::model::user_secrets(next).is_empty() {
-            opencode_kit::model::set_user_secrets(next, secrets);
-        }
         opencode_kit::model::forget_inbox_payload(old);
         opencode_kit::model::set_user_files(old, Vec::new());
         opencode_kit::mention::set_user_path_attachments(old, Vec::new());
         opencode_kit::model::set_user_comments(old, Vec::new());
-        opencode_kit::model::set_user_secrets(old, Vec::new());
     }
 }
 
@@ -604,10 +617,7 @@ fn optimistic_steer_edit(host: &mut dyn QueueHost, session: &str, e: &EditOp, re
     let id = &e.moved_id;
     opencode_kit::model::set_user_files(id, e.prompt.files.clone());
     opencode_kit::mention::set_user_path_attachments(id, e.prompt.paths.clone());
-    let comments = opencode_kit::model::user_comments(&e.original).to_vec();
-    if !comments.is_empty() {
-        opencode_kit::model::set_user_comments(id, comments);
-    }
+    opencode_kit::model::set_user_comments(id, e.prompt.quotes.clone());
     let rev = {
         let inbox = host.inboxes_mut().entry(session.to_owned()).or_default();
         if remove_original {

@@ -192,18 +192,18 @@ pub(super) fn open(s: &mut App, id: &str, stop: bool, tx: &mut Tx) {
     tx.instant();
 }
 
-fn control(srv: &Server, worker: &TeamWorkerView, action: Action, model: Option<&str>) -> Result<Option<TeamView>, String> {
+async fn control(srv: &Server, worker: &TeamWorkerView, action: Action, model: Option<&str>) -> Result<Option<TeamView>, String> {
     let mut input = json!({ "workerId": worker.id, "action": action.method(), "token": worker.queue.token });
     if action == Action::Resume
         && let Some(key) = model
     {
-        let items = srv.inbox_items(&worker.session_id).map_err(|_| "无法核对待投递消息，请稍后再试".to_owned())?;
+        let items = srv.inbox_items(&worker.session_id).await.map_err(|_| "无法核对待投递消息，请稍后再试".to_owned())?;
         if !items.is_empty() {
             return Err("此会话仍有待投递消息，请处理后再切换模型".to_owned());
         }
         input["modelKey"] = key.into();
     }
-    srv.write("POST", "/api/rpc/rune.weilai-team/controlWorker", Some(json!({ "input": input })))
+    srv.write("POST", "/api/rpc/rune.weilai-team/controlWorker", Some(json!({ "input": input }))).await
         .map_err(|_| "无法确认队列操作结果，请刷新并检查协作插件版本".to_owned())
         .and_then(|reply| parse_mutation_reply(&reply))
 }
@@ -211,21 +211,21 @@ fn control(srv: &Server, worker: &TeamWorkerView, action: Action, model: Option<
 // SessionDomain in packages/plugin/src/promise/session.ts lacks inbox APIs.
 // The client can withdraw *only* the same accepted prompt. A missing message
 // alone is never a cancellation receipt, nor permission to replay a claim.
-fn evidence(srv: &Server, worker: &TeamWorkerView) -> Result<Receipt, String> {
+async fn evidence(srv: &Server, worker: &TeamWorkerView) -> Result<Receipt, String> {
     let sid = &worker.session_id;
     let id = &worker.queue.task;
     let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     if !sid.starts_with("ses_") || !id.starts_with("msg_") || !safe(sid) || !safe(id) {
         return Err("会话或任务编号不完整".to_owned());
     }
-    receipt::read(&|path| srv.get(path), sid, id).map_err(|_| "无法核对本轮消息，已保留队列".to_owned())
+    receipt::read(srv, sid, id).await.map_err(|_| "无法核对本轮消息，已保留队列".to_owned())
 }
 
-fn run(srv: &Server, worker: &TeamWorkerView, action: Action, model: Option<&str>) -> Result<Option<TeamView>, String> {
-    if action == Action::Reviewed && !worker.queue.task.is_empty() && matches!(evidence(srv, worker)?, Receipt::Admitted(_)) {
+async fn run(srv: &Server, worker: &TeamWorkerView, action: Action, model: Option<&str>) -> Result<Option<TeamView>, String> {
+    if action == Action::Reviewed && !worker.queue.task.is_empty() && matches!(evidence(srv, worker).await?, Receipt::Admitted(_)) {
         return Err("当前任务仍在收件箱，请先中断并撤回".to_owned());
     }
-    let team = control(srv, worker, action, model)?;
+    let team = control(srv, worker, action, model).await?;
     if !matches!(action, Action::Stop | Action::Recheck) {
         return Ok(team);
     }
@@ -233,12 +233,12 @@ fn run(srv: &Server, worker: &TeamWorkerView, action: Action, model: Option<&str
     if current.queue.task.is_empty() || current.queue.task != worker.queue.task {
         return Ok(team);
     }
-    match evidence(srv, current)? {
+    match evidence(srv, current).await? {
         Receipt::Admitted(_) if action == Action::Stop => {
-            srv.cancel_inbox(&current.session_id, &current.queue.task).map_err(|_| "撤回结果待核对，请刷新队列".to_owned())?;
-            if matches!(evidence(srv, current)?, Receipt::Missing) {
+            srv.cancel_inbox(&current.session_id, &current.queue.task).await.map_err(|_| "撤回结果待核对，请刷新队列".to_owned())?;
+            if matches!(evidence(srv, current).await?, Receipt::Missing) {
                 // The inbox.cancelled event may have settled first. Refresh on a version conflict.
-                return control(srv, current, Action::Cancelled, None);
+                return control(srv, current, Action::Cancelled, None).await;
             }
             Err("任务投递状态已改变，请核对本轮结果".to_owned())
         }
@@ -255,8 +255,8 @@ fn execute(s: &mut App, target: Selection, action: Action) {
         crate::status_toast::say(s, "服务已切换", "未操作原队列");
         return;
     }
-    s.job(move |srv| {
-        let result = run(srv, &worker, action, model.as_deref());
+    s.job_async(move |srv| async move {
+        let result = run(&srv, &worker, action, model.as_deref()).await;
         Box::new(move |s: &mut App, tx: &mut Tx| {
             if s.team_server().as_deref() != Some(&server) {
                 return;

@@ -154,7 +154,7 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let tab = req.tab;
     let prev = Tracked::version(&app.workspace_panes.browser);
     let response = app.workspace_panes.browser.host.take_cdp_response(id);
-    super::super::poll_fast::absorb_cdp_only_bump(app, prev, Tracked::version(&app.workspace_panes.browser));
+    super::super::poll_fast::absorb_non_semantic_bump(app, prev, Tracked::version(&app.workspace_panes.browser));
     let Some(response) = response else { return false };
     let Some(Value::String(data)) = response.ok().and_then(|mut v| v.get_mut("data").map(Value::take)) else {
         fail(app, "浏览器未返回画面，请等待页面加载完成后重试");

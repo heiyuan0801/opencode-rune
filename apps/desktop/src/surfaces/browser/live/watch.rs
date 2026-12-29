@@ -257,7 +257,7 @@ pub(super) fn may_reload(app: &App, session: &Session, tx: &Tx) -> bool {
         || !session.job.idle()
         || !super::dialog::idle(app)
         || app.active_session_id() != Some(session.sid.as_str())
-        || app.is_browser_hard_hidden()
+        || super::super::poll::is_browser_hard_hidden(app)
     {
         return false;
     }

@@ -11,10 +11,12 @@ use wasm_bindgen::{JsCast, closure::Closure, prelude::wasm_bindgen};
 
 use crate::{browser_history, icons};
 
-#[wasm_bindgen(inline_js = "export function initialPointer() {\n  const hoverNone = matchMedia('(hover: none)').matches;\n  const coarse = matchMedia('(pointer: coarse)').matches;\n  return (hoverNone ? 1 : 0) | (hoverNone && coarse ? 2 : 0);\n}\nexport function initialCpuCanvasOnly() {\n  return !(globalThis.navigator && 'gpu' in globalThis.navigator) || globalThis.RUNE_CPU_FIRST === 'only';\n}\nexport function watchPermanentCpuCanvas(onChange) {\n  const permanentMarks = new Set(['web.gpu.failed', 'web.handover.failed']);\n  let settled = false;\n  let obs = null;\n  const finishPermanent = () => {\n    if (settled) return;\n    settled = true;\n    obs?.disconnect();\n    window.removeEventListener('runegpufallback', onFallback);\n    onChange(true);\n  };\n  const onFallback = () => finishPermanent();\n  window.addEventListener('runegpufallback', onFallback);\n  if (typeof PerformanceObserver !== 'undefined') {\n    obs = new PerformanceObserver(list => {\n      for (const entry of list.getEntries()) {\n        if (settled) return;\n        if (permanentMarks.has(entry.name)) {\n          finishPermanent();\n          return;\n        }\n        if (entry.name === 'web.gpu.lost') {\n          onChange(true);\n        } else if (entry.name === 'web.gpu.restored') {\n          onChange(false);\n        }\n      }\n    });\n    try { obs.observe({ type: 'mark', buffered: true }); } catch {}\n  }\n}\nexport function watchKeyboardDismiss(onDismiss) {\n  let touchDown = 0;\n  window.addEventListener('touchstart', () => { touchDown++; }, { passive: true, capture: true });\n  const end = () => { touchDown = Math.max(0, touchDown - 1); };\n  window.addEventListener('touchend', end, { passive: true, capture: true });\n  window.addEventListener('touchcancel', end, { passive: true, capture: true });\n  window.addEventListener('focusout', ev => {\n    const tag = ev.target?.tagName;\n    if (tag !== 'TEXTAREA' && tag !== 'INPUT') return;\n    queueMicrotask(() => {\n      if (touchDown > 0) return;\n      const a = document.activeElement?.tagName;\n      if (a === 'TEXTAREA' || a === 'INPUT') return;\n      onDismiss();\n    });\n  });\n}\nexport function watchDevicePixelRatio(onChange) {\n  const read = () => {\n    const dpr = window.devicePixelRatio;\n    return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 0;\n  };\n  let last = read();\n  let media = null;\n  let rafId = 0;\n  const watch = () => {\n    media?.removeEventListener('change', onMediaChange);\n    media = null;\n    if (last <= 0 || typeof matchMedia !== 'function') return;\n    let m = matchMedia(`(resolution: ${last}dppx)`);\n    if (!m.matches) {\n      const wk = matchMedia(`(-webkit-device-pixel-ratio: ${last})`);\n      if (wk.matches) m = wk;\n    }\n    media = m;\n    media.addEventListener('change', onMediaChange, { once: true });\n  };\n  const check = (rewatchIfUnchanged) => {\n    const next = read();\n    if (next === last) {\n      if (rewatchIfUnchanged) watch();\n      return;\n    }\n    last = next;\n    watch();\n    if (next > 0) onChange(next);\n  };\n  const onMediaChange = () => check(true);\n  const onResize = () => {\n    if (rafId) return;\n    rafId = requestAnimationFrame(() => {\n      rafId = 0;\n      check(false);\n    });\n  };\n  watch();\n  window.addEventListener('resize', onResize, { passive: true });\n}\n")]
+#[wasm_bindgen(inline_js = "export function initialPointer() {\n  const hoverNone = matchMedia('(hover: none)').matches;\n  const coarse = matchMedia('(pointer: coarse)').matches;\n  const anyFine = matchMedia('(any-pointer: fine)').matches;\n  return (hoverNone ? 1 : 0) | (hoverNone && coarse && !anyFine ? 2 : 0) | (anyFine ? 4 : 0);\n}\nexport function watchAnyPointerFine(onChange) {\n  if (typeof matchMedia !== 'function') return;\n  const m = matchMedia('(any-pointer: fine)');\n  m.addEventListener('change', () => onChange(m.matches));\n}\nexport function initialCpuCanvasOnly() {\n  return !(globalThis.navigator && 'gpu' in globalThis.navigator) || globalThis.RUNE_CPU_FIRST === 'only';\n}\nexport function watchPermanentCpuCanvas(onChange) {\n  const permanentMarks = new Set(['web.gpu.failed', 'web.handover.failed']);\n  let settled = false;\n  let obs = null;\n  const finishPermanent = () => {\n    if (settled) return;\n    settled = true;\n    obs?.disconnect();\n    window.removeEventListener('runegpufallback', onFallback);\n    onChange(true);\n  };\n  const onFallback = () => finishPermanent();\n  window.addEventListener('runegpufallback', onFallback);\n  if (typeof PerformanceObserver !== 'undefined') {\n    obs = new PerformanceObserver(list => {\n      for (const entry of list.getEntries()) {\n        if (settled) return;\n        if (permanentMarks.has(entry.name)) {\n          finishPermanent();\n          return;\n        }\n        if (entry.name === 'web.gpu.lost') {\n          onChange(true);\n        } else if (entry.name === 'web.gpu.restored') {\n          onChange(false);\n        }\n      }\n    });\n    try { obs.observe({ type: 'mark', buffered: true }); } catch {}\n  }\n}\nexport function watchKeyboardDismiss(onDismiss) {\n  let touchDown = 0;\n  window.addEventListener('touchstart', () => { touchDown++; }, { passive: true, capture: true });\n  const end = () => { touchDown = Math.max(0, touchDown - 1); };\n  window.addEventListener('touchend', end, { passive: true, capture: true });\n  window.addEventListener('touchcancel', end, { passive: true, capture: true });\n  window.addEventListener('focusout', ev => {\n    const tag = ev.target?.tagName;\n    if (tag !== 'TEXTAREA' && tag !== 'INPUT') return;\n    queueMicrotask(() => {\n      if (touchDown > 0) return;\n      const a = document.activeElement?.tagName;\n      if (a === 'TEXTAREA' || a === 'INPUT') return;\n      onDismiss();\n    });\n  });\n}\nexport function watchDevicePixelRatio(onChange) {\n  const read = () => {\n    const dpr = window.devicePixelRatio;\n    return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 0;\n  };\n  let last = read();\n  let media = null;\n  let rafId = 0;\n  const watch = () => {\n    media?.removeEventListener('change', onMediaChange);\n    media = null;\n    if (last <= 0 || typeof matchMedia !== 'function') return;\n    let m = matchMedia(`(resolution: ${last}dppx)`);\n    if (!m.matches) {\n      const wk = matchMedia(`(-webkit-device-pixel-ratio: ${last})`);\n      if (wk.matches) m = wk;\n    }\n    media = m;\n    media.addEventListener('change', onMediaChange, { once: true });\n  };\n  const check = (rewatchIfUnchanged) => {\n    const next = read();\n    if (next === last) {\n      if (rewatchIfUnchanged) watch();\n      return;\n    }\n    last = next;\n    watch();\n    if (next > 0) onChange(next);\n  };\n  const onMediaChange = () => check(true);\n  const onResize = () => {\n    if (rafId) return;\n    rafId = requestAnimationFrame(() => {\n      rafId = 0;\n      check(false);\n    });\n  };\n  watch();\n  window.addEventListener('resize', onResize, { passive: true });\n}\n")]
 extern "C" {
     #[wasm_bindgen(js_name = initialPointer)]
     fn initial_pointer() -> u32;
+    #[wasm_bindgen(js_name = watchAnyPointerFine)]
+    fn watch_any_pointer_fine(on_change: &js_sys::Function);
     #[wasm_bindgen(js_name = initialCpuCanvasOnly)]
     fn initial_cpu_canvas_only() -> bool;
     #[wasm_bindgen(js_name = watchPermanentCpuCanvas)]
@@ -120,14 +122,13 @@ pub fn playground_mode() -> bool {
     true
 }
 
-/// The page calls this once the module is in, with the server's password if it has one. A JSPI
-/// export, so the app's background work runs on fibers that wait on the network without holding
-/// the page (`rune::task`). The password lives only in the kit's memory, which sends it as the
-/// `Authorization` header: nothing stores or logs it.
-#[wasm_bindgen(jspi)]
-pub fn start(password: Option<String>) {
-    rune::task::start_runners();
+/// The page calls this once the module is in, with the resolved page server base URL (same-origin
+/// mount base or explicit `?server=`) and optional token/password. Background work runs as browser
+/// microtask futures via `opencode_kit::async_task` without blocking the page.
+#[wasm_bindgen]
+pub fn start(server: Option<String>, password: Option<String>) {
     let pointer = initial_pointer();
+    opencode_ui::style::set_any_pointer_fine(pointer & 4 != 0);
     opencode_ui::style::set_pointer(pointer & 1 != 0, pointer & 2 != 0);
     let cpu_only = initial_cpu_canvas_only();
     opencode_ui::style::set_permanent_cpu_canvas(cpu_only);
@@ -135,11 +136,19 @@ pub fn start(password: Option<String>) {
     rune::spell::set_web_dictionaries(&["en-US"]);
     CACHED_DPR.set(device_scale());
     // The page's arguments first: the storage and the app's spec read them.
-    let (args, open_settings) = page_args();
+    #[cfg_attr(feature = "playground", allow(unused_mut))]
+    let (mut args, open_settings) = page_args();
+    #[cfg(not(feature = "playground"))]
+    let resolved_server = server.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    #[cfg(not(feature = "playground"))]
+    if let Some(srv) = &resolved_server {
+        args.push("--server".into());
+        args.push(srv.clone());
+    }
     rune::tooling::set_extra_args(args.clone());
     #[cfg(feature = "playground")]
     {
-        let _ = password;
+        let _ = (server, password);
         preview::init(preview::parse_target());
         web_api::init_features();
         let cpu_only = cpu_only || web_api::launch_cpu_only();
@@ -169,6 +178,7 @@ pub fn start(password: Option<String>) {
         browser_history::listen(handle.clone());
         sync_device_scale(handle.clone());
         sync_keyboard_dismiss(handle.clone());
+        sync_any_pointer_fine(handle.clone());
         if !cpu_only {
             sync_permanent_cpu_canvas(handle.clone());
         }
@@ -201,9 +211,8 @@ pub fn start(password: Option<String>) {
     }
     #[cfg(not(feature = "playground"))]
     {
-        if let Some(password) = password.filter(|p| !p.is_empty()) {
-            let server = web_api::arg("--server").unwrap_or_else(|| opencode_kit::client::DEFAULT_SERVER.to_owned());
-            opencode_kit::local_service::remember_page_password(&server, &password);
+        if let (Some(srv), Some(password)) = (&resolved_server, password.filter(|p| !p.is_empty())) {
+            opencode_kit::local_service::remember_page_password(srv, &password);
         }
         // The app's state: the browser's storage, as the database is natively.
         web_api::init_features();
@@ -232,6 +241,7 @@ pub fn start(password: Option<String>) {
         browser_history::listen(handle.clone());
         sync_device_scale(handle.clone());
         sync_keyboard_dismiss(handle.clone());
+        sync_any_pointer_fine(handle.clone());
         if !cpu_only {
             sync_permanent_cpu_canvas(handle.clone());
         }
@@ -349,6 +359,22 @@ fn sync_keyboard_dismiss(handle: rune::AppHandle<App>) {
     on_dismiss.forget();
 }
 
+/// Tracks `(any-pointer: fine)` so hybrid touch laptops/2-in-1s with a mouse or trackpad are not
+/// treated as touch-only devices (keeping plain Enter as prompt submit).
+fn sync_any_pointer_fine(handle: rune::AppHandle<App>) {
+    let on_change = Closure::<dyn FnMut(bool)>::new(move |fine: bool| {
+        handle.update_if(move |_, _| {
+            if opencode_ui::style::any_pointer_fine() == fine {
+                return false;
+            }
+            opencode_ui::style::set_any_pointer_fine(fine);
+            true
+        });
+    });
+    watch_any_pointer_fine(on_change.as_ref().unchecked_ref());
+    on_change.forget();
+}
+
 /// Tracks WebGPU fallback and transient device-loss recovery: `web.gpu.lost` temporarily switches
 /// `backdrop_blur` surfaces to flat tint, `web.gpu.restored` re-enables GPU blur, and permanent
 /// failures (`web.gpu.failed`, `web.handover.failed`, `runegpufallback`) lock flat tint on.
@@ -407,8 +433,10 @@ fn page_args() -> (Vec<String>, bool) {
         let pair = js_sys::Array::from(&entry);
         let (Some(key), value) = (pair.get(0).as_string(), pair.get(1).as_string().unwrap_or_default()) else { continue };
         match key.as_str() {
-            "server" | "session" | "directory" if cfg!(feature = "playground") => {}
-            "server" | "session" | "directory" | "language" | "tab-layout" | "preset" | "ui-font" | "code-font" | "font-smoothing" => {
+            // `?server=` is validated exclusively by `boot.js` and passed via `start(server, password)`.
+            "server" => {}
+            "session" | "directory" if cfg!(feature = "playground") => {}
+            "session" | "directory" | "language" | "tab-layout" | "preset" | "ui-font" | "code-font" | "font-smoothing" => {
                 if !value.is_empty() {
                     out.push(["--", key.as_str()].concat());
                     out.push(value);

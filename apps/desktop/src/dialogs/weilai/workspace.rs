@@ -251,21 +251,21 @@ fn step(state: &mut State, event: Event) -> Vec<Effect> {
 
 // RPC registration trails the first activation of a new location. Only replay
 // reads during that short window. A timed out change may have committed.
-pub(super) fn read_rpc(srv: &Server, path: &str, body: Value) -> Result<Value, WireError> {
+pub(super) async fn read_rpc(srv: &Server, path: &str, body: Value) -> Result<Value, WireError> {
     for wait in [80, 160, 320, 640] {
-        match srv.write("POST", path, Some(body.clone())) {
-            Err(e) if matches!(e.status(), Some(400 | 503)) => rune::task::sleep(Duration::from_millis(wait)),
+        match srv.write("POST", path, Some(body.clone())).await {
+            Err(e) if matches!(e.status(), Some(400 | 503)) => opencode_kit::async_task::sleep_async(Duration::from_millis(wait)).await,
             done => return done,
         }
     }
-    srv.write("POST", path, Some(body))
+    srv.write("POST", path, Some(body)).await
 }
 
-fn rpc(srv: &Server, dir: &str, change: bool, input: Value) -> Result<Project, String> {
+async fn rpc(srv: &Server, dir: &str, change: bool, input: Value) -> Result<Project, String> {
     let method = if change { "change" } else { "read" };
     let path = format!("/api/rpc/rune.weilai-workspace/{method}{}", location_query(Some(dir)));
     let body = json!({ "input": input });
-    let response = if change { srv.write("POST", &path, Some(body)) } else { read_rpc(srv, &path, body) };
+    let response = if change { srv.write("POST", &path, Some(body)).await } else { read_rpc(srv, &path, body).await };
     let mut data = response.map_err(|_| {
         if change { "无法确认保存结果，请刷新后核对。输入内容已保留。" }
         else { "无法读取项目设置，请确认已启用「项目助手」插件并重启服务。" }.to_owned()
@@ -295,8 +295,8 @@ fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
             Effect::Send { seq, input, change } => {
                 let Some(target) = s.kernel.slots.untracked(&WORKSPACE).form.as_ref().and_then(|f| f.target.as_ref()) else { continue };
                 let dir = target.directory.clone();
-                s.job(move |srv| {
-                    let result = Box::new(rpc(srv, &dir, change, input));
+                s.job_async(move |srv| async move {
+                    let result = Box::new(rpc(&srv, &dir, change, input).await);
                     Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, Event::Completed(seq, result), tx)) as Apply
                 });
             }

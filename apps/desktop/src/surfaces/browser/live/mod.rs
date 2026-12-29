@@ -95,7 +95,7 @@ fn register_poll(app: &mut App, _: f64, tx: &mut Tx) -> bool {
         return capture::poll(app, tx);
     }
     if watch::may_reload(app, session, tx) {
-        crate::plugin_host::native::browser::reload_tab(app, tab, true);
+        app.reload_browser_tab(tab, true, false);
         return true;
     }
     false
@@ -109,7 +109,7 @@ pub(super) fn register(builder: &mut KernelBuilder<App>) {
 
 fn bound(app: &App, session: &Session) -> bool {
     let browser = Tracked::untracked(&app.workspace_panes.browser);
-    browser.session_tabs.get(&session.sid).is_some_and(|ids| ids.contains(&session.tab))
+    browser.session_tabs.iter().any(|((server, sid), ids)| server == &session.server && sid == &session.sid && ids.contains(&session.tab))
         && browser
             .host
             .tab(session.tab)
@@ -119,7 +119,7 @@ fn bound(app: &App, session: &Session) -> bool {
 fn showing(app: &App, session: &Session) -> bool {
     app.active_session_id() == Some(session.sid.as_str())
         && crate::servers::runtime::active(app) == &session.server
-        && !app.is_browser_hard_hidden()
+        && !super::poll::is_browser_hard_hidden(app)
         && Tracked::untracked(&app.workspace_panes.browser).host.visible_tabs().contains(&session.tab)
         && app.side_tab_visible(&crate::panels::panel_key(super::PLUGIN, &session.tab.to_string()))
 }
@@ -136,16 +136,23 @@ fn active(app: &App, tab: u64) -> bool {
 /// The engine's normal reload can leave an isolated local document unchanged.
 /// Reopen only the verified preview in its existing tab with a fresh grant.
 /// HTTP dev servers keep their browsing context and ordinary reload behavior.
-pub(crate) fn reload(app: &mut App, tab: u64) -> bool {
+pub(super) fn reload(app: &mut App, tab: u64, in_place: bool) -> bool {
     let Some(session) = app.kernel.slots.untracked(&LIVE).as_ref().filter(|s| s.tab == tab) else { return false };
-    let local = matches!(session.source, Source::Html(_)) && active(app, tab);
+    let local = in_place && matches!(session.source, Source::Html(_)) && active(app, tab);
     if matches!(session.watch, watch::Watch::Dirty(_)) && let Some(s) = app.kernel.slots.get_mut(&LIVE) {
         drop(s.watch.step(watch::Event::Reloaded));
     }
     if !local { return false; }
     let Some(page) = app.workspace_panes.browser.host.tab(tab) else { return false };
-    let Some(spec @ PreviewSpec::Local { .. }) = page.preview_spec.clone() else { return false };
-    let url = page.url.clone();
+    let Some(spec @ PreviewSpec::Local { root, document }) = &page.preview_spec else { return false };
+    if page.residency().is_hibernated()
+        || browser_policy::local_file_path(&page.url)
+            .and_then(|path| browser_policy::preview::relative_to_root(&path, root))
+            .as_deref() != Some(document.trim_start_matches('/'))
+    {
+        return false;
+    }
+    let (url, spec) = (page.url.clone(), spec.clone());
     let owner = app.active_session_id().map(str::to_owned);
     app.reopen_resolved_preview_tab(tab, owner.as_deref(), &url, spec);
     true
@@ -165,7 +172,7 @@ pub(super) fn close(app: &mut App, tab: u64) {
 
 fn bind(app: &mut App, tab: u64) -> Result<(), &'static str> {
     let sid = app.active_session_id().ok_or("请在已有会话中打开预览")?.to_owned();
-    if app.browser_tab_session(tab) != Some(sid.as_str()) {
+    if app.browser_tab_owner(tab) != Some((crate::servers::runtime::active(app), sid.as_str())) {
         return Err("请在打开此页面的会话里启用预览");
     }
     let root = app.browser_file_roots(Some(&sid)).into_iter().next().ok_or("请先打开本地项目文件夹")?;

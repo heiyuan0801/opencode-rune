@@ -109,7 +109,7 @@ fn story_view(s: &App, p: &Pal) -> El {
         .clip_soft(0.0)
         .child(view::sidebar(s, p))
         .child(
-            col()
+            view::draft_handoff(s, col()
                 .key("story-panel")
                 .grow(1.0)
                 .shrink()
@@ -119,7 +119,7 @@ fn story_view(s: &App, p: &Pal) -> El {
                 .radius(10.0)
                 .fill(p.bg_base)
                 .box_shadow(Pal::ring_out(p.ring))
-                .clip_soft(0.0)
+                .clip_soft(0.0))
                 .child(page),
         )
 }

@@ -26,9 +26,9 @@ fn run_effect(app: &App, server: String, effect: PluginsEffect) {
     match effect {
         PluginsEffect::None => {}
         PluginsEffect::FetchList { directory } => {
-            app.job(move |srv| {
+            app.job_async(move |srv| async move {
                 let res = srv
-                    .write("POST", "/api/rpc/rune.weilai-plugins/listPlugins", Some(json!({ "input": { "directory": directory } })))
+                    .write("POST", "/api/rpc/rune.weilai-plugins/listPlugins", Some(json!({ "input": { "directory": directory } }))).await
                     .map_err(|e| e.to_string())
                     .and_then(|v| parse_list_reply(&v).ok_or_else(|| "无法解析插件列表".to_owned()));
                 Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -47,13 +47,13 @@ fn run_effect(app: &App, server: String, effect: PluginsEffect) {
             });
         }
         PluginsEffect::RunToggle { id, enabled, directory } => {
-            app.job(move |srv| {
+            app.job_async(move |srv| async move {
                 let res = srv
                     .write(
                         "POST",
                         "/api/rpc/rune.weilai-plugins/togglePlugin",
                         Some(json!({ "input": { "id": id, "enabled": enabled, "directory": directory } })),
-                    )
+                    ).await
                     .map_err(|e| e.to_string())
                     .and_then(|v| parse_mutation_reply(&v));
                 Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -68,7 +68,7 @@ fn run_effect(app: &App, server: String, effect: PluginsEffect) {
         }
         PluginsEffect::RunInstall { req } => {
             let name_toast = req.name.clone();
-            app.job(move |srv| {
+            app.job_async(move |srv| async move {
                 let body = json!({
                     "input": {
                         "name": req.name,
@@ -80,7 +80,7 @@ fn run_effect(app: &App, server: String, effect: PluginsEffect) {
                     }
                 });
                 let res = srv
-                    .write("POST", "/api/rpc/rune.weilai-plugins/installPlugin", Some(body))
+                    .write("POST", "/api/rpc/rune.weilai-plugins/installPlugin", Some(body)).await
                     .map_err(|e| e.to_string())
                     .and_then(|v| parse_mutation_reply(&v));
                 Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -94,13 +94,13 @@ fn run_effect(app: &App, server: String, effect: PluginsEffect) {
             });
         }
         PluginsEffect::RunDelete { id, directory } => {
-            app.job(move |srv| {
+            app.job_async(move |srv| async move {
                 let res = srv
                     .write(
                         "POST",
                         "/api/rpc/rune.weilai-plugins/deletePlugin",
                         Some(json!({ "input": { "id": id, "directory": directory } })),
-                    )
+                    ).await
                     .map_err(|e| e.to_string())
                     .and_then(|v| parse_mutation_reply(&v));
                 Box::new(move |s: &mut App, tx: &mut Tx| {

@@ -318,9 +318,9 @@ impl App {
         let Some(lead_sid) = self.active_session_id().map(str::to_owned) else { return };
         let Some(server) = self.team_server() else { return };
         tx.instant();
-        self.job(move |srv| {
+        self.job_async(move |srv| async move {
             let res = srv
-                .write("POST", "/api/rpc/rune.weilai-team/startTeam", Some(json!({ "input": { "leadSessionId": lead_sid } })))
+                .write("POST", "/api/rpc/rune.weilai-team/startTeam", Some(json!({ "input": { "leadSessionId": lead_sid } }))).await
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
             Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -411,7 +411,7 @@ impl App {
         tx.instant();
         let (lead_sid, label, role, model_key, variant, initial_task, use_worktree) = payload;
         let label_toast = label.clone();
-        self.job(move |srv| {
+        self.job_async(move |srv| async move {
             let body = json!({
                 "input": {
                     "leadSessionId": lead_sid,
@@ -424,7 +424,7 @@ impl App {
                 }
             });
             let res = srv
-                .write("POST", "/api/rpc/rune.weilai-team/createWorker", Some(body))
+                .write("POST", "/api/rpc/rune.weilai-team/createWorker", Some(body)).await
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
             Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -456,13 +456,13 @@ impl App {
     pub(crate) fn send_to_worker(&mut self, worker_id: String, message: String, delivery: &'static str, tx: &mut Tx) {
         let Some(server) = self.team_server() else { return };
         tx.instant();
-        self.job(move |srv| {
+        self.job_async(move |srv| async move {
             let res = srv
                 .write(
                     "POST",
                     "/api/rpc/rune.weilai-team/sendToWorker",
                     Some(json!({ "input": { "workerId": worker_id, "message": message, "delivery": delivery } })),
-                )
+                ).await
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
             Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -488,9 +488,9 @@ impl App {
     pub(crate) fn archive_worker(&mut self, worker_id: String, fallback_lead_sid: Option<String>, tx: &mut Tx) {
         let Some(server) = self.team_server() else { return };
         tx.instant();
-        self.job(move |srv| {
+        self.job_async(move |srv| async move {
             let res = srv
-                .write("POST", "/api/rpc/rune.weilai-team/archiveWorker", Some(json!({ "input": { "workerId": worker_id } })))
+                .write("POST", "/api/rpc/rune.weilai-team/archiveWorker", Some(json!({ "input": { "workerId": worker_id } }))).await
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
             Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -521,9 +521,9 @@ impl App {
         let Some(server) = self.team_server() else { return };
         let id_for_remove = team_id.clone();
         tx.instant();
-        self.job(move |srv| {
+        self.job_async(move |srv| async move {
             let res = srv
-                .write("POST", "/api/rpc/rune.weilai-team/endTeam", Some(json!({ "input": { "teamId": team_id } })))
+                .write("POST", "/api/rpc/rune.weilai-team/endTeam", Some(json!({ "input": { "teamId": team_id } }))).await
                 .map_err(|e| e.to_string())
                 .and_then(|v| parse_mutation_reply(&v));
             Box::new(move |s: &mut App, tx: &mut Tx| {

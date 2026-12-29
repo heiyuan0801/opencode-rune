@@ -115,7 +115,7 @@ fn collect_metrics(s: &App, session_id: &str, live: bool) -> Option<StripMetrics
     let visible = if live {
         let start = messages.iter().rposition(|m| match m {
             Message::User { .. } | Message::Note { .. } | Message::Compaction(_) => true,
-            Message::Notice(n) => matches!(n.kind, NoticeKind::Idle | NoticeKind::Restart),
+            Message::Notice(n) => matches!(n.kind, NoticeKind::Idle(_) | NoticeKind::Restart),
             Message::Assistant(_) => false,
         }).map_or(0, |i| i + 1);
         &messages[start..]

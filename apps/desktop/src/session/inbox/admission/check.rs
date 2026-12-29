@@ -8,8 +8,8 @@ use opencode_kit::integration::location_query;
 use opencode_kit::model::{InboxRead, ModelRef, Transcript};
 use opencode_kit::prompt::Admission;
 use serde_json::json;
-use session_view::pickers::same_model;
-use sha2::{Digest, Sha256};
+use opencode_pickers::same_model;
+use rune_sha::{Sha256, hex_lower};
 
 pub(super) const UNAVAILABLE: &str = "当前模型不可用，请手动切换模型后重试";
 pub(super) const UNKNOWN: &str = "尚未确认模型或服务权限，请连接服务后重试";
@@ -38,12 +38,12 @@ pub(super) enum Outcome {
     Eligible(Box<Admission>),
 }
 
-fn verify_model(server: &Server, directory: &str, model: &ModelRef) -> Result<String, &'static str> {
+async fn verify_model(server: &Server, directory: &str, model: &ModelRef) -> Result<String, &'static str> {
     if model.provider.is_empty() || model.id.is_empty() {
         return Err(UNAVAILABLE);
     }
     let query = location_query((!directory.is_empty()).then_some(directory));
-    let catalog = server.get(&format!("/api/model{query}")).map_err(|_| UNKNOWN)?;
+    let catalog = server.get(&format!("/api/model{query}")).await.map_err(|_| UNKNOWN)?;
     let listed = catalog["data"].as_array().ok_or(UNKNOWN)?;
     let entry = listed.iter().find(|m| m["providerID"] == model.provider && m["id"] == model.id).ok_or(UNAVAILABLE)?;
     if entry["enabled"] == false || entry["name"].as_str().is_some_and(|s| s.ends_with("（目录已过期）")) {
@@ -52,7 +52,7 @@ fn verify_model(server: &Server, directory: &str, model: &ModelRef) -> Result<St
     let provider = model.provider.as_str();
     if provider.starts_with("custom-openai-") {
         let list = server
-            .write("POST", &format!("/api/rpc/rune.custom-openai/list{query}"), Some(json!({"input": {}})))
+            .write("POST", &format!("/api/rpc/rune.custom-openai/list{query}"), Some(json!({"input": {}}))).await
             .map_err(|_| UNKNOWN)?;
         let item =
             list["output"]["providers"].as_array().ok_or(UNKNOWN)?.iter().find(|p| p["id"] == provider).ok_or(UNAVAILABLE)?;
@@ -80,7 +80,7 @@ fn verify_model(server: &Server, directory: &str, model: &ModelRef) -> Result<St
             // Same tuple as providerModels in weilai-chat.ts. Hand-edited URLs can
             // retain their revision. Never journal the URL or trust revision-only rows.
             let binding = json!([provider, revision, protocol, endpoint]).to_string();
-            return Ok(format!("custom:v2:{:x}", Sha256::digest(binding.as_bytes())));
+            return Ok(format!("custom:v2:{}", hex_lower(&Sha256::digest(binding.as_bytes()))));
         }
         // Older plugins expose no stable authorization identity. Foreground sends can
         // still use them, but their ambiguous deliveries must never be resumed silently.
@@ -88,7 +88,7 @@ fn verify_model(server: &Server, directory: &str, model: &ModelRef) -> Result<St
     }
     if provider == "weilai-chat" || provider.starts_with("weilai-chat-group-") {
         let body = json!({"input": {"provider": provider, "model": model.id}});
-        let access = server.write("POST", &format!("/api/rpc/rune.weilai-chat/modelAccess{query}"), Some(body));
+        let access = server.write("POST", &format!("/api/rpc/rune.weilai-chat/modelAccess{query}"), Some(body)).await;
         let out = match access {
             Ok(reply) => reply,
             Err(err) if err.to_string().contains("modelAccess") && err.status() == Some(400) => return Ok(String::new()),
@@ -103,7 +103,7 @@ fn verify_model(server: &Server, directory: &str, model: &ModelRef) -> Result<St
     Ok(format!("provider:{provider}"))
 }
 
-pub(super) fn review(
+pub(super) async fn review(
     server: &Server,
     req: &Request,
     pending_read: Option<(&str, InboxRead)>,
@@ -120,7 +120,7 @@ pub(super) fn review(
     let receipt_id = pending_read.as_ref().map(|(id, _)| *id);
     if let (Some(session), Some((id, read))) = (existing, pending_read) {
         let since = read.stamp();
-        match receipt::read(&|path| server.read_media_refs(path), session, id) {
+        match receipt::read(server, session, id).await {
             Ok(Receipt::Missing) if !creating => {}
             Ok(Receipt::Missing) => return Err("目标会话已创建，请核对会话后重试"),
             Ok(receipt) => return Ok(Outcome::Accepted(CheckedReceipt { receipt, read, since })),
@@ -130,7 +130,7 @@ pub(super) fn review(
     }
     let mut directory = req.directory.clone();
     if let Some(session) = existing {
-        let info = server.fetch_session(session).map_err(|_| UNKNOWN)?;
+        let info = server.fetch_session(session).await.map_err(|_| UNKNOWN)?;
         if info.id.as_str() != session {
             return Err(CHANGED);
         }
@@ -146,7 +146,7 @@ pub(super) fn review(
             return Err(QUEUE);
         }
         if req.switch && !previous.as_ref().is_some_and(|m| same_model(m, &req.target)) {
-            for item in server.inbox_items(session).map_err(|_| RECEIPT)? {
+            for item in server.inbox_items(session).await.map_err(|_| RECEIPT)? {
                 if item["type"] != "user" || item["delivery"] != "queue" {
                     continue;
                 }
@@ -161,7 +161,7 @@ pub(super) fn review(
     } else {
         pending.clear();
     }
-    let owner = verify_model(server, &directory, &req.target)?;
+    let owner = verify_model(server, &directory, &req.target).await?;
     let unbound_once = owner.is_empty();
     Ok(Outcome::Eligible(Box::new(Admission {
         server: req.server.clone(),

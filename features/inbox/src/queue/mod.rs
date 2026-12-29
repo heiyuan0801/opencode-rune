@@ -14,13 +14,15 @@ use opencode_ui::prompt_history::Entry;
 use rune::machine::Attempt;
 use rune::{TextEdit, Tx};
 
+pub(crate) mod core_ops;
 pub mod delivery;
 pub mod drag;
 pub mod edit;
 pub mod machine;
 pub mod restore;
+#[cfg(target_arch = "wasm32")]
+pub mod rewrite_bridge;
 pub mod run;
-mod timers;
 mod sync;
 pub mod transfer;
 pub mod view;
@@ -29,14 +31,13 @@ pub use delivery::{TimelineEnds, delivered_ends, ends_for};
 pub use edit::{ConfirmedEdit, base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, leave_removed_queue, park_edit, resume_edit, rows};
 pub use restore::{QueueOrigin, Removed, RestoreTask, execute_restore, unwithdraw};
 pub use run::{QueueJob, QueueReply, RewriteTask, Run, Runs, apply_reply, execute_rewrite};
-pub use timers::{poll_timers, poll_timers_parked};
 pub use sync::{apply_inbox, inbox_landed, inbox_listed, prompt_delivered, prompt_delivered_landed, settle_inbox};
 pub(crate) use sync::sync_queue;
 pub use transfer::{Descent, flush as flush_descents};
 pub use view::{RowReveals, alternate_hint, alternate_hint_for_room, launch_row_steer, panel, pending_label, row_key, row_key_id};
 
 use crate::send_failed::{self, SendFailedHost, Sent, State as SendState};
-use machine::{Effect, Event, Operation};
+use machine::{Effect, Event, Operation, Stage};
 
 const QUEUE_TIMERS_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x7175_6575_6574_6d72);
 
@@ -115,6 +116,8 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn is_read_only(&self) -> bool { false }
     /// Window animation clock multiplier (`1.0` normal, `< 1.0` slow motion, `0.0` paused).
     fn time_scale(&self) -> f32 { 1.0 }
+    /// Carry a visible tray row to its timeline face. Only a new turn holds Working.
+    fn launch_delivery(&self, from: &str, target: &str, id: &str, opens_turn: bool, tx: &mut Tx);
     /// Window-scoped cell tracking the deadline currently armed under `QUEUE_TIMERS_WAKE_KEY`.
     fn timers_wake(&self) -> Option<&Cell<Option<f64>>> { None }
     /// Sends a server write; returns `false` when the write could not be queued.
@@ -123,10 +126,10 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn write_quiet(&mut self, write: Write) -> Offered {
         if self.write(write) { Offered::Sent } else { Offered::NoWriter }
     }
+    /// A composer card can reach the visible tray even while reading older messages.
+    fn tray_flights(&self, _session: &str) -> bool { false }
     /// Whether a steered row in `session` flies out of the tray into its bubble.
     fn queue_flights(&self, _session: &str) -> bool { false }
-    /// Optional flight gate holding `Pending` invisible while a steered bubble flies into place.
-    fn pending_launch_gate(&self, _prompt: &str) -> Option<rune::Live<f32>> { None }
     /// Builds the write used to send `prompt` to `session` (`Send`).
     fn send_write(&self, session: &str, prompt: Prompt) -> Write {
         Write::Send { session: session.to_owned(), prompt }
@@ -175,13 +178,13 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn set_parked_draft(&mut self, session: &str, draft: machine::Draft) {
         let _ = (session, draft);
     }
-    /// Merges text and attachments into the saved/parked draft of a non-shown `session`.
-    fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
-        let _ = (session, text, files, paths);
+    /// Merges text, attachments, and quotes into the saved/parked draft of a non-shown `session`.
+    fn merge_parked_draft(&mut self, session: &str, entry: opencode_ui::prompt_history::Entry, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<opencode_kit::model::PromptComment>) {
+        let _ = (session, entry, files, paths, quotes);
     }
     /// A failed edit also carries typed mentions, selected lines and quotes.
     fn merge_parked_edit(&mut self, session: &str, draft: machine::Draft) {
-        self.merge_parked_draft(session, draft.entry.text, draft.files, draft.paths);
+        self.merge_parked_draft(session, draft.entry, draft.files, draft.paths, draft.quotes);
     }
     /// Encodes current composer mentions into wire fields for confirming an edited queued prompt.
     fn edit_wire(&self) -> EditWire;
@@ -237,6 +240,9 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn send_failed(&self) -> Option<&dyn SendFailedHost> { None }
     /// Mutable sibling durable-outbox host interface.
     fn send_failed_mut(&mut self) -> Option<&mut dyn SendFailedHost> { None }
+    /// Type-erased mutable host handle used on WebAssembly to capture split-load origin context.
+    #[cfg(target_arch = "wasm32")]
+    fn host_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { None }
 }
 
 /// The open session's undelivered prompts.
@@ -309,9 +315,17 @@ pub fn admit_with(host: &mut dyn QueueHost, session: &str, mut prompt: Prompt, d
 
 /// Moves an admitted queued prompt ahead of existing queued prompts (`Alt+Enter`, `#63109`).
 pub fn first_queued(host: &mut dyn QueueHost, session: &str, id: &str, after: Vec<String>, force: bool) {
+    #[cfg(target_arch = "wasm32")]
+    rewrite_bridge::first_queued(host, session, id, after, force);
+    #[cfg(not(target_arch = "wasm32"))]
+    first_queued_impl(host, session, id, after, force);
+}
+
+#[inline(never)]
+pub(super) fn first_queued_impl(host: &mut dyn QueueHost, session: &str, id: &str, after: Vec<String>, force: bool) {
     let reverted = host.has_staged_revert(session);
     let now = host.clock();
-    step_queue(host, session, Event::FirstRequested { id: id.to_owned(), after, reverted, force, now });
+    core_ops::step_queue(host, session, Event::FirstRequested { id: id.to_owned(), after, reverted, force, now });
 }
 
 /// Steers the first queued prompt when the normal-mode composer is empty (`Mod+Enter`, `#63111`).
@@ -320,6 +334,8 @@ pub fn steer_first(host: &mut dyn QueueHost, session: &str) {
         return;
     };
     if !host.allow_queue_change(session, &first.id, None) { return; }
+    #[cfg(target_arch = "wasm32")]
+    rewrite_bridge::cancel_for_session(host, session, Some(&first.id));
     let promoted_waiting = host
         .send_failed_mut()
         .is_some_and(|sf| send_failed::steer_waiting_outbox(sf, session, &first.id));
@@ -348,11 +364,15 @@ pub fn steer_queued(host: &mut dyn QueueHost, session: &str, id: &str) {
         host.on_peer_touch();
         return;
     }
+    #[cfg(target_arch = "wasm32")]
+    rewrite_bridge::cancel_for_session(host, session, Some(id));
     queue_op(host, session, Operation::Steer { id: id.to_owned() });
 }
 
 /// Moves a pending steer back to the queue (its menu's Move to queue).
 pub fn queue_pending(host: &mut dyn QueueHost, session: &str, id: &str, tx: &mut Tx) {
+    #[cfg(target_arch = "wasm32")]
+    rewrite_bridge::cancel_for_session(host, session, Some(id));
     queue_op(host, session, Operation::Requeue { id: id.to_owned() });
     if !host.queue_flights(session) {
         tx.instant();
@@ -360,28 +380,75 @@ pub fn queue_pending(host: &mut dyn QueueHost, session: &str, id: &str, tx: &mut
     transfer::flush(host, tx);
 }
 
+/// The row is leaving this window without a flight. Keep the exit on the
+/// exact tray that replaced it, even if the same view is built twice.
+pub fn dismiss_row(host: &dyn QueueHost, session: &str, tx: Option<&mut Tx>) {
+    #[cfg(target_arch = "wasm32")]
+    crate::ui_split_bridge::dismiss_row(host, session, tx);
+    #[cfg(not(target_arch = "wasm32"))]
+    dismiss_row_impl(host, session, tx);
+}
+
+#[inline(never)]
+pub(crate) fn dismiss_row_impl(host: &dyn QueueHost, session: &str, tx: Option<&mut Tx>) {
+    if !host.tray_flights(session) { return; }
+    let Some(inbox) = host.inboxes().get(session) else { return };
+    #[cfg(target_arch = "wasm32")]
+    let current = crate::ui_split_bridge::rows(host, session);
+    #[cfg(not(target_arch = "wasm32"))]
+    let current = rows(host, session);
+    host.queue_reveals().dismiss(session, inbox.revision(), current);
+    if let Some(tx) = tx { tx.animated(); }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn retain_session_rows(reveals: &RowReveals, session: &str, rows: &[view::Row], ops: Option<&machine::Queue>) {
+    reveals.retain_session_rows(session, rows, ops);
+}
+
 /// Removes a queued prompt.
 pub fn withdraw(host: &mut dyn QueueHost, session: &str, id: &str, tx: &mut Tx) {
+    #[cfg(target_arch = "wasm32")]
+    rewrite_bridge::cancel_for_session(host, session, Some(id));
     let queued = host.inboxes().get(session).is_some_and(|i| i.queued().any(|i| i.id == id));
-    let id = id.to_owned();
-    queue_op(host, session, if queued { Operation::Remove { id } } else { Operation::Delete { id } });
+    if queued {
+        queue_op(host, session, Operation::Remove { id: id.to_owned() });
+        if host.queue_ops().get(session).is_some_and(|q| q.removing(id)) {
+            dismiss_row(host, session, Some(tx));
+        }
+    } else {
+        queue_op(host, session, Operation::Delete { id: id.to_owned() });
+    }
     transfer::flush(host, tx);
 }
 
 /// Withdraws a queued prompt into the composer.
 pub fn undo_queued(host: &mut dyn QueueHost, session: &str, id: &str) {
     let Some(item) = host.inboxes().get(session).and_then(|i| i.items.iter().find(|i| i.id == id)).cloned() else { return };
-    let files = model::user_files(&item.id);
-    let files = if files.is_empty() { item.files } else { files.to_vec() };
+    #[cfg(target_arch = "wasm32")]
+    rewrite_bridge::cancel_for_session(host, session, Some(&item.id));
+    let Some(draft) = edit::queued_draft(&item, true) else {
+        host.toast_say("暂时无法撤回排队消息".into(), "原附件读取失败，已保留队列中的原消息".into());
+        return;
+    };
     let (shell, now) = (host.composer_shell(), host.clock());
-    step_queue(host, session, Event::UndoRequested { id: item.id, text: item.text, files, shell, now });
+    step_queue(host, session, Event::UndoRequested { id: item.id, text: draft.entry.text, pills: draft.entry.pills, files: draft.files, paths: draft.paths, quotes: draft.quotes, shell, now });
 }
 
 /// A row dropped in a new place: the queue is rewritten in `ids`' order (`reorder.requested`).
 pub fn reorder_queued(host: &mut dyn QueueHost, session: &str, ids: Vec<String>) {
+    #[cfg(target_arch = "wasm32")]
+    rewrite_bridge::reorder_queued(host, session, ids);
+    #[cfg(not(target_arch = "wasm32"))]
+    reorder_queued_impl(host, session, ids);
+}
+
+#[inline(never)]
+pub(super) fn reorder_queued_impl(host: &mut dyn QueueHost, session: &str, ids: Vec<String>) {
     let reverted = host.has_staged_revert(session);
-    let (current, now) = (edit::rows(host, session), host.clock());
-    step_queue(host, session, Event::ReorderRequested { ids, reverted, rows: current, now });
+    let (current, now) = (core_ops::rows(host, session), host.clock());
+    core_ops::step_queue(host, session, Event::ReorderRequested { ids, reverted, rows: current, now });
 }
 
 fn inbox_write(host: &mut dyn QueueHost, w: Write) -> bool {
@@ -435,9 +502,8 @@ fn confirmed_replacement(host: &dyn QueueHost, session: &str, id: &str, listed: 
         || host.transcripts().get(session).is_some_and(|t| t.messages.iter().any(|m| matches!(m, Message::User { id: user, .. } if user == id)))
 }
 
-/// `Incoming::Settled` for a queue change of `session`. A change the server took shows at
-/// once, as its event will say; one it refused says why (none when it was never sent).
-pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, result: Result<(), Option<WireError>>, tx: Option<&mut Tx>) {
+/// `Incoming::Settled` for a queue change of `session`.
+pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, result: Result<(), Option<WireError>>, mut tx: Option<&mut Tx>) {
     let (attempt, now) = (Attempt(attempt), host.clock());
     let Some((a, active)) = host.queue_ops().get(session).and_then(|q| q.running()).map(|(a, o)| (a, o.clone())) else { return };
     if a != attempt {
@@ -457,21 +523,25 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
             Operation::Remove { id } | Operation::Undo { id, .. } | Operation::Delete { id } => {
                 if let Some(inbox) = host.inboxes_mut().get_mut(session) {
                     let at = inbox.queued().position(|i| i.id == *id).unwrap_or(0);
-                    let item = inbox.items.iter().find(|i| i.id == *id).cloned();
-                    inbox.remove(id);
+                    let item = inbox.remove(id);
+                    if item.as_ref().is_some_and(|i| i.delivery == Delivery::Queue) && matches!(active, Operation::Undo { .. }) {
+                        dismiss_row(host, session, tx.as_deref_mut());
+                    }
                     if let (Some(item), false) = (item, matches!(active, Operation::Undo { .. })) {
                         let files = model::user_files(&item.id);
                         let files = if files.is_empty() { item.files } else { files.to_vec() };
+                        let paths = opencode_kit::mention::user_path_attachments(&item.id).to_vec();
+                        let comments = model::user_comments(&item.id).to_vec();
                         let payload = model::inbox_payload(&item.id);
-                        removed_for_undo = Some((item.text, files, item.delivery, payload, at));
+                        removed_for_undo = Some((item.text, files, paths, comments, item.delivery, payload, at));
                     }
                 }
             }
             Operation::Edit(_) | Operation::First { .. } | Operation::Reorder { .. } => {}
         }
-        if let Some((text, files, delivery, payload, at)) = removed_for_undo {
+        if let Some((text, files, paths, comments, delivery, payload, at)) = removed_for_undo {
             let origin = host.queue_origin(session);
-            host.offer_undo_removed(session, Removed { text, files, delivery, payload, at, origin });
+            host.offer_undo_removed(session, Removed { text, files, paths, comments, delivery, payload, at, origin });
         }
         // Gone from the queue either way: an offer keeps its own copy of the files.
         if let Operation::Remove { id } | Operation::Undo { id, .. } | Operation::Delete { id } = &active {
@@ -480,6 +550,9 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
                 send_failed::drop_cancelled(sf, session, id);
             }
             model::set_user_files(id, Vec::new());
+            model::set_user_comments(id, Vec::new());
+            opencode_kit::mention::set_user_path_attachments(id, Vec::new());
+            model::forget_inbox_payload(id);
         }
         if host.is_fixture() && let Operation::Steer { id } = &active { host.on_steered(session, id); }
         host.on_peer_touch();
@@ -501,4 +574,92 @@ fn after_settle(host: &mut dyn QueueHost, session: &str, tx: Option<&mut Tx>) {
     if let Some(tx) = tx {
         transfer::flush(host, tx);
     }
+}
+
+/// Each frame on the active server: confirmed rows' hiding expires, post-landing chrome fades
+/// finish cleanly, and a change past its bound ends as it got.
+pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
+    poll_timers_inner(host, tx, true)
+}
+
+/// Like [`poll_timers`] for a parked background server checkout.
+pub fn poll_timers_parked(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
+    poll_timers_inner(host, tx, false)
+}
+
+fn poll_timers_inner(host: &mut dyn QueueHost, tx: &mut Tx, arm_wake: bool) -> bool {
+    // A plain enqueue has no rewrite operation. Its window-level flight still needs
+    // the active poll, even if a different server is now in the foreground.
+    if host.queue_ops().is_empty() && (!arm_wake || !host.queue_card().is_flying()) {
+        if arm_wake && let Some(armed) = host.timers_wake() && armed.replace(None).is_some() {
+            tx.cancel_wake(QUEUE_TIMERS_WAKE_KEY);
+        }
+        return false;
+    }
+    let now = host.clock();
+    let scale = transfer::animation_scale(host);
+    let mut changed = transfer::settle(host, now, tx.t(), scale, arm_wake) | transfer::expire(host);
+    if arm_wake {
+        changed |= transfer::settle_card(host, now, tx.t(), scale);
+    }
+    let due: Vec<String> = host
+        .queue_ops()
+        .iter()
+        .filter(|(_, q)| q.due().is_some_and(|d| now + 1e-9 >= d))
+        .map(|(s, _)| s.clone())
+        .collect();
+    changed |= !due.is_empty();
+    for session in due {
+        let running = host.queue_ops().get(&session).and_then(|q| q.running()).map(|(a, o)| (a, o.clone()));
+        let (stage, hidden) = match &running {
+            Some((_, Operation::Undo { .. })) => (Stage::Committed, Vec::new()),
+            Some((attempt, _)) => host.queue_runs().progress(&session, *attempt),
+            None => (Stage::Running, Vec::new()),
+        };
+        // A settled rewrite can finish here while its listing is still in flight.
+        run::retire_cancelled(host, &session, &hidden);
+        step_queue(host, &session, Event::Tick { now, stage, hidden });
+        if !matches!(stage, Stage::Committed | Stage::Settled)
+            && let Some((attempt, _)) = running
+            && host.queue_ops().get(&session).and_then(|q| q.running()).is_none_or(|(a, _)| a != attempt)
+        {
+            sync_queue(host, &session, None);
+            transfer::reconcile(host, &session);
+        }
+    }
+    changed |= transfer::flush(host, tx);
+    if arm_wake {
+        arm_timers_wake(host, now, scale, tx);
+    }
+    changed
+}
+
+pub(crate) fn arm_timers_wake(host: &dyn QueueHost, now: f64, scale: f32, tx: &mut Tx) {
+    let next = host
+        .queue_ops()
+        .values()
+        .filter_map(|q| q.active_wake_due(now, scale))
+        .chain(host.queue_card().wake_due(now, scale))
+        .filter(|d| d.is_finite())
+        .reduce(f64::min);
+    let Some(armed) = host.timers_wake() else {
+        if let Some(at) = next {
+            tx.wake_at_key(QUEUE_TIMERS_WAKE_KEY, at);
+        }
+        return;
+    };
+    let Some(at) = next else {
+        if armed.replace(None).is_some() {
+            tx.cancel_wake(QUEUE_TIMERS_WAKE_KEY);
+        }
+        return;
+    };
+    if let Some(prev) = armed.get()
+        && prev > now + 1e-9
+        && (prev - at).abs() <= 1e-9
+    {
+        return;
+    }
+    armed.set(Some(at));
+    tx.wake_at_key(QUEUE_TIMERS_WAKE_KEY, at);
 }

@@ -226,13 +226,10 @@ pub fn refresh(s: &mut App, tx: &mut Tx) {
         (st.chat.catalog_epoch, st.chat.history_limit)
     };
     tx.instant();
-    s.job(move |srv| {
+    s.job_async(move |srv| async move {
         let path = rpc_path(LIST_PATH, dir.as_deref());
         let input = if limit > 60 { json!({"limit": limit}) } else { json!({}) };
-        let res = srv
-            .write_with_timeout("POST", &path, Some(json!({ "input": input })), Duration::from_secs(45))
-            .map(|v| parse_list_reply(&v))
-            .map_err(|e| friendly_error(&e.to_string()));
+        let res = load_catalog(&srv, &path, input).await;
         Box::new(move |s: &mut App, tx: &mut Tx| {
             if !owns(s, &server) || s.kernel.slots.untracked(&IMAGE_GEN).chat.catalog_epoch != epoch {
                 return;
@@ -244,6 +241,23 @@ pub fn refresh(s: &mut App, tx: &mut Tx) {
             tx.instant();
         }) as Apply
     });
+}
+
+// OpenCode registers workspace plugins asynchronously on the first request.
+// Only retry this read-only catalog query, never a generation or mutation.
+async fn load_catalog(srv: &opencode_kit::client::Server, path: &str, input: Value) -> Result<ListReply, String> {
+    let mut delays = [150, 350, 700, 1200].into_iter();
+    loop {
+        let body = json!({ "input": &input });
+        match srv.write_with_timeout("POST", path, Some(body), Duration::from_secs(45)).await {
+            Ok(reply) => return Ok(parse_list_reply(&reply)),
+            Err(e) if e.status() == Some(400) && e.kind.to_string().to_ascii_lowercase().contains("rpc is unavailable") => {
+                let Some(ms) = delays.next() else { return Err("生图插件尚未就绪，请稍后刷新。".into()) };
+                opencode_kit::async_task::sleep_async(Duration::from_millis(ms)).await;
+            }
+            Err(e) => return Err(friendly_error(&e.to_string())),
+        }
+    }
 }
 
 fn apply_list_reply(s: &mut App, server: String, res: Result<ListReply, String>) -> Vec<String> {
@@ -381,8 +395,8 @@ pub fn ensure_image_loaded(s: &mut App, id: &str, tx: &mut Tx) {
     let id_owned = id.to_owned();
     let dir = active_dir(s);
     tx.instant();
-    s.job(move |srv| {
-        let loaded = load_image_bytes(srv, dir.as_deref(), &id_owned, &file_path, &fallback_mime);
+    s.job_async(move |srv| async move {
+        let loaded = load_image_bytes(&srv, dir.as_deref(), &id_owned, &file_path, &fallback_mime).await;
         Box::new(move |s: &mut App, tx: &mut Tx| {
             if !owns(s, &server) || !s.kernel.slots.untracked(&IMAGE_GEN).history.iter().any(|item| item.id == id_owned) {
                 return;
@@ -409,7 +423,7 @@ pub fn ensure_image_loaded(s: &mut App, id: &str, tx: &mut Tx) {
     });
 }
 
-fn load_image_bytes(
+async fn load_image_bytes(
     srv: &opencode_kit::client::Server,
     dir: Option<&str>,
     id: &str,
@@ -431,7 +445,7 @@ fn load_image_bytes(
 
     let path = rpc_path(READ_PATH, dir);
     let reply = srv
-        .write_with_timeout("POST", &path, Some(json!({ "input": { "id": id } })), READ_TIMEOUT)
+        .write_with_timeout("POST", &path, Some(json!({ "input": { "id": id } })), READ_TIMEOUT).await
         .map_err(|e| friendly_error(&e.to_string()))?;
     let out = reply.get("output").unwrap_or(&reply);
     if out.get("ok").and_then(Value::as_bool) == Some(false) {
@@ -462,10 +476,10 @@ pub fn delete_history_item(s: &mut App, id: String, tx: &mut Tx) {
     }
     let dir = active_dir(s);
     tx.instant();
-    s.job(move |srv| {
+    s.job_async(move |srv| async move {
         let path = rpc_path(DELETE_PATH, dir.as_deref());
         let res = srv
-            .write("POST", &path, Some(json!({ "input": { "id": id } })))
+            .write("POST", &path, Some(json!({ "input": { "id": id } }))).await
             .map(|v| v.get("output").and_then(|o| o.get("ok")).and_then(Value::as_bool).unwrap_or(false))
             .map_err(|e| friendly_error(&e.to_string()));
         Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -539,14 +553,14 @@ pub fn clear_history(s: &mut App, tx: &mut Tx) {
     let dir = active_dir(s);
     let version = s.kernel.slots.untracked(&IMAGE_GEN).chat.archive_version.clone();
     tx.instant();
-    s.job(move |srv| {
+    s.job_async(move |srv| async move {
         let path = rpc_path(DELETE_PATH, dir.as_deref());
         let mut input = json!({ "clearAll": true });
         if let Some(version) = version {
             input["archiveVersion"] = version.into();
         }
         let res = srv
-            .write("POST", &path, Some(json!({ "input": input })))
+            .write("POST", &path, Some(json!({ "input": input }))).await
             .map(|v| v.get("output").and_then(|o| o.get("ok")).and_then(Value::as_bool).unwrap_or(false))
             .map_err(|e| friendly_error(&e.to_string()));
         Box::new(move |s: &mut App, tx: &mut Tx| {

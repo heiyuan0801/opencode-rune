@@ -28,6 +28,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # Keep the bundled server and the desktop API client on the same upstream release.
+  OPENCODE_CLI_VERSION: "2.7.0"
   CARGO_INCREMENTAL: "0"
 
 jobs:

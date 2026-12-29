@@ -23,18 +23,11 @@
   </picture>
 </p>
 
-## Try the upstream `dev` build
+## Download WeiLai
 
-No Electron, no DOM, no Chromium at startup. Download the latest `dev` build:
+[GitHub Releases](https://github.com/heiyuan0801/opencode-rune/releases/latest) hosts the macOS disk images and Windows installers. Pick `arm64` for Apple silicon or ARM Windows, and `x64` for Intel Macs or x64 Windows. The app checks this repository for updates and opens the matching download in your browser.
 
-| Platform | Download (`dev`) |
-| --- | --- |
-| **macOS** | [Apple Silicon (`.dmg`)](https://anoma.ly/release/opencode/desktop-rune/dev/macos-arm64-dmg) · [Intel (`.dmg`)](https://anoma.ly/release/opencode/desktop-rune/dev/macos-x64-dmg) |
-| **Windows** | [x64 setup](https://anoma.ly/release/opencode/desktop-rune/dev/windows-x64-setup) · [arm64 setup](https://anoma.ly/release/opencode/desktop-rune/dev/windows-arm64-setup) |
-| **Linux x64** | [AppImage](https://anoma.ly/release/opencode/desktop-rune/dev/linux-x64-appimage) · [DEB](https://anoma.ly/release/opencode/desktop-rune/dev/linux-x64-deb) · [RPM](https://anoma.ly/release/opencode/desktop-rune/dev/linux-x64-rpm) |
-| **Linux arm64** | [AppImage](https://anoma.ly/release/opencode/desktop-rune/dev/linux-arm64-appimage) · [DEB](https://anoma.ly/release/opencode/desktop-rune/dev/linux-arm64-deb) · [RPM](https://anoma.ly/release/opencode/desktop-rune/dev/linux-arm64-rpm) |
-
-<sub>Set <code>chmod +x</code> on Linux AppImage files. macOS and Windows <code>dev</code> builds auto-update in the background. Want to test a pull request alongside <code>dev</code>? See <a href="docs/trying-opencode-rune.md">docs/trying-opencode-rune.md</a>. Release channels and signing: <a href="docs/releasing.md">docs/releasing.md</a>.</sub>
+The development branch integrates [OpenCode v2.7.0 desktop](https://github.com/anomalyco/opencode/tree/v2.7.0/packages/desktop) and keeps WeiLai's own release numbering. The latest published installer can lag behind this branch.
 
 ## What's inside
 
@@ -49,12 +42,14 @@ No Electron, no DOM, no Chromium at startup. Download the latest `dev` build:
 
 - **Windfoil GPU text.** Draws each glyph's exact coverage directly from its vector outline on the GPU, so text stays sharp while zooming or moving.
 - **Zero Chromium at startup.** The built-in browser pane (`⌃⌘B` / `Ctrl+Alt+B`) fetches an isolated CEF sidecar (`apps/browser-engine`) lazily on demand. If you never open it, you never pay for it.
-- **Real native engines.** **Ghostty-VT** (`libghostty-vt`) terminal tabs, virtualized syntax-highlighted code and split diffs (`opencode-code-view`), native GPU ```` ```ui ```` generative UI and vector diagrams (`rune-parts`), lazy-downloaded Word/Excel/PowerPoint previews (`apps/office-engine` + `office-protocol`), local **Hex** voice dictation (`hex-client`), crash-safe SQLite with an mmap draft journal (`opencode-storage`), and 63 locales with RTL.
+- **Real native engines.** **Ghostty-VT** (`libghostty-vt`) terminal tabs, virtualized syntax-highlighted code and split diffs (`opencode-code-view`), native GPU ```` ```ui ```` generative UI and vector diagrams (`rune-parts`), lazy-downloaded Word/Excel/PowerPoint previews (`apps/office-engine` + `office-protocol`), local **Hex** voice dictation (`hex-client`), crash-safe SQLite with an mmap draft journal (`opencode-storage`), and 64 locales with RTL.
 - **0 ms UI iteration.** Built-in Psychoscript JS plugins (`plugins/*`) reload live in place with `--plugin-hot` without touching `rustc`.
-- **Headless eyes, zero tests.** By policy, this repo has no automated tests or mocks (*"Application code is truth"*, see [AGENTS.md](AGENTS.md)). The binary renders any scene or 111-story playground view offscreen to PNG (`--snap`), dumps its live element tree (`--tree`), and replays scripted input (`--script`).
-- **Weird things built right in.** Pull on the final `e` of the wordmark on a new-session tab — something lives inside it, and pulling it out pops the letters into an 800-pin 3D GPU board and Brick Breaker with synthesized sound (`features/egg`). Press `⌘⇧⌥R` (`Dev › Rewind`) to freeze the last minute of layout frames and scrub a glitch frame by frame.
+- **Headless eyes, zero tests.** By policy, this workspace has no automated tests or mocks (*"Application code is truth"*, see [AGENTS.md](AGENTS.md)). The binary renders any scene or 111-story playground view offscreen to PNG (`--snap`), dumps its live element tree (`--tree`), and replays scripted input (`--script`).
+
 
 ## Run from source
+
+Run the following command at the root of this repository.
 
 ```sh
 cargo run -p opencode-desktop -- --live
@@ -85,13 +80,13 @@ Run the Windows setup. Select **Change folder…** to choose or create an instal
 
 ### Connect WeiLai.Chat
 
-The [WeiLai.Chat server plugin](.opencode/plugins/weilai-chat.ts) loads in this workspace with OpenCode v2.5.1. In Rune, select **Connect provider → WeiLai.Chat → Sign in to WeiLai.Chat** while connected to the local OpenCode server. The browser opens a temporary local sign-in page for your account email, password and optional two-step code. The login exchanges those details over HTTPS with WeiLai.Chat. OpenCode saves the account tokens as a provider credential. For accounts using third-party sign-in, the **WeiLai.Chat API Key** option lets you sign in on the website and paste a gateway key instead.
+The [WeiLai.Chat server plugin](.opencode/plugins/weilai-chat.ts) ships with OpenCode CLI 2.7.0. In WeiLai, select **Connect provider → WeiLai.Chat → Sign in to WeiLai.Chat** while connected to the local OpenCode server. The browser opens a temporary local sign-in page for your account email, password and optional two-step code. The login exchanges those details over HTTPS with WeiLai.Chat. OpenCode saves the account tokens as a provider credential. For accounts using third-party sign-in, the **WeiLai.Chat API Key** option lets you sign in on the website and paste a gateway key instead.
 
 After account sign-in, WeiLai lists the models of the groups that have an active, individually assigned API key. Manage keys on [WeiLai.Chat](https://weilai.chat/keys), then choose **Refresh models** in the connection dialog. Select a group and model in the bottom picker. The chosen group determines which key the server sends to WeiLai.Chat.
 
-Select **orchestrate** in the agent picker to delegate frontend development, backend development, code research, and independent review through OpenCode's built-in subagents. In **Settings → Models → Multi-model orchestration**, choose a model for each role or restore automatic selection. Automatic selection uses the available coding models from the connected WeiLai.Chat groups or API key and supports accounts with a single model.
+Enter `/orchestration` in the composer to delegate frontend development, backend development, code research, and independent review through OpenCode's built-in subagents. In **Settings → Models → Multi-model orchestration**, choose a model for each role or restore automatic selection. Automatic selection uses the available coding models from the connected WeiLai.Chat groups or API key and supports accounts with a single model.
 
-To use the provider across projects, copy `weilai-chat.ts` into the `plugins/` folder of the OpenCode config directory reported by `opencode debug paths`, on the machine running the OpenCode server. Model requests use OpenAI-compatible chat completions at `https://weilai.chat/v1`.
+The desktop app installs the bundled plugins and their shared modules in the local service configuration directory. For a separate server, copy the `plugins/`, `lib/`, and `skills/` folders under `.opencode/` together, preserving any local changes.
 
 ## Architecture
 
@@ -117,11 +112,11 @@ Organized by **progressive disclosure** across four tiers: start at Tier 1 and s
 
 <br>
 
-Add git dependencies from this repository pinned to a commit rev matching your `anomalyco/rune` pin:
+Add git dependencies from `anomalyco/opencode` pinned to a commit rev matching your `anomalyco/rune` pin (Cargo resolves workspace crates in `packages/desktop/crates/*` by package name):
 
 ```toml
-opencode-kit = { git = "https://github.com/anomalyco/opencode-rune", rev = "<rev>" }
-session-view = { git = "https://github.com/anomalyco/opencode-rune", rev = "<rev>" }
+opencode-kit = { git = "https://github.com/anomalyco/opencode", rev = "<rev>" }
+session-view = { git = "https://github.com/anomalyco/opencode", rev = "<rev>" }
 ```
 
 Hold a `session_view::ViewState` on your app state (calling `view.setup(waker, headless)` during setup), implement `session_view::TimelineHost` (using `session_view::delegate_view_state!` for the state accessors), drive `session_view::poll(s, now, tx)` each frame, and render `session_view::read_only(s, p, id, transcript)` or `session_view::timeline_area(s, p, id, transcript, pills, header)` alongside `session_view::overlays(s, p, cx)`. See [`crates/session-view/examples/read_only.rs`](crates/session-view/examples/read_only.rs) for a complete minimal host.
@@ -130,7 +125,7 @@ Hold a `session_view::ViewState` on your app state (calling `view.setup(waker, h
 
 ## Checks
 
-This repo has no automated tests (see [AGENTS.md](AGENTS.md)). Verify changes by running the app and the cheap pre-push guardrails (architecture layers, file size, folder shape, dialog sizes, and generated tables; rules in [ARCHITECTURE.md](ARCHITECTURE.md)):
+This workspace has no automated tests (see [AGENTS.md](AGENTS.md)). Verify changes by running the app and the cheap pre-push guardrails (architecture layers, file size, folder shape, dialog sizes, and generated tables; rules in [ARCHITECTURE.md](ARCHITECTURE.md)):
 
 ```sh
 scripts/guardrails.sh          # macOS / Linux / Git Bash
